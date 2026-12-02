@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { codexConfigPath, codexSquadTable } from "./codex-config.js";
 import { mainWorktreeRoot } from "./db.js";
 
 export interface McpInstallEntry {
@@ -61,10 +62,10 @@ export function configuredEntries(
       /* unparseable config is not this check's finding */
     }
   }
-  const codexPath = join(env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
+  const codexPath = codexConfigPath(env);
   if (existsSync(codexPath)) {
-    const section = readFileSync(codexPath, "utf8").match(/^\[mcp_servers\.squad\]\s*\n((?:(?!\[).*\n?)*)/m);
-    const arg = section?.[1]?.match(/^args\s*=\s*\[\s*"((?:[^"\\]|\\.)*)"/m)?.[1];
+    const section = codexSquadTable(readFileSync(codexPath, "utf8"));
+    const arg = section?.match(/^[ \t]*args\s*=\s*\[\s*"((?:[^"\\]|\\.)*)"/m)?.[1];
     if (arg) {
       try {
         const runtime = JSON.parse(`"${arg}"`) as string;
