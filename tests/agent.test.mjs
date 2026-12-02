@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(root, "dist", "index.js");
-const { getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
+const { classifyAdapterRun, getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
 const { openDb } = await import("../dist/db.js");
 const { Squad } = await import("../dist/core.js");
 
@@ -201,4 +201,50 @@ test("squad doctor lists agent adapters without failing", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("classifyAdapterRun prefers single-pass classifyRun on codex and falls back otherwise", async () => {
+  const codex = getAdapter("codex");
+  assert.equal(typeof codex?.classifyRun, "function");
+
+  const calls = [];
+  const outcome = await classifyAdapterRun(
+    {
+      classifyRun: async (persona, startedAtMs) => {
+        calls.push(["classifyRun", persona, startedAtMs]);
+        return "task_complete";
+      },
+      recordWakeHandle: () => {
+        calls.push(["recordWakeHandle"]);
+      },
+      detectTurnEnd: async () => {
+        calls.push(["detectTurnEnd"]);
+        return "error";
+      },
+    },
+    "p1",
+    1234,
+  );
+  assert.equal(outcome, "task_complete");
+  assert.deepEqual(calls, [["classifyRun", "p1", 1234]]);
+
+  const fallbackCalls = [];
+  const fallbackOutcome = await classifyAdapterRun(
+    {
+      recordWakeHandle: (persona, startedAtMs) => {
+        fallbackCalls.push(["recordWakeHandle", persona, startedAtMs]);
+      },
+      detectTurnEnd: async (startedAtMs) => {
+        fallbackCalls.push(["detectTurnEnd", startedAtMs]);
+        return "unknown";
+      },
+    },
+    "p2",
+    5678,
+  );
+  assert.equal(fallbackOutcome, "unknown");
+  assert.deepEqual(fallbackCalls, [
+    ["recordWakeHandle", "p2", 5678],
+    ["detectTurnEnd", 5678],
+  ]);
 });

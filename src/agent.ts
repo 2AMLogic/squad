@@ -62,6 +62,23 @@ export interface AgentAdapter {
   detectTurnEnd(startedAtMs: number): Promise<RolloutOutcome>;
   /** Optional: record the run's session as the persona's wake handle. */
   recordWakeHandle?(persona: string, startedAtMs: number): void;
+  /**
+   * Optional: record the wake handle and classify how the run ended in a
+   * single pass so adapters that select an on-disk artifact only look it up
+   * once. When omitted, `classifyAdapterRun` calls `recordWakeHandle` then
+   * `detectTurnEnd`.
+   */
+  classifyRun?(persona: string, startedAtMs: number): Promise<RolloutOutcome>;
+}
+
+export async function classifyAdapterRun(
+  adapter: Pick<AgentAdapter, "classifyRun" | "recordWakeHandle" | "detectTurnEnd">,
+  persona: string,
+  startedAtMs: number,
+): Promise<RolloutOutcome> {
+  if (adapter.classifyRun) return adapter.classifyRun(persona, startedAtMs);
+  adapter.recordWakeHandle?.(persona, startedAtMs);
+  return adapter.detectTurnEnd(startedAtMs);
 }
 
 const ADAPTERS: ReadonlyMap<string, AgentAdapter> = new Map([
@@ -152,10 +169,7 @@ export async function runAgent(runtime: string, rest: string[]): Promise<Supervi
       }),
     buildArgs: ({ mode, prompt, extraArgs }) =>
       mode === "resume" ? adapter.resume(prompt, extraArgs) : adapter.launch(prompt, extraArgs),
-    classifyRun: async (startedAtMs) => {
-      adapter.recordWakeHandle?.(persona, startedAtMs);
-      return adapter.detectTurnEnd(startedAtMs);
-    },
+    classifyRun: (startedAtMs) => classifyAdapterRun(adapter, persona, startedAtMs),
     resumeSupported: async () => {
       if (resumeCache === null) resumeCache = await adapter.supportsResume(opts.bin);
       return resumeCache;

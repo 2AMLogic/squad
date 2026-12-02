@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,7 +31,14 @@ const {
 } = await import("../dist/codex-reentry.js");
 
 const { initialState, decide, preLaunchStop } = await import("../dist/reentry.js");
-const { classifyRunFromLogs, joinPromptText } = await import("../dist/codex-reentry-driver.js");
+const {
+  classifyCodexRun,
+  classifyRunFromLogs,
+  joinPromptText,
+  selectCodexRollout,
+} = await import("../dist/codex-reentry-driver.js");
+const { openDb } = await import("../dist/db.js");
+const { getWakeHandle } = await import("../dist/wake-handles.js");
 
 const FAST_BACKOFF = { baseMs: 1000, multiplier: 2, capMs: 4000, jitterFraction: 0 };
 
@@ -530,4 +537,141 @@ test("joinPromptText: no bundle and no global file falls back to /squad-join", (
 test("joinPromptText: a bundle directory without SKILL.md counts as absent", () => {
   const prompt = withJoinPromptEnv({ nativeBundle: "dir-only" }, (repo) => joinPromptText(repo));
   assert.equal(prompt, FALLBACK_JOIN_PROMPT);
+});
+
+// --- single-pass rollout selection (#369) -----------------------------------
+
+function writeRollout(sessionsDir, sessionId, body, mtimeMs) {
+  const path = join(sessionsDir, `rollout-2026-12-02T00-00-00-${sessionId}.jsonl`);
+  writeFileSync(path, body);
+  const t = new Date(mtimeMs);
+  utimesSync(path, t, t);
+  return path;
+}
+
+test("classifyCodexRun uses one selected rollout for both wake handle and outcome even when a newer candidate arrives", () => {
+  const root = mkdtempSync(join(tmpdir(), "squad-codex-single-select-"));
+  const codexHome = join(root, "codex-home");
+  const sessions = join(codexHome, "sessions", "2026", "12", "02");
+  const squadDir = join(root, "squad-room");
+  mkdirSync(sessions, { recursive: true });
+  mkdirSync(squadDir, { recursive: true });
+
+  const prev = { CODEX_HOME: process.env.CODEX_HOME, SQUAD_DIR: process.env.SQUAD_DIR };
+  process.env.CODEX_HOME = codexHome;
+  process.env.SQUAD_DIR = squadDir;
+
+  const sessionA = "aaaaaaaa-1111-2222-3333-444444444444";
+  const sessionB = "bbbbbbbb-1111-2222-3333-444444444444";
+  const startedAtMs = Date.now() - 10_000;
+
+  try {
+    const pathA = writeRollout(sessions, sessionA, '{"type":"task_complete"}\n', startedAtMs + 1000);
+    let pathB = null;
+    let selectCalls = 0;
+
+    const outcome = classifyCodexRun("codex-a", startedAtMs, {
+      selectRollout: (sinceMs) => {
+        selectCalls += 1;
+        const selected = selectCodexRollout(sinceMs);
+        // Introduce a newer competing rollout immediately after selection.
+        pathB = writeRollout(sessions, sessionB, '{"type":"error"}\n', startedAtMs + 5000);
+        return selected;
+      },
+    });
+
+    assert.equal(selectCalls, 1);
+    assert.equal(outcome, "task_complete");
+
+    const db = openDb();
+    try {
+      const handle = getWakeHandle(db, "codex-a");
+      assert.equal(handle?.runtime, "codex");
+      assert.equal(handle?.session_ref, sessionA);
+    } finally {
+      db.close();
+    }
+
+    // Confirm B really is a newer eligible candidate that a second lookup would have picked.
+    assert.equal(selectCodexRollout(startedAtMs), pathB);
+    assert.notEqual(pathA, pathB);
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("classifyCodexRun yields missing and skips recording when no eligible rollout exists", () => {
+  const root = mkdtempSync(join(tmpdir(), "squad-codex-missing-"));
+  const codexHome = join(root, "codex-home");
+  const sessions = join(codexHome, "sessions", "2026", "12", "02");
+  const squadDir = join(root, "squad-room");
+  mkdirSync(sessions, { recursive: true });
+  mkdirSync(squadDir, { recursive: true });
+
+  const prev = { CODEX_HOME: process.env.CODEX_HOME, SQUAD_DIR: process.env.SQUAD_DIR };
+  process.env.CODEX_HOME = codexHome;
+  process.env.SQUAD_DIR = squadDir;
+
+  const startedAtMs = Date.now();
+  try {
+    // Only a stale rollout older than the start-time tolerance.
+    writeRollout(sessions, "cccccccc-1111-2222-3333-444444444444", '{"type":"task_complete"}\n', startedAtMs - 10_000);
+
+    let recordCalled = false;
+    const outcome = classifyCodexRun("codex-missing", startedAtMs, {
+      recordWakeHandle: () => {
+        recordCalled = true;
+      },
+    });
+    assert.equal(outcome, "missing");
+    assert.equal(recordCalled, false);
+    assert.equal(existsSync(join(squadDir, "squad.db")), false);
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("classifyCodexRun still classifies the rollout when wake-handle recording fails", () => {
+  const root = mkdtempSync(join(tmpdir(), "squad-codex-write-fail-"));
+  const codexHome = join(root, "codex-home");
+  const sessions = join(codexHome, "sessions", "2026", "12", "02");
+  const notADir = join(root, "not-a-dir");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(notADir, "blocks openDb");
+
+  const prev = { CODEX_HOME: process.env.CODEX_HOME, SQUAD_DIR: process.env.SQUAD_DIR };
+  process.env.CODEX_HOME = codexHome;
+  process.env.SQUAD_DIR = notADir;
+
+  const startedAtMs = Date.now() - 5000;
+  try {
+    writeRollout(sessions, "dddddddd-1111-2222-3333-444444444444", '{"type":"task_complete"}\n', startedAtMs + 1000);
+
+    // Real DB failure (SQUAD_DIR points at a regular file).
+    assert.equal(classifyCodexRun("codex-db-fail", startedAtMs), "task_complete");
+
+    // Injected wake-handle recorder throwing an error.
+    assert.equal(
+      classifyCodexRun("codex-throw", startedAtMs, {
+        recordWakeHandle: () => {
+          throw new Error("wake-handle write failed");
+        },
+      }),
+      "task_complete",
+    );
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
