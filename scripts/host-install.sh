@@ -142,6 +142,7 @@ if $PRUNE; then
     # Named trees are all or nothing: every one must exist and be unreferenced.
     while IFS= read -r v; do
       [ -n "$v" ] || continue
+      valid_name "$v"
       [ -d "$VERSIONS/$v" ] || fail "versions/$v is not installed under $VERSIONS"
       channels="$(channels_for "$v")"
       [ -z "$channels" ] || fail "refusing to remove versions/$v: pointed at by $channels"

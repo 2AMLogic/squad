@@ -271,6 +271,16 @@ test("--prune removes unreferenced trees and refuses one a channel points at", (
   assert.ok(existsSync(tree));
 });
 
+test("--prune refuses a name that is not a bare version and removes nothing", () => {
+  const before = snapshot(tool);
+  // A trailing slash would dodge the channel-pin match; the others climb out of versions/.
+  for (const name of [`${version}/`, "../versions", "../../escape", "versions", ".hidden"])
+    assert.match(hostErr(["--root", root, "--prune", name], 2), /invalid/);
+  assert.match(hostErr(["--root", root, "--prune", `${version}/`, "--dry-run"], 2), /invalid/);
+  assert.ok(existsSync(tree));
+  assert.equal(snapshot(tool), before);
+});
+
 test("-y alone never implies --host, and host options outside --host are refused", () => {
   const consumer = join(scratch, "consumer");
   mkdirSync(consumer);
