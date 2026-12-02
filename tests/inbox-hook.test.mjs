@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -467,20 +468,40 @@ test("the bash wrapper short-circuits inside the rate-limit window", () => {
   const dir = freshDir();
   const scratch = freshDir();
   try {
-    const wrapper = join(scratch, "squad-inbox.sh");
-    writeFileSync(
-      wrapper,
-      readFileSync(join(repoRoot, "hooks/squad-inbox.sh"), "utf8")
-        .replaceAll("__SQUAD_INBOX_JS__", hook)
-        .replaceAll("__SQUAD_INBOX_PERSONA__", "claude-worker"),
-    );
+    // A copy-mode consumer (#358): the wrapper is installed verbatim under
+    // .claude/hooks and finds both its persona and its payload at run time in
+    // the .mcp.json the installer writes — nothing is rendered into the copy.
+    const consumer = join(scratch, "consumer");
+    mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
+    const wrapper = join(consumer, ".claude/hooks/squad-inbox.sh");
+    cpSync(join(repoRoot, "hooks/squad-inbox.sh"), wrapper);
     chmodSync(wrapper, 0o755);
-    const call = (env = {}) => {
+    const record = (runtime) =>
+      writeFileSync(
+        join(consumer, ".mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            squad: { env: { SQUAD_PERSONA: "claude-worker", SQUAD_RUNTIME: runtime } },
+          },
+        }),
+      );
+    const env = {
+      ...process.env,
+      SQUAD_DIR: dir,
+      CLAUDE_PROJECT_DIR: consumer,
+      // No release install to fall back to: what runs is what .mcp.json names.
+      HOME: join(scratch, "no-home"),
+    };
+    delete env.SQUAD_HOME;
+    delete env.SQUAD_RUNTIME;
+    delete env.SQUAD_PERSONA;
+    record(join(repoRoot, "dist/index.js"));
+    const call = (extra = {}) => {
       const result = spawnSync("bash", [wrapper], {
-        cwd: repoRoot,
+        cwd: consumer,
         encoding: "utf8",
-        input: JSON.stringify({ hook_event_name: "PostToolUse", cwd: repoRoot }),
-        env: { ...process.env, SQUAD_DIR: dir, ...env },
+        input: JSON.stringify({ hook_event_name: "PostToolUse", cwd: consumer }),
+        env: { ...env, ...extra },
       });
       assert.equal(result.status, 0, result.stderr);
       return result.stdout.trim();
@@ -494,22 +515,9 @@ test("the bash wrapper short-circuits inside the rate-limit window", () => {
     runCli(["send", "@claude-worker and again"], { SQUAD_DIR: dir, SQUAD_PERSONA: "codex" });
     assert.equal(call({ SQUAD_INBOX_INTERVAL_SECONDS: "3600" }), "");
     // A missing build is silent rather than an error on every tool call.
-    const missing = join(scratch, "missing-build.sh");
-    writeFileSync(
-      missing,
-      readFileSync(join(repoRoot, "hooks/squad-inbox.sh"), "utf8")
-        .replaceAll("__SQUAD_INBOX_JS__", join(scratch, "no-such-build.js"))
-        .replaceAll("__SQUAD_INBOX_PERSONA__", "claude-worker"),
-    );
-    chmodSync(missing, 0o755);
-    const broken = spawnSync("bash", [missing], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      input: JSON.stringify({ hook_event_name: "PostToolUse", cwd: repoRoot }),
-      env: { ...process.env, SQUAD_DIR: dir },
-    });
-    assert.equal(broken.status, 0, broken.stderr);
-    assert.equal(broken.stdout.trim(), "");
+    record(join(scratch, "no-such-build/dist/index.js"));
+    assert.equal(call({ SQUAD_INBOX_INTERVAL_SECONDS: "0" }), "");
+    assert.equal(call({ SQUAD_INBOX_INTERVAL_SECONDS: "0", CLAUDE_PROJECT_DIR: "" }), "");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });

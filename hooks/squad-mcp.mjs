@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // squad-mcp.mjs — project MCP launcher for the Claude runtime.
 //
-// Installed verbatim by install.sh into the target repo's `.claude/hooks/`, and
-// named by `.mcp.json`'s `mcpServers.squad.args`. It exists because of a
+// Installed verbatim by install.sh into the target repo's `.claude/hooks/`, or
+// reached there through a directory link into a shared version tree (#357),
+// and named by `.mcp.json`'s `mcpServers.squad.args`. It exists because of a
 // three-way constraint:
 //
-//   * The MCP runtime lives in the squad source checkout, not in this repo
-//     (install.sh never copies `dist/`).
+//   * The MCP runtime lives in the squad source checkout or release install,
+//     not in the consumer repo (install.sh never copies `dist/`).
 //   * `.mcp.json` is a tracked file, so it must not carry a machine-specific
 //     absolute path into a public repository.
 //   * A path relative to the project working directory resolves beside a linked
@@ -26,9 +27,17 @@
 // machine-local stays in `.mcp.json`, where the installer's ownership receipts
 // already manage it.
 //
-// Resolution is anchored to the primary clone via `git rev-parse
-// --git-common-dir` — the same walk src/db.ts uses to keep every worktree of a
-// repo in one room — rather than to the working directory.
+// The consumer is never found from this file's own location (#357): Node
+// resolves the main module's symlinks, so under a directory link that is the
+// shared version tree — read-only, and one tree serving every consumer. It is
+// found from `CLAUDE_PROJECT_DIR`, else the working directory, instead. The
+// file's own location answers one question only, where its sibling payload
+// (`../dist/index.js`) is: that is the runtime whenever this launcher itself
+// is reached through a link into a version tree.
+//
+// A relative `SQUAD_RUNTIME` or `SQUAD_DIR` is anchored to the primary clone
+// via `git rev-parse --git-common-dir` — the same walk src/db.ts uses to keep
+// every worktree of a repo in one room.
 //
 // stdout belongs to the MCP stdio transport: diagnostics go to stderr only.
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -37,8 +46,11 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-/** The checkout this launcher was installed into: <root>/.claude/hooks/<file>. */
-const installedRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+/** The payload shipped beside this file: <tree>/hooks/../dist/index.js. */
+const siblingRuntime = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../dist/index.js",
+);
 
 /**
  * The primary clone's working tree for the linked worktree at `dir`, or null
@@ -70,13 +82,33 @@ function mainWorktreeRoot(dir) {
   return existsSync(root) ? root : null;
 }
 
-const primaryRoot = mainWorktreeRoot(installedRoot) ?? installedRoot;
+/**
+ * The consumer repository this launcher serves — never this file's own
+ * location (#357). The search starts at the harness's project directory
+ * (`CLAUDE_PROJECT_DIR`), else the working directory, which may be a
+ * subdirectory, and stops at the nearest `.mcp.json` or `.git`. A directory
+ * with neither anywhere above it is its own consumer.
+ */
+function consumerRoot() {
+  const start = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
+  let dir = start;
+  for (;;) {
+    if (existsSync(join(dir, ".mcp.json")) || existsSync(join(dir, ".git")))
+      return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return start;
+    dir = parent;
+  }
+}
+
+const consumer = consumerRoot();
+const primaryRoot = mainWorktreeRoot(consumer) ?? consumer;
 // Primary clone first: a relative runtime path was recorded against the primary
 // clone at install time, so that is where a worktree has to look. The
 // worktree's own root stays a fallback, for a checkout that really does have a
 // sibling squad source of its own.
 const roots =
-  primaryRoot === installedRoot ? [installedRoot] : [primaryRoot, installedRoot];
+  primaryRoot === consumer ? [consumer] : [primaryRoot, consumer];
 
 /**
  * `mcpServers.squad.env` from the first readable `.mcp.json` among the roots,
@@ -84,7 +116,7 @@ const roots =
  * Code would pass; the value lives in `.mcp.json`, so read it from there.
  */
 function mcpJsonEnv() {
-  for (const root of [installedRoot, primaryRoot]) {
+  for (const root of [consumer, primaryRoot]) {
     try {
       const env = JSON.parse(readFileSync(join(root, ".mcp.json"), "utf8"))
         ?.mcpServers?.squad?.env;
@@ -105,19 +137,28 @@ if (!process.env.SQUAD_RUNTIME || !process.env.SQUAD_DIR) {
   }
 }
 
-// With no runtime recorded anywhere, use the release install's stable path
+// Resolution order, each step only when the one before found nothing: the
+// recorded runtime (a real environment value, else .mcp.json); the payload
+// shipped beside this file, which is what a launcher reached through a
+// directory link into a version tree runs; the release install's stable path
 // (scripts/release-install.sh), resolved from the running user's home so the
 // same committed config works for every user and machine with a release
-// install. An environment or .mcp.json value above always wins.
-const spec =
-  process.env.SQUAD_RUNTIME ||
+// install.
+const recorded = process.env.SQUAD_RUNTIME;
+const candidates = [];
+if (recorded)
+  candidates.push(
+    ...(isAbsolute(recorded)
+      ? [recorded]
+      : roots.map((root) => resolve(root, recorded))),
+  );
+candidates.push(
+  siblingRuntime,
   join(
     process.env.SQUAD_HOME || join(homedir(), ".local/share/squad"),
     "current/dist/index.js",
-  );
-const candidates = isAbsolute(spec)
-  ? [spec]
-  : roots.map((root) => resolve(root, spec));
+  ),
+);
 const runtime = candidates.find((path) => existsSync(path));
 if (!runtime) {
   console.error(
@@ -137,7 +178,7 @@ if (!runtime) {
 const room = process.env.SQUAD_DIR;
 if (room && !isAbsolute(room))
   process.env.SQUAD_DIR =
-    [installedRoot, primaryRoot]
+    [consumer, primaryRoot]
       .map((root) => resolve(root, room))
       .find((path) => existsSync(path)) ?? resolve(primaryRoot, room);
 

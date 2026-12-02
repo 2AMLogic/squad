@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { mainWorktreeRoot } from "./db.js";
@@ -24,6 +24,19 @@ export function defaultRuntime(env: NodeJS.ProcessEnv = process.env): string {
   return join(env.SQUAD_HOME || join(homedir(), ".local/share/squad"), "current/dist/index.js");
 }
 
+/**
+ * The runtime shipped beside the launcher at `launcher` — `<dir>/../dist/index.js` —
+ * when the launcher is reached through a directory link into a version tree and
+ * that payload exists (#357); null otherwise. Found from the launcher's real
+ * location, as hooks/squad-mcp.mjs finds it: `..` folded into the link's own
+ * path textually names the consumer's `.claude/`, not the tree.
+ */
+function siblingRuntime(launcher: string): string | null {
+  if (!existsSync(launcher)) return null;
+  const runtime = resolve(dirname(realpathSync(launcher)), "../dist/index.js");
+  return existsSync(runtime) ? runtime : null;
+}
+
 /** Project `.mcp.json` SQUAD_RUNTIME and the Codex `[mcp_servers.squad]` entry. */
 export function configuredEntries(
   cwd: string,
@@ -43,9 +56,16 @@ export function configuredEntries(
         !env.SQUAD_RUNTIME &&
         (typeof launcher !== "string" || launcher.endsWith("squad-mcp.mjs"))
       ) {
-        // No path recorded: the managed launcher falls back to the release
-        // install, so validate that rather than reporting nothing.
-        entries.push({ source: mcpPath, runtime: defaultRuntime(env) });
+        // No path recorded: the managed launcher runs the payload shipped beside
+        // it when there is one, and otherwise falls back to the release
+        // install, so validate whichever it is rather than reporting nothing.
+        entries.push({
+          source: mcpPath,
+          runtime:
+            (typeof launcher === "string" &&
+              siblingRuntime(resolve(dirname(mcpPath), launcher))) ||
+            defaultRuntime(env),
+        });
       } else if (typeof runtime === "string" && runtime) {
         // Same order as hooks/squad-mcp.mjs: a relative path was recorded against
         // the primary clone, so from a linked worktree look there first.

@@ -32,8 +32,9 @@
  *     side effects, so installing the hook cannot litter unrelated
  *     directories with `.squad/` databases.
  *
- * Identity comes from `SQUAD_PERSONA` (substituted into the wrapper at install
- * time from `SQUAD_CLAUDE_PERSONA`, exactly as the `--reentry` hook does): a
+ * Identity comes from `SQUAD_PERSONA`, which the wrapper resolves at run time
+ * from the environment or the consumer's `.mcp.json` (the installer records
+ * the `SQUAD_CLAUDE_PERSONA` pin there, for the `--reentry` hook as well): a
  * separate hook process cannot discover an automatically generated
  * `<label>-<hex>` session identity, so without a pin there is nothing to match
  * `@mentions` against and the hook stays silent.

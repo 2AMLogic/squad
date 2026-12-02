@@ -38,8 +38,10 @@ test(
     const codexHome = join(scratch, "codex-home");
     mkdirSync(repo);
     const baseEnv = { ...process.env, HOME: scratch, CODEX_HOME: codexHome };
+    // The launcher takes its consumer from CLAUDE_PROJECT_DIR when a harness
+    // sets it; these are bare protocol clients, wherever the suite runs.
     for (const key of Object.keys(baseEnv))
-      if (key.startsWith("SQUAD_")) delete baseEnv[key];
+      if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete baseEnv[key];
     // Keep install's room heal (#132) inside this scratch dir.
     baseEnv.SQUAD_HEAL_ROOT = scratch;
     const clients = [];

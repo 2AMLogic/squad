@@ -148,9 +148,11 @@ test("owned pins survive refresh and hooks preserve neighboring settings", () =>
   delete f.env.SQUAD_CODEX_PERSONA;
   f.run();
   f.run("install.sh", ["--check"]);
-  assert.match(
-    readFileSync(join(f.repo, ".claude/hooks/squad-reentry.sh"), "utf8"),
-    /claude-worker/,
+  // The hook reads its persona from .mcp.json at run time (#358), so the pin
+  // that survives the refresh is the one recorded there.
+  assert.equal(
+    JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8")).mcpServers.squad.env.SQUAD_PERSONA,
+    "claude-worker",
   );
   assert.match(
     readFileSync(join(f.env.CODEX_HOME, "config.toml"), "utf8"),
@@ -447,8 +449,13 @@ test("--inbox wires both of its events, survives refresh, and unwinds cleanly", 
   writeFileSync(path, JSON.stringify(original));
   f.run("install.sh", ["--inbox", "--reentry"]);
   const script = join(f.repo, ".claude/hooks/squad-inbox.sh");
-  assert.match(readFileSync(script, "utf8"), /inbox-worker/);
-  assert.match(readFileSync(script, "utf8"), /dist\/inbox-hook\.js/);
+  // Shipped verbatim (#358): nothing is rendered for this consumer, so the
+  // copy is the shipped file and the pin lives in .mcp.json alone.
+  assert.equal(readFileSync(script, "utf8"), readFileSync("hooks/squad-inbox.sh", "utf8"));
+  assert.equal(
+    JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8")).mcpServers.squad.env.SQUAD_PERSONA,
+    "inbox-worker",
+  );
   const wired = JSON.parse(readFileSync(path));
   const command = "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-inbox.sh";
   for (const event of ["PostToolUse", "UserPromptSubmit"])
@@ -477,6 +484,40 @@ test("--inbox requires an explicit persona", () => {
   const f = fixture("inbox-no-persona");
   assert.match(f.run("install.sh", ["--inbox"], 1), /--inbox requires SQUAD_CLAUDE_PERSONA/);
   assert.equal(existsSync(join(f.repo, ".claude/hooks/squad-inbox.sh")), false);
+});
+test("installed hooks run from what the install recorded, resolving persona and payload at run time (#358)", () => {
+  const f = fixture("hooks-runtime");
+  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  // A room with directed work, opened through the runtime .mcp.json names.
+  const room = join(f.home, "room");
+  const recorded = JSON.parse(readFileSync(join(f.repo, ".mcp.json"))).mcpServers.squad.env;
+  const sent = spawnSync(process.execPath, [resolve(f.repo, recorded.SQUAD_RUNTIME), "send", "@inbox-worker through the installed hooks"], {
+    cwd: f.repo,
+    encoding: "utf8",
+    env: { ...f.env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" },
+  });
+  assert.equal(sent.status, 0, sent.stderr + sent.stdout);
+  // Nothing in the environment names the persona or the runtime: Claude Code
+  // passes .mcp.json's env to the MCP server only, not to hooks.
+  const hookEnv = { ...f.env, SQUAD_DIR: room, CLAUDE_PROJECT_DIR: f.repo, SQUAD_INBOX_INTERVAL_SECONDS: "3600" };
+  for (const key of ["SQUAD_CLAUDE_PERSONA", "SQUAD_PERSONA", "SQUAD_RUNTIME", "SQUAD_HOME"])
+    delete hookEnv[key];
+  const fire = (name, payload) =>
+    spawnSync("bash", [join(f.repo, ".claude/hooks", name)], {
+      cwd: f.repo,
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", cwd: f.repo, ...payload }),
+      env: hookEnv,
+      // Directed work answers at once; an unresolved persona would sleep.
+      timeout: 20_000,
+    });
+  const inbox = fire("squad-inbox.sh", { hook_event_name: "PostToolUse" });
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.match(inbox.stdout, /through the installed hooks/);
+  const reentry = fire("squad-reentry.sh", { transcript_path: join(room, "transcript.jsonl"), stop_hook_active: false });
+  assert.equal(reentry.status, 0, reentry.stderr);
+  assert.match(reentry.stdout, /"decision":"block"/);
 });
 test("a customized inbox hook entry retains the script it still invokes", () => {
   const f = fixture("custom-inbox-hook");
@@ -647,7 +688,10 @@ test("sibling project launcher survives relocation and preserves equivalent path
     cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
   symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
   const env = { ...process.env, HOME: original };
-  for (const key of Object.keys(env)) if (key.startsWith("SQUAD_")) delete env[key];
+  // The launcher takes its consumer from CLAUDE_PROJECT_DIR when a harness
+  // sets it; this session is a bare one, wherever the suite runs.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
   function install(sourceRoot, target, args = []) {
     const result = spawnSync("bash", [join(sourceRoot, "install.sh"), "--no-codex", ...args, target], {
       cwd: scratch, env, encoding: "utf8",
@@ -790,7 +834,10 @@ test("a session in a linked worktree spawns the server and joins the primary clo
     cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
   symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
   const env = { ...process.env, HOME: home };
-  for (const key of Object.keys(env)) if (key.startsWith("SQUAD_")) delete env[key];
+  // The launcher takes its consumer from CLAUDE_PROJECT_DIR when a harness
+  // sets it; this session is a bare one, wherever the suite runs.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
   const git = (...args) => {
     const result = spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -852,6 +899,67 @@ test("a session in a linked worktree spawns the server and joins the primary clo
     "a worktree session must join the shared room, not split off a private one",
   );
   install(["--check"]);
+});
+
+test("hooks fired from a linked worktree resolve the primary clone's runtime and the tracked pin at run time (#358)", () => {
+  const home = join(scratch, "worktree hooks fleet");
+  const sourceCopy = join(home, "squad");
+  const repo = join(home, "consumer");
+  mkdirSync(sourceCopy, { recursive: true });
+  mkdirSync(repo);
+  for (const path of ["scripts", "skills", "commands", "codex", "opencode", "hooks", "dist", "VERSION", "install.sh", "uninstall.sh"])
+    cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
+  symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
+  const env = { ...process.env, HOME: home, CODEX_HOME: join(home, "codex"), SQUAD_HEAL_ROOT: home };
+  // The hooks take their consumer from CLAUDE_PROJECT_DIR, which is set per
+  // firing below; nothing in the environment names the persona or the runtime.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
+  const run = (args, extra = {}) => {
+    const result = spawnSync("bash", [join(sourceCopy, "install.sh"), "--no-codex", "--no-link", "-y", ...args], {
+      cwd: scratch, env: { ...env, ...extra }, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout + result.stderr;
+  };
+  run(["--reentry", "--inbox", repo], { SQUAD_CLAUDE_PERSONA: "hook-worker" });
+  const recorded = JSON.parse(readFileSync(join(repo, ".mcp.json"))).mcpServers.squad.env;
+  assert.equal(recorded.SQUAD_RUNTIME, "../squad/dist/index.js");
+  const git = (...args) => {
+    const result = spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout;
+  };
+  git("init", "-b", "main");
+  git("add", "-A");
+  git("-c", "user.email=squad@example.com", "-c", "user.name=squad", "commit", "-m", "install squad");
+  // Nested, so the recorded ../squad path resolves nowhere near the worktree.
+  const worktree = join(repo, "worktrees/agent");
+  git("worktree", "add", "-b", "agent", worktree);
+  assert.equal(existsSync(resolve(worktree, recorded.SQUAD_RUNTIME)), false);
+
+  const room = join(home, "room");
+  const sent = spawnSync(process.execPath, [join(sourceCopy, "dist/index.js"), "send", "@hook-worker hello from the primary clone"], {
+      cwd: sourceCopy, env: { ...env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" }, encoding: "utf8",
+    });
+  assert.equal(sent.status, 0, sent.stderr + sent.stdout);
+  // The room is the primary clone's, as for the MCP session above.
+  const fire = (name, payload) =>
+    spawnSync("bash", [join(worktree, ".claude/hooks", name)], {
+      cwd: worktree,
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", cwd: worktree, ...payload }),
+      env: { ...env, CLAUDE_PROJECT_DIR: worktree, SQUAD_DIR: room, SQUAD_INBOX_INTERVAL_SECONDS: "0" },
+      // Directed work answers at once; an unresolved hook would sleep instead.
+      timeout: 20_000,
+    });
+  const inbox = fire("squad-inbox.sh", { hook_event_name: "PostToolUse" });
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.match(inbox.stdout, /hello from the primary clone/);
+  const reentry = fire("squad-reentry.sh", { transcript_path: join(room, "transcript.jsonl"), stop_hook_active: false });
+  assert.equal(reentry.status, 0, reentry.stderr);
+  assert.match(reentry.stdout, /"decision":"block"/);
+  assert.equal(existsSync(join(worktree, ".squad")), false);
 });
 
 test("relative global Codex launchers remain preserved and require cwd verification", () => {
