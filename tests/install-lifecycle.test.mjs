@@ -8,6 +8,8 @@ import {
   existsSync,
   rmSync,
   symlinkSync,
+  readlinkSync,
+  renameSync,
   readdirSync,
   lstatSync,
   cpSync,
@@ -69,6 +71,128 @@ test("malformed config and destination symlinks fail before any target writes", 
   b.run("install.sh", [], 1);
   assert.equal(existsSync(join(b.repo, ".claude")), false);
 });
+function linkAgentsSkills(repo) {
+  const skills = join(repo, ".agents/skills");
+  const target = join(repo, "defaults/.agents/skills");
+  mkdirSync(join(repo, ".agents"), { recursive: true });
+  mkdirSync(join(repo, "defaults/.agents"), { recursive: true });
+  if (existsSync(skills)) renameSync(skills, target);
+  else mkdirSync(join(target, "squad"), { recursive: true });
+  writeFileSync(join(target, "squad/sentinel"), "shipped defaults");
+  symlinkSync("../defaults/.agents/skills", skills);
+  return target;
+}
+
+test("a symlinked skills directory skips only the repo-scoped Squad bundle", () => {
+  const { home, repo, env, run } = fixture("linked-skills");
+  env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  const target = linkAgentsSkills(repo);
+  const original = snapshot(target);
+  const skipped = /skipped: .*\.agents\/skills\/squad/g;
+  const fresh = snapshot(home);
+  const dry = run("install.sh", ["--dry-run"]);
+  assert.equal(dry.match(skipped)?.length, 1);
+  assert.match(dry, /install: .*\.claude\/skills\/squad\/SKILL.md/);
+  assert.deepEqual(snapshot(home), fresh);
+
+  run("install.sh", ["--inbox"]);
+  for (const rel of [
+    ".claude/skills/squad/SKILL.md",
+    ".claude/commands/squad/join.md",
+    ".claude/hooks/squad-inbox.sh",
+  ])
+    assert.ok(existsSync(join(repo, rel)), rel);
+  const mcp = JSON.parse(readFileSync(join(repo, ".mcp.json")));
+  assert.equal(mcp.mcpServers.squad.env.SQUAD_PERSONA, "inbox-worker");
+  const { hooks } = JSON.parse(
+    readFileSync(join(repo, ".claude/settings.json")),
+  );
+  for (const event of ["PostToolUse", "UserPromptSubmit"])
+    assert.match(hooks[event][0].hooks[0].command, /squad-inbox\.sh$/);
+  const installed = snapshot(home);
+  const check = run("install.sh", ["--check"], 1);
+  assert.equal(check.match(skipped)?.length, 1);
+  assert.doesNotMatch(check, /^(install|update|remove):/m);
+  assert.deepEqual(snapshot(home), installed);
+  run();
+  assert.deepEqual(snapshot(home), installed);
+  rmSync(join(repo, ".claude/commands/squad/join.md"));
+  assert.match(run("install.sh", ["--check"], 1), /install: .*join\.md/);
+  run("uninstall.sh");
+  assert.equal(existsSync(join(repo, ".claude")), false);
+  assert.equal(existsSync(join(repo, ".mcp.json")), false);
+  assert.equal(
+    readlinkSync(join(repo, ".agents/skills")),
+    "../defaults/.agents/skills",
+  );
+  assert.deepEqual(snapshot(target), original);
+});
+
+for (const action of ["refresh", "uninstall", "recover tracked metadata"]) {
+  test(`full-install ownership with a symlinked skills directory: ${action}`, () => {
+    const { repo, run } = fixture(`linked-skills-${action}`);
+    run();
+    const target = linkAgentsSkills(repo);
+    const original = snapshot(target);
+    const claude = join(repo, ".claude/skills/squad");
+    const receipt = join(claude, ".install-local.json");
+    if (action === "recover tracked metadata") rmSync(receipt);
+    if (action !== "uninstall") {
+      run();
+      for (const files of [
+        JSON.parse(readFileSync(receipt)).files,
+        JSON.parse(readFileSync(join(claude, "install-metadata.json")))
+          .artifacts,
+      ])
+        assert.ok(
+          Object.keys(files).every((rel) => !rel.startsWith(".agents/")),
+        );
+    }
+    run("uninstall.sh");
+    assert.equal(existsSync(claude), false);
+    assert.equal(
+      readlinkSync(join(repo, ".agents/skills")),
+      "../defaults/.agents/skills",
+    );
+    assert.deepEqual(snapshot(target), original);
+  });
+}
+
+test("ownership records still validate skipped skill paths and hashes", () => {
+  const { home, repo, run } = fixture("linked-skills-receipts");
+  run();
+  linkAgentsSkills(repo);
+  const claude = join(repo, ".claude/skills/squad");
+  const local = join(claude, ".install-local.json");
+  for (const [filename, key, diagnostic] of [
+    [local, "files", /invalid artifact in receipt/],
+    [
+      join(claude, "install-metadata.json"),
+      "artifacts",
+      /invalid tracked ownership artifact/,
+    ],
+  ]) {
+    const record = JSON.parse(readFileSync(filename));
+    const rel = ".agents/skills/squad/SKILL.md";
+    for (const [path, digest] of [
+      [rel, "bad hash"],
+      [rel + ".unknown", record[key][rel]],
+    ]) {
+      writeFileSync(
+        filename,
+        JSON.stringify({
+          ...record,
+          [key]: { ...record[key], [path]: digest },
+        }),
+      );
+      const before = snapshot(home);
+      assert.match(run("install.sh", [], 1), diagnostic);
+      assert.deepEqual(snapshot(home), before);
+    }
+    if (filename === local) rmSync(local);
+  }
+});
+
 test("CODEX_HOME is respected and one repo uninstall leaves global wiring intact", () => {
   const { repo, home, env, run } = fixture("global");
   run();
@@ -524,7 +648,9 @@ function snapshot(root) {
       if (stat.isDirectory()) walk(path);
       else
         result[path.slice(root.length)] = {
-          bytes: readFileSync(path).toString("base64"),
+          bytes: stat.isSymbolicLink()
+            ? readlinkSync(path)
+            : readFileSync(path).toString("base64"),
           mode: stat.mode,
           mtime: stat.mtimeMs,
         };
