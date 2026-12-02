@@ -105,7 +105,9 @@ test("--host installs versions/<version> from the release build, rendered for no
   // Nothing went into a consumer or a per-user release home.
   assert.deepEqual(readdirSync(root), ["squad"]);
   assert.deepEqual(readdirSync(tool), ["versions"]);
-  assert.equal(existsSync(join(env.HOME, ".local")), false);
+  // (pnpm's own store lives under ~/.local/share/pnpm, so only squad's homes are checked.)
+  assert.equal(existsSync(join(env.HOME, ".local", "share", "squad")), false);
+  assert.equal(existsSync(join(env.HOME, ".local", "bin")), false);
 });
 
 test("re-running the same version reports unchanged and touches nothing under the root", () => {

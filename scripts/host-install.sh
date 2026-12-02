@@ -195,6 +195,10 @@ build_stage "$stage" "$work"
 # path; a frozen tree is never installed into again, and without the record two
 # builds of one version are byte-identical.
 rm -f "$stage/node_modules/.modules.yaml" "$stage"/node_modules/.pnpm-workspace-state-*.json
+# pnpm's generated .bin shims are install-time artifacts, not part of the release
+# (the runtime starts from dist/index.js); two builds of one version need not
+# produce identical shims, and an immutable tree is compared byte for byte.
+find "$stage/node_modules" -type d -name .bin -prune -exec rm -rf -- {} +
 # The pack drops the exec bits the per-user install restores the same way.
 chmod +x "$stage/dist/index.js" "$stage/install.sh" "$stage/uninstall.sh"
 printf '%s\n' "$LAYOUT_VERSION" >"$stage/layout_version"
