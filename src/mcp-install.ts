@@ -64,16 +64,8 @@ export function configuredEntries(
   }
   const codexPath = codexConfigPath(env);
   if (existsSync(codexPath)) {
-    const section = codexSquadTable(readFileSync(codexPath, "utf8"));
-    const arg = section?.match(/^[ \t]*args\s*=\s*\[\s*"((?:[^"\\]|\\.)*)"/m)?.[1];
-    if (arg) {
-      try {
-        const runtime = JSON.parse(`"${arg}"`) as string;
-        if (isAbsolute(runtime)) entries.push({ source: codexPath, runtime });
-      } catch {
-        /* a TOML escape that is not valid JSON: skip it, like an unparseable .mcp.json */
-      }
-    }
+    const runtime = codexSquadTable(readFileSync(codexPath, "utf8"))?.firstArg;
+    if (runtime && isAbsolute(runtime)) entries.push({ source: codexPath, runtime });
   }
   return entries;
 }

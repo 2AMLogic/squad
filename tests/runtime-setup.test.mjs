@@ -111,12 +111,17 @@ test("doctor reports an informational opencode line whether or not it is configu
   }
 });
 
-test("doctor identifies the same missing runtime for bare and quoted Codex Squad keys", (t) => {
+test("doctor identifies the missing runtime for bare and quoted Codex Squad keys with or without a BOM", (t) => {
   const { repo, codexHome } = setup();
   t.after(() => cleanup(repo, codexHome));
   const config = join(codexHome, "config.toml");
   const runtime = join(repo, "missing.js");
-  for (const header of ["[mcp_servers.squad]", '[mcp_servers."squad"]']) {
+  for (const header of [
+    "[mcp_servers.squad]",
+    '[mcp_servers."squad"]',
+    "\uFEFF[mcp_servers.squad]",
+    '\uFEFF[mcp_servers."squad"]',
+  ]) {
     writeFileSync(config, `${header}\ncommand = "node"\nargs = ${JSON.stringify([runtime])}\n`);
     const res = run(repo, codexHome, ["doctor"]);
     assert.match(res.stdout, /\[info\] codex: tools yes /);
