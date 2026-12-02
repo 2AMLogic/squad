@@ -32,6 +32,18 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const object = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+// Linked install mode, host side (INSTALLER-CONTRACT.md L1, L2; #357): --host
+// installs into a shared link root instead of a consumer, and scripts/
+// host-install.sh owns it. The rest of this file is the consumer install.
+const HOST_OPTIONS = [
+  "--host",
+  "--root",
+  "--channel",
+  "--activate",
+  "--list",
+  "--prune",
+];
+const SHARED_OPTIONS = ["-y", "--dry-run", "-h", "--help"];
 
 function options() {
   const [action, ...args] = process.argv.slice(2);
@@ -48,9 +60,20 @@ function options() {
     reentry: false,
     inbox: false,
     waker: undefined,
+    host: null,
   };
-  let targetSeen = false;
-  for (const arg of args) {
+  const positionals = [];
+  let hostSeen = false;
+  let firstHostFlag = "";
+  let firstConsumerFlag = "";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (
+      arg.startsWith("-") &&
+      !HOST_OPTIONS.includes(arg) &&
+      !SHARED_OPTIONS.includes(arg)
+    )
+      firstConsumerFlag ||= arg;
     if (arg === "-y") opts.yes = true;
     else if (arg === "--no-codex") {
       opts.codex = false;
@@ -66,6 +89,28 @@ function options() {
     else if (arg === "--no-inbox") opts.inbox = false;
     else if (arg === "--waker") opts.waker = true;
     else if (arg === "--no-waker") opts.waker = false;
+    else if (HOST_OPTIONS.includes(arg)) {
+      const key = arg.slice(2);
+      const host = (opts.host ??= {
+        root: undefined,
+        channel: undefined,
+        activate: undefined,
+        list: false,
+        prune: false,
+        versions: [],
+      });
+      if (key === "host") hostSeen = true;
+      else {
+        firstHostFlag ||= arg;
+        if (key === "list" || key === "prune") host[key] = true;
+        else {
+          const value = args[++i];
+          if (value === undefined || value.startsWith("-"))
+            throw new Error(`${arg} requires a value`);
+          host[key] = value;
+        }
+      }
+    }
     else if (arg === "-h" || arg === "--help") {
       console.log(`usage: ./${action}.sh [options] [target-repo]
 Install/update copies canonical workflows for Claude, Codex and opencode. Modified or
@@ -81,6 +126,14 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --waker         opt-in: install a launchd/systemd user unit running
                   'squad waker --follow' (never enabled by a plain install)
   --no-waker      remove that unit if present (uninstall also removes it)
+  --host          linked install mode, host side: install this checkout's version
+                  under a shared link root (the same path on every machine)
+                  instead of into a consumer; takes no target, never prompts
+    --root <dir>    link root (default /opt/agent-tools)
+    --channel <n>   also point channel <n> at the installed version
+    --activate <v>  with --channel <n>: point channel <n> at version <v> instead
+    --list          print installed versions and the channels pointing at them
+    --prune [v...]  remove version trees no channel points at
   --check         read-only status against this source; nonzero means attention
   --dry-run       preflight and print planned changes without writing
   --global        uninstall only: also remove owned global Codex artifacts
@@ -94,15 +147,25 @@ untracked get a local .git/info/exclude entry. --check, --dry-run and
 uninstall never heal.`);
       process.exit(0);
     } else if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
-    else if (targetSeen)
-      throw new Error("only one target repository is accepted");
-    else {
-      opts.target = arg;
-      targetSeen = true;
-    }
+    else positionals.push(arg);
   }
   if (!["install", "uninstall"].includes(action))
     throw new Error("expected install or uninstall");
+  if (opts.host && !hostSeen) throw new Error(`${firstHostFlag} requires --host`);
+  if (opts.host) {
+    if (action !== "install") throw new Error("--host is an install option");
+    if (firstConsumerFlag)
+      throw new Error(
+        `${firstConsumerFlag} installs into a consumer; --host takes none`,
+      );
+    if (opts.host.prune) opts.host.versions = positionals;
+    else if (positionals.length)
+      throw new Error("--host takes no consumer argument; the link root is --root");
+    return opts;
+  }
+  if (positionals.length > 1)
+    throw new Error("only one target repository is accepted");
+  if (positionals.length) opts.target = positionals[0];
   if (opts.waker === true && action !== "install")
     throw new Error("--waker is an install option");
   if (opts.global && action !== "uninstall")
@@ -568,6 +631,7 @@ function escapeRe(text) {
 
 async function main() {
   const opts = options();
+  if (opts.host) return hostInstall(opts);
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   // Same reason as --reentry: a separate hook process cannot discover an
@@ -1033,6 +1097,28 @@ async function main() {
       : "removed unchanged managed artifacts; room data and machine-wide CLI links remain",
   );
   process.exitCode = plan.conflicts.length ? 1 : 0;
+}
+
+/**
+ * Linked install mode, host side (#357, INSTALLER-CONTRACT L1, L2): hand the
+ * parsed host options to scripts/host-install.sh, which shares the release
+ * build with the per-user install and never touches a consumer. `-y` is not
+ * forwarded: nothing outside a consumer is ever consented to by it (C3).
+ */
+function hostInstall(opts) {
+  const host = opts.host;
+  const args = [];
+  for (const key of ["root", "channel", "activate"])
+    if (host[key] !== undefined) args.push(`--${key}`, host[key]);
+  for (const key of ["list", "prune"]) if (host[key]) args.push(`--${key}`);
+  if (opts.dry) args.push("--dry-run");
+  const result = spawnSync(
+    "bash",
+    [join(source, "scripts/host-install.sh"), ...args, ...host.versions],
+    { stdio: "inherit" },
+  );
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
 }
 
 /**
