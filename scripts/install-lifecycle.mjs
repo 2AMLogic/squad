@@ -345,7 +345,7 @@ class Scope {
     }
     if (!removing) this.next.files[rel] = hash(desired);
   }
-  block(rel, begin, end, body) {
+  block(rel, begin, end, body, alternateBodies = []) {
     const path = safePath(this.root, rel),
       original = read(path),
       current = original ?? "";
@@ -360,7 +360,9 @@ class Scope {
     const existing = starts.length
       ? current.slice(starts[0].index, ends[0].index + end.length)
       : null;
-    const desired = `${begin}\n${body.trimEnd()}\n${end}`;
+    const wrap = (text) => `${begin}\n${text.trimEnd()}\n${end}`;
+    const desired = wrap(body);
+    const alternates = alternateBodies.map(wrap);
     const old = this.old.fragments?.[rel];
     if (old && (old.kind !== "block" || typeof old.text !== "string"))
       throw new Error(`invalid block receipt: ${rel}`);
@@ -372,7 +374,8 @@ class Scope {
       !old &&
       ["CLAUDE.md", "AGENTS.md"].includes(rel) &&
       existing !== null &&
-      legacy.blocks.includes(hash(existing));
+      (legacy.blocks.includes(hash(existing)) ||
+        alternates.includes(existing));
     if (
       existing !== null &&
       existing !== old?.text &&
@@ -688,6 +691,14 @@ async function main() {
         artifacts.delete(rel);
       }
     }
+    for (const rel of opencodeRels)
+      if (artifacts.has(rel))
+        artifacts.set(
+          rel,
+          artifacts
+            .get(rel)
+            .replaceAll(".agents/skills/squad/", ".claude/skills/squad/"),
+        );
     plan.note("skipped: .agents/skills/squad (.agents/skills is a symlink)");
   }
   const selectedMetaPaths = metaPaths.filter((rel) => !skipped.has(rel));
@@ -879,12 +890,24 @@ async function main() {
       throw new Error(
         `--${flag} persona conflicts with preserved MCP configuration`,
       );
-  const block = fs.readFileSync(
+  const canonicalBlock = fs.readFileSync(
     join(source, "skills/squad/instructions.md"),
     "utf8",
   );
+  const fallbackBlock = canonicalBlock.replaceAll(
+    ".agents/skills/squad/",
+    ".claude/skills/squad/",
+  );
+  const block = skipped.size ? fallbackBlock : canonicalBlock;
+  const alternateBlocks = [skipped.size ? canonicalBlock : fallbackBlock];
   for (const name of ["CLAUDE.md", "AGENTS.md"])
-    scope.block(name, "<!-- BEGIN SQUAD -->", "<!-- END SQUAD -->", block);
+    scope.block(
+      name,
+      "<!-- BEGIN SQUAD -->",
+      "<!-- END SQUAD -->",
+      block,
+      alternateBlocks,
+    );
   // Each opt-in hook script: requested explicitly, or already installed (an
   // ordinary refresh never silently drops a hook the operator opted into).
   // `events` is every settings.json hooks array the script is wired into; the

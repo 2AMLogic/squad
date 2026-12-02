@@ -102,6 +102,28 @@ test("a symlinked skills directory skips only the repo-scoped Squad bundle", () 
     ".claude/hooks/squad-inbox.sh",
   ])
     assert.ok(existsSync(join(repo, rel)), rel);
+  for (const rel of [
+    ...["join", "wait", "goals", "card", "clear", "fanout", "steward"].map(
+      (name) => `.opencode/commands/squad-${name}.md`,
+    ),
+    "AGENTS.md",
+    "CLAUDE.md",
+  ]) {
+    const text = readFileSync(join(repo, rel), "utf8");
+    assert.doesNotMatch(text, /\.agents\/skills\/squad\//, rel);
+    const paths = [...text.matchAll(/`([^`\s]+\.md)`/g)].map((m) => m[1]);
+    assert.ok(paths.length > 0, rel);
+    for (const ref of paths)
+      assert.ok(existsSync(join(repo, ref)), `${rel} -> ${ref}`);
+  }
+  assert.match(
+    readFileSync(join(repo, ".opencode/commands/squad-join.md"), "utf8"),
+    /\.claude\/skills\/squad\/SKILL\.md.*\.claude\/skills\/squad\/references\/join\.md/,
+  );
+  assert.equal(
+    readFileSync(join(repo, "AGENTS.md"), "utf8"),
+    readFileSync(join(repo, "CLAUDE.md"), "utf8"),
+  );
   const mcp = JSON.parse(readFileSync(join(repo, ".mcp.json")));
   assert.equal(mcp.mcpServers.squad.env.SQUAD_PERSONA, "inbox-worker");
   const { hooks } = JSON.parse(
@@ -120,7 +142,10 @@ test("a symlinked skills directory skips only the repo-scoped Squad bundle", () 
   assert.match(run("install.sh", ["--check"], 1), /install: .*join\.md/);
   run("uninstall.sh");
   assert.equal(existsSync(join(repo, ".claude")), false);
+  assert.equal(existsSync(join(repo, ".opencode")), false);
   assert.equal(existsSync(join(repo, ".mcp.json")), false);
+  assert.equal(existsSync(join(repo, "AGENTS.md")), false);
+  assert.equal(existsSync(join(repo, "CLAUDE.md")), false);
   assert.equal(
     readlinkSync(join(repo, ".agents/skills")),
     "../defaults/.agents/skills",
@@ -147,9 +172,19 @@ for (const action of ["refresh", "uninstall", "recover tracked metadata"]) {
         assert.ok(
           Object.keys(files).every((rel) => !rel.startsWith(".agents/")),
         );
+      for (const rel of [
+        ".opencode/commands/squad-join.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+      ]) {
+        const text = readFileSync(join(repo, rel), "utf8");
+        assert.doesNotMatch(text, /\.agents\/skills\/squad\//, rel);
+        assert.match(text, /\.claude\/skills\/squad\/SKILL\.md/, rel);
+      }
     }
     run("uninstall.sh");
     assert.equal(existsSync(claude), false);
+    assert.equal(existsSync(join(repo, ".opencode")), false);
     assert.equal(
       readlinkSync(join(repo, ".agents/skills")),
       "../defaults/.agents/skills",

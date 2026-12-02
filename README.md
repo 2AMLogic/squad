@@ -270,9 +270,11 @@ of that machine's existing MCP configuration.
 
 When `.agents` is a real directory and `.agents/skills` is a symlink, Squad
 skips the repo-scoped `.agents/skills/squad/` bundle during install, update, and
-uninstall. The link and its contents are preserved. `--dry-run` lists the skipped
-bundle and the remaining planned changes. `--check` checks the other selected
-destinations and exits nonzero because it could not evaluate the bundle.
+uninstall, and points the repo-local opencode commands and Squad instruction
+blocks at `.claude/skills/squad/`. The link and its contents are preserved.
+`--dry-run` lists the skipped bundle and the remaining planned changes.
+`--check` checks the other selected destinations and exits nonzero because it
+could not evaluate the bundle.
 
 Installation validates every selected destination and configuration before writing. It
 refuses symlink destinations, malformed JSON/TOML, malformed markers, and conflicting
