@@ -5,9 +5,9 @@ import {
   validateOutlinePath,
   type OutlinePublishOptions,
 } from "./outline.js";
-import { rebuildNode } from "./node-review-executor.js";
 import { buildRoomDoctorReport, commitExistsLocally, type RoomReviewRow } from "./room-doctor.js";
-import { nodeMetadata, nodeRevisions, recordNodeRevision, validateNodeMetadata, writeNodeMetadata, bindNodes, type NodeMetadata } from "./nodes.js";
+import * as nodes from "./nodes.js";
+import { recordNodeRevision, bindNodes, type NodeMetadata } from "./nodes.js";
 import { executeIntegration, type BankOptions } from "./integration-executor.js";
 import { IntegrationLedger, type IntegrationSubmission, type IntegrationFilter } from "./integration-ledger.js";
 import { resolveIntegration, validateIntegration, type IntegrationInput, type IntegrationState } from "./integration.js";
@@ -26,14 +26,12 @@ import { dirname } from "node:path";
 import { hostname } from "node:os";
 import { canonicalRoomDir, envMinutes, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
 import * as cards from "./cards.js";
-import { rowToCard } from "./cards.js";
 import type {
   Card,
   CardCreateFields,
   CardDetail,
   CardEvidence,
   CardPhase,
-  CardRow,
   CardUpdateFields,
   EvidenceType,
 } from "./cards.js";
@@ -41,7 +39,7 @@ import * as diverge from "./diverge.js";
 import type { DivergenceRound, DivergenceStatus, DivergenceSubmission } from "./diverge.js";
 import * as reviews from "./reviews.js";
 import * as steward from "./steward.js";
-import type { ReviewPriority, ReviewRequestView, ReviewRow, ReviewStatus } from "./reviews.js";
+import type { ReviewPriority, ReviewRequestView, ReviewStatus } from "./reviews.js";
 import { assertInboundAllowed, assertReplyAllowed, roomLabel } from "./routing.js";
 
 export interface Message {
@@ -708,23 +706,7 @@ export class Squad {
   }
 
   nodeCreate(fields: CardCreateFields & Partial<NodeMetadata>) {
-    return this.nodeTransaction(() => {
-      const metadata = validateNodeMetadata(this.db, null, {
-        dependencies: fields.dependencies ?? [],
-        artifacts: fields.artifacts ?? [],
-      });
-      this.touch();
-      const card = cards.cardCreate(this.cardContext(), fields);
-      writeNodeMetadata(this.db, card.id, metadata);
-      recordNodeRevision(
-        this.db,
-        card.id,
-        this.persona,
-        this.sessionId,
-        "created",
-      );
-      return this.nodeGet(card.id);
-    });
+    return nodes.nodeCreate(this.nodeContext(), fields);
   }
 
   nodeUpdate(
@@ -732,198 +714,25 @@ export class Squad {
     expectedRevision: number,
     fields: Partial<NodeMetadata>,
   ) {
-    return this.nodeTransaction(() => {
-      const node = this.nodeGet(id);
-      if (node.revision !== expectedRevision)
-        throw new Error("node: content revision changed; read node again");
-      if (
-        Object.keys(fields).some(
-          (key) => key !== "dependencies" && key !== "artifacts",
-        ) ||
-        !Object.keys(fields).length
-      )
-        throw new Error(
-          "node: update requires dependencies or artifacts; use card edit for research fields",
-        );
-      const metadata = validateNodeMetadata(this.db, id, {
-        ...nodeMetadata(this.db, id),
-        ...fields,
-      });
-      this.touch();
-      writeNodeMetadata(this.db, id, metadata);
-      recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
-      const updated = this.nodeGet(id);
-      if (updated.revision !== node.revision)
-        this.send(
-          `${this.persona} updated research node #${id}: ${Object.keys(fields).join(", ")}`,
-          "system",
-        );
-      return updated;
-    });
+    return nodes.nodeUpdate(this.nodeContext(), id, expectedRevision, fields);
   }
 
   /** Pure read: presence, leases, cursor and node history are never changed. */
   nodeGet(id: number) {
-    return this.nodeTransaction(() => this.nodeGetSnapshot(id));
-  }
-
-  private nodeGetSnapshot(id: number) {
-    if (!Number.isSafeInteger(id) || id < 1)
-      throw new Error("node: invalid node ID");
-    const row = this.db
-      .prepare("SELECT * FROM science_cards WHERE id = ?")
-      .get(id) as CardRow | undefined;
-    if (!row) throw new Error(`node: no science card with id ${id}`);
-    const revisions = nodeRevisions(this.db, id),
-      revision = revisions.at(-1)?.revision ?? null;
-    const configuration = this.integrationGet();
-    const links = (
-      this.db
-        .prepare(
-          "SELECT revision, attempt_id FROM node_integrations WHERE card_id = ? ORDER BY attempt_id",
-        )
-        .all(id) as { revision: number; attempt_id: string }[]
-    ).map((link) => {
-      const attempt = this.integrationAttempt(link.attempt_id);
-      return {
-        ...link,
-        current: link.revision === revision,
-        status: attempt.status,
-        config_revision: attempt.config_revision,
-        current_configuration:
-          configuration.config !== null &&
-          configuration.revision === attempt.config_revision,
-        source_commits: attempt.commits,
-        selection: attempt.selection,
-        integrated:
-          attempt.evidence.filter((e) => e.event.kind === "verified").at(-1)
-            ?.event ?? null,
-      };
-    });
-    const reviews = (
-      this.db
-        .prepare(
-          "SELECT request_key, receipt_json FROM node_reviews WHERE card_id=? ORDER BY rowid",
-        )
-        .all(id) as { request_key: string; receipt_json: string }[]
-    ).map((row) => {
-      const receipt = JSON.parse(row.receipt_json);
-      return {
-        ...receipt,
-        request_key: row.request_key,
-        current:
-          receipt.revision === revision &&
-          receipt.config_revision === configuration.revision &&
-          configuration.config !== null,
-      };
-    });
-    return {
-      ...rowToCard(row),
-      ...nodeMetadata(this.db, id),
-      revision,
-      revisions,
-      evidence: this.db
-        .prepare(
-          "SELECT * FROM science_card_evidence WHERE card_id = ? ORDER BY id",
-        )
-        .all(id),
-      transitions: this.db
-        .prepare(
-          "SELECT * FROM science_card_transitions WHERE card_id = ? ORDER BY id",
-        )
-        .all(id),
-      integrations: links,
-      banked: links.some(
-        (link) =>
-          link.current &&
-          link.current_configuration &&
-          link.status === "verified",
-      ),
-      reviews,
-      review_builds: this.db
-        .prepare(
-          "SELECT b.review_id, b.build_json FROM node_review_builds b JOIN node_reviews r ON r.id=b.review_id WHERE r.card_id=? ORDER BY b.rowid",
-        )
-        .all(id)
-        .map((row) => ({
-          review_id: row.review_id,
-          build: JSON.parse(row.build_json as string),
-        })),
-      review_requests: this.db
-        .prepare(
-          "SELECT n.*, r.status, r.target, r.expires_ts FROM node_review_requests n JOIN review_requests r ON r.id=n.request_id WHERE n.card_id=? ORDER BY n.request_id",
-        )
-        .all(id),
-      review_status:
-        [...reviews]
-          .sort((a, b) => String(b.completed_ts ?? b.created_ts).localeCompare(String(a.completed_ts ?? a.created_ts)))
-          .find((r) => r.current && ["approved", "rejected"].includes(r.status))
-          ?.status ?? "unreviewed",
-    };
+    return nodes.nodeGet(this.nodeContext(), id);
   }
 
   nodeList() {
-    return this.nodeTransaction(() =>
-      this.nodeSnapshots().map((node) => ({
-        id: node.id,
-        title: node.title,
-        question: node.question,
-        phase: node.phase,
-        revision: node.revision,
-        dependencies: node.dependencies,
-        artifacts: node.artifacts,
-        banked: node.banked,
-        review_status: node.review_status,
-      })),
-    );
+    return nodes.nodeList(this.nodeContext());
   }
 
   /** Every full node snapshot in ascending id order, one read inside the caller's transaction. */
   private nodeSnapshots() {
-    return (
-      this.db.prepare("SELECT id FROM science_cards ORDER BY id").all() as {
-        id: number;
-      }[]
-    ).map(({ id }) => this.nodeGetSnapshot(id));
+    return nodes.nodeSnapshots(this.nodeContext());
   }
 
   nodeClaim(id: number, expectedRevision: number, target?: string) {
-    return this.nodeTransaction(() => {
-      const node = this.nodeGet(id);
-      if (node.revision !== expectedRevision)
-        throw new Error(
-          "node: content revision changed; open a fresh revision request",
-        );
-      const reviewer = target ?? this.integrationGet().config?.steward;
-      if (typeof reviewer !== "string" || !reviewer.trim())
-        throw new Error("node: named reviewer or configured steward required");
-      const existing = this.db
-        .prepare(
-          `SELECT r.* FROM review_requests r JOIN node_review_requests n ON n.request_id=r.id WHERE n.card_id=? AND n.revision=? AND r.status IN ('pending','claimed') AND (r.expires_ts IS NULL OR r.expires_ts > ?) ORDER BY r.id LIMIT 1`,
-        )
-        .get(id, expectedRevision, now()) as ReviewRow | undefined;
-      if (existing && existing.target !== reviewer)
-        throw new Error(
-          "node: active review targets another reviewer; its requester or target must cancel it explicitly",
-        );
-      const review = existing
-        ? reviews.rowToReview(existing)
-        : this.reviewOpen(
-            reviewer,
-            `Independently review node #${id} revision ${expectedRevision}`,
-            { refs: [`node:${id}@${expectedRevision}`] },
-          );
-      if (!existing)
-        this.db
-          .prepare("INSERT INTO node_review_requests VALUES (?, ?, ?)")
-          .run(review.id, id, expectedRevision);
-      return {
-        claim: this.claim(`node:${id}`),
-        review,
-        node_id: id,
-        revision: expectedRevision,
-      };
-    });
+    return nodes.nodeClaim(this.nodeContext(), id, expectedRevision, target);
   }
 
   async nodeReview(
@@ -936,257 +745,44 @@ export class Squad {
     },
     options: BankOptions = {},
   ) {
-    if (
-      !Number.isSafeInteger(requestId) ||
-      requestId < 1 ||
-      !input ||
-      Object.keys(input).some(
-        (k) =>
-          !["request_key", "attempt_id", "verdict", "rationale"].includes(k),
-      ) ||
-      !["approve", "reject"].includes(input.verdict) ||
-      [input.request_key, input.attempt_id, input.rationale].some(
-        (v) => typeof v !== "string" || !v.trim() || v.includes("\0"),
-      )
-    )
-      throw new Error("node review: invalid input");
-    const timeout = options.build_timeout_ms ?? 1_800_000;
-    if (
-      !Number.isSafeInteger(timeout) ||
-      timeout < 1000 ||
-      timeout > 86_400_000
-    )
-      throw new Error("node review: build_timeout_ms must be 1000..86400000");
-    const reviewer = this.persona;
-    const payload = JSON.stringify({
-      requestId,
-      reviewer,
-      request_key: input.request_key,
-      attempt_id: input.attempt_id,
-      verdict: input.verdict,
-      rationale: input.rationale,
-    });
-    const setup = this.nodeTransaction(() => {
-      const prior = this.db
-        .prepare("SELECT * FROM node_reviews WHERE request_key=?")
-        .get(input.request_key) as
-        | { payload_json: string; receipt_json: string; lease_expires: number }
-        | undefined;
-      if (prior) {
-        if (prior.payload_json !== payload)
-          throw new Error(
-            "node review: request_key already used with different actor or payload",
-          );
-        const receipt = JSON.parse(prior.receipt_json);
-        if (receipt.status !== "running") return { receipt };
-        if (prior.lease_expires > Date.now())
-          throw new Error("node review: verification already running");
-        // An interrupted process has no completed build proof. Retain that fact.
-        receipt.status = "failed";
-        receipt.error =
-          "verification interrupted before durable completion; use a fresh request key";
-        this.db
-          .prepare("UPDATE node_reviews SET receipt_json=? WHERE request_key=?")
-          .run(JSON.stringify(receipt), input.request_key);
-        return { receipt };
-      }
-      const request = this.reviewRow(requestId);
-      if (
-        request.status !== "claimed" ||
-        request.claimed_by !== reviewer ||
-        request.target !== reviewer
-      )
-        throw new Error(
-          "node review: only the claimed request's reviewer may verify",
-        );
-      const binding = this.db
-        .prepare(
-          "SELECT card_id, revision FROM node_review_requests WHERE request_id=?",
-        )
-        .get(requestId) as { card_id: number; revision: number } | undefined;
-      if (!binding)
-        throw new Error("node review: request is not bound to a node");
-      const node = this.nodeGet(binding.card_id);
-      if (node.revision !== binding.revision)
-        throw new Error(
-          "node review: stale content revision; open a fresh request",
-        );
-      const attempt = this.integrationAttempt(input.attempt_id);
-      const linked = node.integrations.find(
-        (link) =>
-          link.attempt_id === attempt.id && link.revision === binding.revision,
-      );
-      const verified = attempt.evidence
-        .map((e) => e.event)
-        .reverse()
-        .find((e) => e.kind === "verified");
-      if (
-        !linked ||
-        !linked.current_configuration ||
-        attempt.status !== "verified" ||
-        verified?.kind !== "verified"
-      )
-        throw new Error(
-          "node review: exact node revision requires a verified bank under current configuration",
-        );
-      if (
-        request.requested_by === reviewer ||
-        attempt.submitted_by === reviewer ||
-        node.created_by === reviewer ||
-        node.revisions.some(
-          (r) =>
-            r.actor === reviewer ||
-            (r.session_id !== null && r.session_id === this.sessionId),
-        )
-      )
-        throw new Error(
-          "node review: contributing author cannot independently review their own node",
-        );
-      this.touch();
-      const receipt = {
-        id: randomUUID(),
-        request_id: requestId,
-        request_created_ts: request.created_ts,
-        node_id: binding.card_id,
-        revision: binding.revision,
-        attempt_id: attempt.id,
-        config_revision: attempt.config_revision,
-        reviewer,
-        session_id: this.sessionId,
-        identity_id: this.identityId,
-        provider: this.automaticIdentity?.provider ?? null,
-        model: this.automaticIdentity?.model ?? null,
-        commit: verified.commit,
-        tree: verified.tree,
-        verdict: input.verdict,
-        rationale: input.rationale,
-        status: "running",
-        created_ts: now(),
-        completed_ts: null as string | null,
-        build: null as Awaited<ReturnType<typeof rebuildNode>> | null,
-      };
-      this.db
-        .prepare("INSERT INTO node_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(
-          receipt.id,
-          input.request_key,
-          requestId,
-          binding.card_id,
-          binding.revision,
-          payload,
-          JSON.stringify(receipt),
-          Date.now() + 120_000,
-        );
-      return { receipt, attempt };
-    });
-    if (!setup.attempt) return setup.receipt;
-    const { receipt, attempt } = setup;
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    options.signal?.addEventListener("abort", abort, { once: true });
-    if (options.signal?.aborted) controller.abort();
-    const timer = setInterval(() => {
-      try {
-        const changed = this.db
-          .prepare(
-            "UPDATE node_reviews SET lease_expires=? WHERE id=? AND lease_expires>? AND json_extract(receipt_json, '$.status')='running'",
-          )
-          .run(Date.now() + 120_000, receipt.id, Date.now());
-        if (!changed.changes) throw new Error("node review: runner lease lost");
-        this.touch();
-      } catch {
-        controller.abort();
-      }
-    }, 10_000);
-    try {
-      receipt.build = await rebuildNode(attempt, receipt.commit, receipt.tree, {
-        ...options,
-        signal: controller.signal,
-      });
-      return this.nodeTransaction(() => {
-        const stored = this.db
-          .prepare(
-            "SELECT receipt_json, lease_expires FROM node_reviews WHERE id=?",
-          )
-          .get(receipt.id) as
-          | { receipt_json: string; lease_expires: number }
-          | undefined;
-        if (!stored) return { ...receipt, status: "cancelled" };
-        this.db
-          .prepare("INSERT OR IGNORE INTO node_review_builds VALUES (?, ?)")
-          .run(receipt.id, JSON.stringify(receipt.build));
-        const prior = JSON.parse(stored.receipt_json);
-        if (prior.status !== "running") return prior;
-        const request = this.reviewRow(requestId),
-          node = this.nodeGet(receipt.node_id);
-        receipt.status =
-          stored.lease_expires <= Date.now() || controller.signal.aborted
-            ? "failed"
-            : request.status === "cancelled"
-              ? "cancelled"
-              : this.persona !== reviewer ||
-                  request.status !== "claimed" ||
-                  request.claimed_by !== reviewer ||
-                  request.target !== reviewer ||
-                  request.created_ts !== receipt.request_created_ts ||
-                  !node.integrations.some(
-                    (link) =>
-                      link.attempt_id === receipt.attempt_id &&
-                      link.revision === receipt.revision &&
-                      link.status === "verified" &&
-                      link.current_configuration,
-                  ) ||
-                  node.revision !== receipt.revision ||
-                  this.integrationGet().revision !== receipt.config_revision
-                ? "stale"
-                : receipt.build!.exit_code !== 0 || !receipt.build!.clean
-                  ? "failed"
-                  : input.verdict === "approve"
-                    ? "approved"
-                    : "rejected";
-        receipt.completed_ts = now();
-        this.db
-          .prepare(
-            "UPDATE node_reviews SET receipt_json=?, lease_expires=0 WHERE id=?",
-          )
-          .run(JSON.stringify(receipt), receipt.id);
-        if (receipt.status === "approved" || receipt.status === "rejected")
-          this.reviewResolve(requestId, input.rationale);
-        return receipt;
-      });
-    } finally {
-      clearInterval(timer);
-      options.signal?.removeEventListener("abort", abort);
-    }
+    return nodes.nodeReview(this.nodeContext(), requestId, input, options);
   }
+
   nodeSubmit(
     id: number,
     expectedRevision: number,
     requestKey: string,
     configRevision: number,
   ) {
-    const node = this.nodeGet(id);
-    if (node.revision !== expectedRevision)
-      throw new Error("node: content revision changed; read node again");
-    const commits = [...new Set(node.artifacts.map((a) => a.commit))];
-    if (commits.length !== 1)
-      throw new Error(
-        "node: submission requires artifacts from one source commit",
-      );
-    const theorems = [...new Set(node.artifacts.map((a) => a.theorem))];
-    return this.integrationSubmit({
-      request_key: requestKey,
-      config_revision: configRevision,
-      commits,
-      node_refs: [String(id)],
-      node_revisions: { [id]: expectedRevision },
-      selection: {
-        paths: node.artifacts.map((a) => a.path),
-        ...(theorems.length === 1 && theorems[0] !== undefined
-          ? { theorem: theorems[0] }
-          : {}),
-      },
-    });
+    return nodes.nodeSubmit(
+      this.nodeContext(),
+      id,
+      expectedRevision,
+      requestKey,
+      configRevision,
+    );
+  }
+
+  private nodeContext(): nodes.NodeContext {
+    return {
+      db: this.db,
+      persona: () => this.persona,
+      sessionId: () => this.sessionId,
+      identityId: this.identityId,
+      provider: this.automaticIdentity?.provider ?? null,
+      model: this.automaticIdentity?.model ?? null,
+      nodeTransaction: (fn) => this.nodeTransaction(fn),
+      touch: () => this.touch(),
+      send: (body, kind) => this.send(body, kind),
+      claim: (path) => this.claim(path),
+      cardContext: () => this.cardContext(),
+      reviewContext: () => this.reviewContext(),
+      reviewOpen: (target, body, opts) => this.reviewOpen(target, body, opts),
+      reviewResolve: (id, resolution) => this.reviewResolve(id, resolution),
+      integrationGet: () => this.integrationGet(),
+      integrationAttempt: (id) => this.integrationAttempt(id),
+      integrationSubmit: (input) => this.integrationSubmit(input),
+    };
   }
 
   /** Durable authoritative state, available to every identity without touching presence. */
@@ -2634,9 +2230,5 @@ export class Squad {
 
   private reviewContext(): reviews.ReviewContext {
     return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
-  }
-
-  private reviewRow(id: number): ReviewRow {
-    return reviews.reviewRow(this.reviewContext(), id);
   }
 }
