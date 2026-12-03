@@ -2356,7 +2356,12 @@ same head: every changed file is an added/modified byte-copy (blob SHA) of its
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
 exact-match entry, and the two whose source is named differently map as
 `.loom/README.md` to `defaults/.loom-README.md` and `.loom/pricing.json` to
-`defaults/pricing.json`. Operator ruling r7-q33
+`defaults/pricing.json`. A `defaults/` entry that is a symlink at the tag is
+read through the link, to its target's blob (#16338): `resync-installed.sh`
+copies it dereferenced, while the forge reports the link as a file carrying
+the link's own blob, which never equals the copy's. A target outside
+`defaults/`, absent, itself a symlink, or an unreadable link or target holds,
+naming the path. Operator ruling r7-q33
 makes the release tag the review point for gate content, so **byte-identical
 merge-gate files land without a Judge**, provided the tag is a published,
 non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
@@ -2821,82 +2826,33 @@ and authoritative arm stamping in outcome records remain tracked on #8055.
 
 ## Token pool provisioning for managed repos (#3938)
 
-The multi-workspace work finder measures the token pool **once per tick from the
-daemon's primary workspace** (`fallback_root`) and uses it as the single global
-concurrency budget — token accounts are a *machine-level* resource, so the cap is
-never replicated per repo. But each dispatched sweep runs `spawn-claude.sh` with
-its `current_dir` set to **its own** repo root, and `spawn-claude.sh` resolves the
-token pool from that repo. A freshly-installed **consumer repo has no
-`.loom/tokens/` of its own** — only the primary workspace was bootstrapped — so
-every cross-repo dispatch used to hard-fail instantly with `EX_CONFIG`
-("Run `loom-daemon tokens bootstrap` …"), burning a dispatch slot per tick on children
-that died in ~2s.
+The work finder reads `autonomous.workFinder.maxConcurrent` each tick and applies
+that sweep limit across all managed repositories.
 
-**Fix — a shared machine-level pool with a per-repo fallback.** Token selection
-and *all* pool-state bookkeeping resolve the effective pool directory as:
+The daemon and Claude workers resolve the same machine-level pool directory
+(`~/.loom/tokens/` by default, or `LOOM_SHARED_TOKENS_DIR`). Claude workers
+across repositories share account quotas and selection state, including the
+ranking, allowlist, and accounts marked bad. The daemon's `token_pool_size`
+counts `*.token` files in that directory, including files for accounts that
+selection skips.
 
-1. the **per-repo** pool `<repo>/.loom/tokens/` when it holds `*.token` files
-   **and that workspace is not inside a git worktree** — inside one it is
-   refused outright (issue #9135: OAuth credentials must never live in a
-   repository checkout; the refusal is reported with a migration path, and the
-   pool is never read or deleted);
-2. else the **shared** machine-level pool `~/.loom/tokens/` (override
-   `LOOM_SHARED_TOKENS_DIR`; set it empty to disable the fallback) — the only
-   *supported* location, and the only destination `tokens bootstrap` /
-   `import-from-monitor` will write to;
-3. else the per-repo path (so a truly-unbootstrapped repo still surfaces a clear
-   "run bootstrap" error) — except when step 1 was refused, where resolution
-   fails closed on a path that can hold no credentials rather than readmitting
-   the in-worktree pool.
-
-Crucially, the **state files** (`.bad_tokens`, `.failure_counts`, `.ranking`,
-`.allowlist`) are read/written in *whichever pool directory was selected* — so a
-consumer repo dispatching against the shared pool shares one `.bad_tokens` /
-`.ranking` truth with every other repo. Pool state is **never forked per repo**,
-which is what keeps the token-capacity backpressure accounting (#3907/#3930)
-consistent. The Rust `token_pool_size` applies the same per-repo→shared
-resolution, so the daemon's reported pool matches what the spawn path can
-actually pick.
-
-**Provisioning a managed-repo pool.** Bootstrap the shared pool once per machine:
-
-```bash
-# Preferred on a host running llm-monitor — reads the live credential store
-# (~/.llm-monitor/usage.db, or ~/.claude-monitor on 1.x -> oauth_credentials, mode=ro), so no
-# accounts.env is needed on this machine at all:
-loom-daemon tokens import-from-monitor --shared   # writes ~/.loom/tokens (override LOOM_SHARED_TOKENS_DIR)
-loom-daemon tokens check --ranking                # ranks the effective pool (shared when no per-repo pool)
-
-# Without llm-monitor — materialize from the accounts.env snapshot instead:
-loom-daemon tokens bootstrap --shared      # writes ~/.loom/tokens (override LOOM_SHARED_TOKENS_DIR)
-loom-daemon tokens check --ranking         # ranks the effective pool (shared when no per-repo pool)
-```
-
-Every consumer repo the daemon dispatches into then falls back to that one pool —
-no per-repo `loom-daemon tokens bootstrap` required. A repo that *wants* its own isolated
-pool can still `loom-daemon tokens bootstrap` locally; the per-repo pool always wins.
-Selection sources (`~/.llm-monitor/accounts.env` — `~/.claude-monitor` on 1.x; see
-token-pool.md "Monitor directory resolution" — and repo-local `.env`) are
-unchanged for `bootstrap` — `--shared` only redirects the *destination* of the
-materialized pool. `import-from-monitor` bypasses `accounts.env` entirely and
-takes claude-monitor as authoritative for pool membership (use `loom-daemon tokens pin`
-to restrict which accounts the selector may pick). If accounts later go
-`blocked` on revoked tokens, `bootstrap --force` cannot recover — the
-`accounts.env` snapshot is itself what went stale — run
-`loom-daemon tokens import-from-monitor --force && loom-daemon tokens check --ranking`
-instead; without `--force` a rolled token is reported as drift and left alone,
-and the command exits `2`. See "Importing live tokens from claude-monitor" in
-the root `CLAUDE.md` for the full behavior.
+Provision that pool **once per machine** with the
+[bootstrap recipe](token-pool.md#bootstrapping-the-pool) (`loom-daemon tokens
+bootstrap`, or `tokens import-from-monitor` on a host running llm-monitor — see
+[Importing live tokens from claude-monitor](token-pool.md#importing-live-tokens-from-claude-monitor-4006)).
+Both commands write **only** to the shared pool: omitting `--shared` does not
+create an isolated per-repo pool. Storage rules and the migration path for a legacy
+`<repo>/.loom/tokens/` pool are in [The shared machine-level pool is the only
+supported location](token-pool.md#the-shared-machine-level-pool-is-the-only-supported-location-4642-9135).
 
 ### `status` reports the resolved pool directory, not a cwd-derived guess (#4292)
 
 Every surface that reads or writes the token pool — `loom-daemon status`, `tokens
 select` / `check` / `pin` / `unpin` / `unblock` / `mark-bad`, and the daemon's own
 token-ranking self-refresh loop (`autonomous.tokenRankingRefresh`, above) —
-resolves through the **same** precedence (env override `LOOM_SHARED_TOKENS_DIR`
-disables/redirects the shared fallback; otherwise per-repo
-`<workspace>/.loom/tokens/` wins when it holds `*.token` files, else the shared
-`~/.loom/tokens/`). Before #4292, `loom-daemon status` computed its per-token usage
+resolves through the **same** precedence, documented once in token-pool.md →
+[Full anchoring precedence, and machine-level daemon startup (#4292)](token-pool.md#full-anchoring-precedence-and-machine-level-daemon-startup-4292).
+Before #4292, `loom-daemon status` computed its per-token usage
 table **client-side** from the invoking process's own `cwd`
 (`resolve_tokens_workspace(".")`), independently of the pool directory the
 *daemon* itself resolved for `token_pool_size`.
@@ -10208,7 +10164,8 @@ preserves (fail closed):
    or file-backed mapping under the root. Linux checks procfs, including each
    userspace process’s memory maps even after it closes the file descriptor.
    Incomplete process visibility preserves the root. macOS checks the full
-   `lsof` listing against the process table.
+   `lsof` listing against the process table. On a shared Linux worker, a denied
+   `cwd` read can leave this check inconclusive (see below).
 4. the idle walk finds no writes in the last 24 h. An unreadable subtree
    preserves the root. The walk stops descending after 50,000 directories,
    so a recent write in an unexamined subtree can be missed.
@@ -10225,6 +10182,17 @@ preserves (fail closed):
    must have no stash.
 6. the root itself is at least `scratchReclaim.maxAgeHours` old.
 
+**Gate 3 on a shared Linux worker.** An unprivileged daemon can get `EACCES`
+when it reads `/proc/<pid>/cwd` for another user's process. If that error ends
+the scan for a root, the reaper preserves it with the reason
+`process activity under the root could not be verified`. If the scan finds a
+process using the root first, it records that activity as the reason. A root
+preserved before the scan keeps its own reason, such as `linked ticket is open`.
+When the scan clears no candidate, the preview reports zero planned roots and
+zero planned bytes. Those totals alone give no evidence that an otherwise
+eligible root passed gate 3. Read the path and reason for each preserved root
+after the counts in the info log.
+
 During live removal the reaper opens each directory without following symlinks,
 rechecks its mount and grants owner write access to read-only directories.
 It unlinks entries relative to the open directory and runs `git worktree prune`
@@ -10234,8 +10202,8 @@ For each eligible root it publishes `daemon.scratch_root.reaped` with
 `path`, `bytes`, `ticket`, `repo` and `dry_run: true`. `bytes` is the
 apparent size, the sum of file lengths; sparse files and hard links make it
 differ from the space removal frees. The summary
-includes the planned count and apparent bytes, and the reason for each preserved
-root. A preview that frees no space still counts as an empty eager pass
+includes the planned count, apparent bytes and preserved count.
+A preview that frees no space still counts as an empty eager pass
 when the other reclaim tiers also finish empty.
 
 Live removal requires an explicit `dryRun: false` or
@@ -11663,7 +11631,15 @@ configured; when its limit resets, the next spawn returns to it:
   selection-time fallback. The issue-sweep path's insta-crash quarantine
   tally already exempts these banners (`account-exhaustion` re-attribution,
   #4122/#4501); a kill is still counted by the PR-less retry bound, unlike a step's uncharged
-  `provider_exhausted` end.
+  `provider_exhausted` end. A native (OpenCode) launch that **ended** on a
+  provider rate limit — the captured Z.ai `1302`, #16599 — is the same
+  uncharged refusal under its own token, `rate_limited`: the ledger records
+  `refused`/`rate_limited`, the captain release `rate_limited` ends the row
+  with no hold, the lease reap writes no no-verdict record, and the role
+  attempt and the `loom.sweep` close say `step-rate-limited` / `rate-limited`.
+  It counts whether the limit came before any model step or after useful
+  work; a 429 the harness retried **past** is not the run's outcome and never
+  takes one. No step-down applies to it.
 
 `roles` restricts the dispatched subset (an explicit empty array runs none;
 unknown names are ignored with a warning). **It is an allowlist, not an

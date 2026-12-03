@@ -983,6 +983,13 @@ same key and the same rules, so step duration and load can be read by size:
   is the model the child's run span names). Absent, never empty, when neither
   names one. `loom.role_draw.model` / `loom.step.model_selected` stay the
   draw's selection beside them.
+- **The API account that launched** (#16598), so a provider-exhausted attempt
+  is countable per account with no join: a `loom.role_attempt` carries
+  `loom.pool.key` — copied off its own `loom.runtime.run` child at the close
+  like `loom.model`, and independently of it — whenever the launch selected
+  an API-key pool account (see [Pool seat](#pool-seat-15291-15418)). Absent,
+  never empty, for an environment credential, a gateway route, a subscription
+  seat, or when the attempt's run spans disagree on the label.
 - **The step's `loom.sweep` close** (#12253) carries the same
   `loom.story_points` the step was spawned with, so step duration by
   `(loom.role, loom.story_points)` is one query.
@@ -1490,7 +1497,7 @@ the parser accepts all three, one test each). The close carries, beside the
 |---|---|
 | `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). A Champion step writes a `CHAMPION-STEP` line instead, so it closes `none` here; its class is on its `pass.verdict` record. |
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. Absent when the class is `none`. A later issue may close the vocabulary. |
-| `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no line (`class=none`, including every Champion step, whose `CHAMPION-STEP` line is not a `LOOM_STEP_OUTCOME`), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on `provider-exhausted`. Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
+| `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no line (`class=none`, including every Champion step, whose `CHAMPION-STEP` line is not a `LOOM_STEP_OUTCOME`), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on a provider refusal (`provider-exhausted` #13966 or `rate-limited` #16599: the ledger records the refusal whatever the forge shows). Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
 | `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v1`). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
 | `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v1` (the line-only fallback). |
 | `loom.step.outcome.head_sha` | The head the verdict was evaluated against: the write's own `--sha`, else the latest head `forge verdict-gate --sha` journaled before that write. A line-only verdict uses the latest evaluation for that PR in the step. Absent when neither named one — never a fresh read of the PR tip, so a head that moved after the evaluation cannot misattribute the reviewed commit. |
@@ -2626,7 +2633,11 @@ native-harness launch uses its model profile's optional `billing` field
 (`subscription` | `api` | `local`, e.g. `zai-flash` is the flat-rate z.ai
 coding plan) and, when absent, treats a profile that reads a provider
 credential as metered (`api`/`api-key`) and a credential-less one as
-`unknown`. An LLM-gateway route is always `api`/`api-key`. Usage spans copy
+`unknown`. An LLM-gateway route (#9473) is a routing change, not a billing
+class: the declaration above is read first, so a profile that declares
+`subscription` stays `subscription`/`api-key` through the gateway (#16194,
+reversing #10749's "always `api`/`api-key`"), and only an undeclared or
+non-`subscription` profile falls back to `api`/`api-key`. Usage spans copy
 the class from the launch's `loom.runtime.run` span (role ticks: from the
 launch record's `llmBilling`/`llmCredentialKind`, else the runtime), and only
 when that launch is established — otherwise they say `unknown`:
@@ -2647,7 +2658,9 @@ Count `unknown` separately — never as `api` nor as `subscription`. Only this
 closed vocabulary and the profile name are emitted by these three attributes:
 no key value or token path. (The account name rides its own key,
 [`llm.account`](#pool-seat-15291-15418).) Sum metered spend per day with
-`llm.billing = api` grouped by `llm.provider.profile`.
+`llm.billing = api` grouped by `llm.provider.profile`; a gateway-routed
+profile that declares `subscription` is counted there as `subscription`,
+not `api` (#16194).
 
 A trace can hold both scopes for one `loom.sweep_id`. **Total per `loom.sweep_id` from its
 `execution` spans when present, else from the sum of its `attempt` spans —
@@ -2720,6 +2733,7 @@ failures and usage can be counted per seat instead of per provider:
 |---|---|---|
 | `llm.account` | a validated account name (`agent-2`, `zai-seat-7`, …) | Present whenever the launch resolved a pool seat. |
 | `loom.codex.account` | the identical value | Codex only: #15291's original key, kept as a transition alias. |
+| `loom.pool.key` | a validated account name | #16598: the API-key pool's selection alone, on `loom.runtime.run` (and the accepted `loom.runtime.preflight`, the same launch identity) and — copied at its close — on the `loom.role_attempt` above. Absent for a Claude or Codex subscription seat, an environment credential and a gateway route. |
 
 The value is the seat **resolved for the child**, never a name the launcher
 merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
@@ -2727,6 +2741,14 @@ merely inherited — a Claude token seat, a Codex seat and an API-key pool seat
 passes the conservative account charset the egress proxy accepts; otherwise the
 key is absent, never redacted or rewritten. No key, token or path is emitted
 under either key.
+
+`loom.pool.key` (#16598) is the API-key pool's own decision under its own
+key. `llm.account` names whichever seat the launch resolved, a Claude or Codex
+subscription seat included, so it cannot group provider-exhausted attempts by
+API account; `loom.pool.key` carries the label only when the pool selected it,
+and the `loom.role_attempt` above the run takes it at its close (see
+[`tracing.md`](tracing.md)), beside `loom.model` and on the same agreement
+rule.
 
 Where each runtime's seat is resolved:
 
@@ -3145,7 +3167,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v2`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715) |
 | `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
@@ -3156,17 +3178,38 @@ projected reason, so `passVerdictQuery` still parses both):
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
 
-**Champion merge gate (`champion_merge_v2`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
-`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`, `merge_rc<N>`,
+`verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
+`broker_unavailable`, `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
 `failed` or `unclassified`. A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
+
+**`broker_unavailable` (v3, #16588).** The session that ran the step could not
+resolve or probe the status broker the target requires
+(`forge.mergeQueue.statusCommand` invisible from its checkout — a private-clone
+container or another isolated checkout — or a broker whose `--dry-run` probe
+refused). `forge merge-queue step` prints
+`LOOM-MERGE-QUEUE-REFUSED pr=<N> reason=broker_unavailable` before any grant,
+direct status write or enqueue; Step 3 surfaces it as
+`CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE`; the step ends
+`CHAMPION-STEP … outcome=requeued reason=broker_unavailable` and releases its
+lease with the same token. The ledger reads the token from that line
+(`ledger_reason=broker_unavailable`, class `noop`), the captain's release is
+the neutral outcome `broker_unavailable` (the row ends, nothing held, no
+no-progress rung, the fast-fail streak untouched), and the local ledger cools
+the pair for the refusal window only — a placement miss is never a repeat-cap
+run. A `champion_merge` step refused at spawn for the same cause (no
+host-checkout runtime on the worker: `loom.dispatch.step`
+`loom.dispatch.reason=broker_unavailable`) takes the same cooldown. v2
+(#12715) had no token for this stop: it projected `unspecified` and, on
+`skipped`, climbed the no-progress ladder.
 
 **Champion PR triage (`champion_triage_v1`, `step=champion_pr`, #12499).**
 A `--pr` step on an open, non-draft PR with no stage label and no hold.
@@ -3660,6 +3703,21 @@ are fixed rather than per-host overrides.
 | Volume free bytes (`volume=worktree_root`) | `system.filesystem.usage` (`state=free`) | `loom.host.disk_free_bytes_ewma_300s` |
 | Volume fill rate | `loom.host.disk_fill_rate_bytes_per_sec` | `..._ewma_300s` |
 | Volume time to full | `loom.host.disk_time_to_full_seconds` | `..._ewma_300s` (from the filtered free and rate) |
+
+**Daemon RSS (Issue #16592).** Beside the table, each record carries the
+optional `daemon_rss_bytes`: the resident set size of the exporting
+`loom-daemon` process itself, in bytes, read on the same tick (`VmRSS` from
+`/proc/self/status` on Linux, `PROC_PIDTASKINFO` on macOS; absent on any other
+platform). It is exported raw as the instantaneous gauge
+`loom.daemon.rss_bytes` (unit `By`) with no `_ewma_` twin, which is why it is
+not a `SIGNALS` entry. It measures the daemon process — not the host
+(`system.memory.usage`), a cgroup, or a child's lifetime peak. There is one
+series per host, selected by `host.id` on the Resource like every other host
+gauge, so a daemon restart (a new PID) continues the same series; no PID is
+exported. A tick whose read failed omits the field and has no point rather
+than a `0`; the next successful read is exported as it is, lower or higher.
+Additive optional field: no `schema_version` bump, and a record written
+without it decodes with the field absent.
 
 **Absent is never zero.** A reading that failed, a counter that went backwards
 (reboot or reset) and the first tick of any rate have no data point, and the
@@ -4850,10 +4908,11 @@ Four properties worth knowing before reading the numbers:
   model rate card](#refreshing-the-model-rate-card) below.
 
 `--exclude-spawn-deaths` drops runs that died before doing any work: a
-classified `preflight-token-selection-failed` / `account-exhausted:*` (joined
-by `sweep_id` to the sibling `sweep-outcomes.jsonl` until #8056 puts
-`failure_class` on the telemetry record), or — with no class available — a
-sub-60-second non-success. The number dropped is always reported, never
+classified `preflight-token-selection-failed` / `account-exhausted:*` (the
+record's own top-level `failure_class` first, otherwise joined by `sweep_id`
+to the sibling `sweep-outcomes.jsonl`), or — for any failure or cancellation
+whose class did not match (including one with no class available) — a
+sub-60-second duration. The number dropped is always reported, never
 silently applied.
 
 The merged-PR join (`pr_number` -> `gh pr view --json mergedAt`) is cached at

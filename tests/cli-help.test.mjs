@@ -268,6 +268,18 @@ test("squad send refuses to post as human from an agent harness (#178)", () => {
   }
 });
 
+test("knownCommand recognizes commands and help flags without usage entries", () => {
+  for (const cmd of [...SELF_DOCUMENTING, "nuke", "--help", "-h"]) {
+    assert.equal(knownCommand(cmd), true, cmd);
+  }
+});
+
+test("knownCommand rejects missing, unknown, and inherited names", () => {
+  for (const cmd of [undefined, "", "unknown-command", "constructor", "toString", "__proto__"]) {
+    assert.equal(knownCommand(cmd), false, String(cmd));
+  }
+});
+
 test("COMMAND_USAGE covers every documented command exactly once", () => {
   for (const cmd of DOCUMENTED) {
     assert.ok(knownCommand(cmd), `${cmd} is a known command`);

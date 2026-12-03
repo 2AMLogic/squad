@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { codexConfigPath, codexSquadTable } from "./codex-config.js";
 import { findRepoRoot, squadDir } from "./db.js";
 
 /** What one runtime has wired up for a repo. `null` means unknown (unreadable or malformed). */
@@ -47,11 +47,11 @@ function claudeSetup(repo: string): RuntimeSetup {
 }
 
 function codexSetup(): RuntimeSetup {
-  const path = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
+  const path = codexConfigPath();
   // Codex has no mid-turn hook event, so it never gets a new-message notice.
   if (!existsSync(path)) return { tools: false, notice: false };
   try {
-    const tools = /^\s*\[\s*mcp_servers\s*\.\s*"?squad"?\s*\]/m.test(readFileSync(path, "utf8"));
+    const tools = codexSquadTable(readFileSync(path, "utf8")) !== null;
     return { tools, notice: false };
   } catch {
     return { tools: null, notice: false };

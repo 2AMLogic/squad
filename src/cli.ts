@@ -1756,45 +1756,12 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 }
 
+const COMMANDS_WITHOUT_USAGE = ["agent", "codex-reentry", "relay", "waker", "nuke", "help", "--help", "-h"];
+
 export function knownCommand(cmd: string | undefined): boolean {
   return (
     cmd !== undefined &&
-    [
-      "steward",
-      "outline",
-      "node",
-      "bank",
-      "integration",
-      "send",
-      "read",
-      "tail",
-      "goals",
-      "claims",
-      "claim",
-      "release",
-      "diverge",
-      "review",
-      "card",
-      "who",
-      "leave",
-      "clear",
-      "export",
-      "import",
-      "nuke",
-      "path",
-      "doctor",
-      "heal",
-      "wake-handle",
-      "waker",
-      "codex-reentry",
-      "agent",
-      "relay",
-      "wait",
-      "join",
-      "help",
-      "--help",
-      "-h",
-    ].includes(cmd)
+    (Object.hasOwn(COMMAND_USAGE, cmd) || COMMANDS_WITHOUT_USAGE.includes(cmd))
   );
 }
 

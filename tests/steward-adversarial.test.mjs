@@ -170,7 +170,7 @@ test("failed reminder delivery rolls back its durable deduplication record", asy
   assert.equal(peer.stewardStatus().reminders.length, retry.sent.length);
 });
 
-test("expired directed requests do not suppress reminders to obtain fresh node review", async (t) => {
+test("steward and doctor both report missing review after a pending request expires", async (t) => {
   const { db, squad, peer, create } = fixture(t);
   const node = create();
   const request = squad.nodeClaim(node.id, node.revision).review;
@@ -185,6 +185,36 @@ test("expired directed requests do not suppress reminders to obtain fresh node r
     !reminders.some((row) => row.condition === "pending_review"),
     "expired request no longer gates reviewer",
   );
+  const { findings } = squad.roomDoctor();
+  assert.ok(findings.some((row) => row.category === "missing_review"));
+  const overdue = findings.find((row) => row.category === "overdue_review");
+  assert.match(overdue.summary, new RegExp(`request ${request.id} .*expired`));
+  assert.match(overdue.next_step, new RegExp(`squad node claim ${node.id} `));
+  assert.doesNotMatch(overdue.next_step, /squad review claim/);
+});
+
+test("an old replacement without expiry gates both readers and preserves the expired request's history", async (t) => {
+  const { db, squad, peer, create } = fixture(t);
+  const node = create();
+  const expired = squad.nodeClaim(node.id, node.revision).review;
+  const oldTs = "2000-01-01T00:00:00.000Z";
+  db.prepare("UPDATE review_requests SET expires_ts=? WHERE id=?").run(oldTs, expired.id);
+  const replacement = squad.nodeClaim(node.id, node.revision).review;
+  assert.notEqual(replacement.id, expired.id);
+  assert.equal(replacement.expires_ts, null);
+  db.prepare("UPDATE review_requests SET created_ts=? WHERE id=?").run(oldTs, replacement.id);
+
+  const { status } = await peer.stewardTick();
+  assert.deepEqual(
+    status.reminders.filter((r) => r.condition === "pending_review").map((r) => r.object_id),
+    [String(replacement.id)],
+  );
+  assert.ok(!status.reminders.some((r) => r.condition === "missing_review"));
+  const { findings } = squad.roomDoctor();
+  assert.ok(!findings.some((r) => r.category === "missing_review"));
+  const overdue = findings.filter((r) => r.category === "overdue_review");
+  assert.ok(overdue.some((r) => r.summary.includes(`request ${expired.id} `) && r.severity === "critical"));
+  assert.ok(overdue.some((r) => r.next_step.includes(`squad review claim ${replacement.id}`)));
 });
 
 test("steward status exposes the durable review key needed for idempotent restart", async (t) => {
@@ -194,6 +224,13 @@ test("steward status exposes the durable review key needed for idempotent restar
   assert.equal((await squad.bank(attempt.id)).status, "verified");
   const request = squad.nodeClaim(node.id, node.revision).review;
   peer.reviewClaim(request.id);
+  db.prepare("UPDATE review_requests SET expires_ts=? WHERE id=?").run(
+    "2000-01-01T00:00:00.000Z",
+    request.id,
+  );
+  const overdue = squad.roomDoctor().findings.find((r) => r.category === "overdue_review");
+  assert.match(overdue.next_step, new RegExp(`squad node review ${request.id} `));
+  assert.doesNotMatch(overdue.next_step, /squad review claim/);
   const input = {
     request_key: "preserved-review-key",
     attempt_id: attempt.id,
