@@ -50,6 +50,31 @@ test("an args line belonging to a later section is not picked up", (t) => {
   assert.deepEqual(configuredEntries(f.cwd, f.env), []);
 });
 
+test("lines inside multiline Codex strings do not end the Squad table or supply its args", (t) => {
+  const f = fixture(t);
+  for (const delimiter of ['"""', "'''"]) {
+    f.toml([
+      "[mcp_servers.squad]",
+      'command = "node"',
+      `env.OPTIONS = ${delimiter}`,
+      '  ["one", "two"]',
+      "[mcp_servers.other]",
+      'args = ["/inside-string.js"]',
+      delimiter,
+      'args = ["/abs/dist/index.js"]',
+    ].join("\n"));
+    assert.deepEqual(configuredEntries(f.cwd, f.env), [
+      { source: f.tomlPath, runtime: "/abs/dist/index.js" },
+    ]);
+  }
+});
+
+test("a Squad header inside a multiline string does not configure a server", (t) => {
+  const f = fixture(t);
+  f.toml('description = """\n[mcp_servers.squad]\nargs = ["/inside-string.js"]\n"""\n');
+  assert.deepEqual(configuredEntries(f.cwd, f.env), []);
+});
+
 test("escaped backslashes and quotes in the codex arg are unescaped", (t) => {
   const f = fixture(t);
   // TOML text: "/tmp/a\\b/index.js" -> /tmp/a\b/index.js (absolute on POSIX)
