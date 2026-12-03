@@ -68,17 +68,22 @@ function rolloutCandidates(root: string, depth = 0): { path: string; mtimeMs: nu
 }
 
 /**
- * Record the Codex session of the run that started at `startedAtMs` as the
- * persona's wake handle (#173), when its rollout file names a session id.
- * Best-effort: a missing log, unparseable name or unreachable room records
- * nothing -- never a guessed handle, never a supervisor failure.
+ * Pick the newest eligible rollout file under `<CODEX_HOME>/sessions` for a
+ * run that started at `startedAtMs`, or `null` when none qualifies.
  */
-export function recordCodexWakeHandle(persona: string, startedAtMs: number): void {
+export function selectCodexRollout(startedAtMs: number): string | null {
+  const sessions = join(codexHome(), "sessions");
+  if (!existsSync(sessions)) return null;
+  return pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
+}
+
+/**
+ * Best-effort: record the session id from a selected rollout file as the
+ * persona's wake handle (#173). Never throws, never records a guessed handle.
+ */
+function recordWakeHandleFromRollout(persona: string, rolloutPath: string): void {
   try {
-    const sessions = join(codexHome(), "sessions");
-    if (!existsSync(sessions)) return;
-    const path = pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
-    const sessionRef = path ? codexSessionFromRollout(path) : null;
+    const sessionRef = codexSessionFromRollout(rolloutPath);
     if (!sessionRef) return;
     const db = openDb();
     try {
@@ -91,6 +96,57 @@ export function recordCodexWakeHandle(persona: string, startedAtMs: number): voi
   }
 }
 
+/** Classify a selected rollout file, degrading to `missing` on read failure. */
+function classifyRolloutFile(rolloutPath: string): RolloutOutcome {
+  try {
+    return classifyRolloutTail(readFileSync(rolloutPath, "utf8"));
+  } catch {
+    return "missing";
+  }
+}
+
+export interface ClassifyCodexRunDeps {
+  selectRollout?: (startedAtMs: number) => string | null;
+  recordWakeHandle?: (persona: string, rolloutPath: string) => void;
+  classifyRollout?: (rolloutPath: string) => RolloutOutcome;
+}
+
+/**
+ * Select the rollout path once for a completed Codex run and reuse that local
+ * path for both wake-handle recording and turn-end classification (#369). A
+ * missing rollout yields `missing` without recording a handle; a failed
+ * wake-handle write still allows classification.
+ */
+export function classifyCodexRun(
+  persona: string,
+  startedAtMs: number,
+  deps: ClassifyCodexRunDeps = {},
+): RolloutOutcome {
+  const select = deps.selectRollout ?? selectCodexRollout;
+  const record = deps.recordWakeHandle ?? recordWakeHandleFromRollout;
+  const classify = deps.classifyRollout ?? classifyRolloutFile;
+  const path = select(startedAtMs);
+  if (!path) return "missing";
+  try {
+    record(persona, path);
+  } catch {
+    // best-effort
+  }
+  return classify(path);
+}
+
+/**
+ * Record the Codex session of the run that started at `startedAtMs` as the
+ * persona's wake handle (#173), when its rollout file names a session id.
+ * Best-effort: a missing log, unparseable name or unreachable room records
+ * nothing -- never a guessed handle, never a supervisor failure.
+ */
+export function recordCodexWakeHandle(persona: string, startedAtMs: number): void {
+  const path = selectCodexRollout(startedAtMs);
+  if (!path) return;
+  recordWakeHandleFromRollout(persona, path);
+}
+
 /**
  * Read back how the run that started at `startedAtMs` ended, from its
  * rollout log. This is the issue's "ground truth": the presence table only
@@ -99,15 +155,9 @@ export function recordCodexWakeHandle(persona: string, startedAtMs: number): voi
  * something else for a real failure.
  */
 export function classifyRunFromLogs(startedAtMs: number): RolloutOutcome {
-  const sessions = join(codexHome(), "sessions");
-  if (!existsSync(sessions)) return "missing";
-  const path = pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
+  const path = selectCodexRollout(startedAtMs);
   if (!path) return "missing";
-  try {
-    return classifyRolloutTail(readFileSync(path, "utf8"));
-  } catch {
-    return "missing";
-  }
+  return classifyRolloutFile(path);
 }
 
 /**
@@ -211,4 +261,5 @@ export const codexAdapter: AgentAdapter = {
   run: runCodexProcess,
   detectTurnEnd: async (startedAtMs) => classifyRunFromLogs(startedAtMs),
   recordWakeHandle: recordCodexWakeHandle,
+  classifyRun: async (persona, startedAtMs) => classifyCodexRun(persona, startedAtMs),
 };
