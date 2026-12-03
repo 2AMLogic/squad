@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
+import { liveNodeReviewRequests } from "./steward.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
 
 /**
@@ -391,31 +392,31 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
     const expired = expiresMs !== null && now >= expiresMs;
     const age_ms = now - createdMs;
     if (!expired && age_ms < OVERDUE_MS) continue;
+    const claimStep = row.status === "pending" ? `Claim it with 'squad review claim ${row.id}'. ` : "";
     findings.push({
       category: "overdue_review",
       severity: expired ? "critical" : "warning",
       summary: `Review request ${row.id} for node ${row.card_id} revision ${row.revision} is ${expired ? "expired" : "overdue"} (${row.status}).`,
       evidence: `target=${row.target}, requested_by=${row.requested_by}, priority=${row.priority}, created=${row.created_ts}${row.expires_ts ? `, expires=${row.expires_ts}` : ", no expiry"}.`,
       age_ms,
-      next_step: `@${row.target} inspect 'squad review show ${row.id}' and node ${row.card_id} history; claim it with 'squad review claim ${row.id}', inspect the exact revision and integration evidence, then record independent review with 'squad node review ${row.id} <JSON>' using the persisted request key when resuming. Cancel the request if stale.`,
+      next_step: expired && row.status === "pending"
+        ? `@${row.requested_by} inspect 'squad node show ${row.card_id}'. If the current revision still needs a review request, open one with 'squad node claim ${row.card_id} <current-revision> <independent-reviewer>'.`
+        : `@${row.target} inspect 'squad review show ${row.id}' and node ${row.card_id} history. ${claimStep}Inspect the exact revision and integration evidence, then record independent review with 'squad node review ${row.id} <JSON>' using the persisted request key when resuming. Cancel the request if stale.`,
     });
   }
 
   for (const node of status.nodes) {
-    const nodeReviewRequests = node.review_requests as unknown as {
-      revision: number;
-      status: string;
-    }[];
-    const openForRevision = nodeReviewRequests.filter(
-      (r) => r.revision === node.revision && ["pending", "claimed"].includes(r.status),
-    );
-    if (node.review_status === "unreviewed" && !openForRevision.length && (node.banked || node.artifacts.length)) {
+    if (
+      node.review_status === "unreviewed" &&
+      (node.banked || node.artifacts.length) &&
+      !liveNodeReviewRequests(node, now).length
+    ) {
       const latestTs = node.revisions.at(-1)?.ts ?? null;
       findings.push({
         category: "missing_review",
         severity: "warning",
         summary: `Node ${node.id} revision ${node.revision} has no independent review.`,
-        evidence: `banked=${node.banked}, declared artifacts=${node.artifacts.length}, review_status=unreviewed, no open review request for this revision.`,
+        evidence: `banked=${node.banked}, declared artifacts=${node.artifacts.length}, review_status=unreviewed, no live review request for this revision.`,
         age_ms: latestTs ? now - Date.parse(latestTs) : null,
         next_step: `Use 'squad node claim ${node.id} ${node.revision} <independent-reviewer>' to open independent review; banking does not approve science.`,
       });

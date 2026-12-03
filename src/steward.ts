@@ -115,6 +115,16 @@ export function stewardStatus(ctx: StewardContext) {
   });
 }
 
+/** Requests that still gate independent review of the node's current revision. */
+export function liveNodeReviewRequests(node: ReturnType<Squad["nodeGet"]>, now: number) {
+  return node.review_requests.filter(
+    (r) =>
+      r.revision === node.revision &&
+      (r.status === "pending" || r.status === "claimed") &&
+      (r.expires_ts === null || Date.parse(String(r.expires_ts)) > now),
+  );
+}
+
 /** One explicitly invoked pass. No scheduler, automatic banking or science approval. */
 export function stewardTick(ctx: StewardContext) {
   ctx.db.exec("BEGIN IMMEDIATE");
@@ -169,12 +179,7 @@ export function stewardTick(ctx: StewardContext) {
           node.revision ?? 0,
           `Node ${node.id} revision ${node.revision} has declared unbanked artifacts. Use squad node submit ${node.id} ${node.revision} <request-key> ${status.configuration.revision}, then bank the returned attempt. Local work outside durable declarations is unobserved.`,
         );
-      const open = node.review_requests.filter(
-        (r) =>
-          r.revision === node.revision &&
-          ["pending", "claimed"].includes(String(r.status)) &&
-          (r.expires_ts === null || Date.parse(String(r.expires_ts)) > now),
-      );
+      const open = liveNodeReviewRequests(node, now);
       for (const request of open)
         add(
           "pending_review",
