@@ -184,7 +184,7 @@ personas; `--json` is available for scripts.
 | `squad_review_resolve` | Close out a request you claimed, with an optional `resolution`. Claimant-only, and only from `claimed` — a `pending` request must be acked first, so the ack is never skipped. Auto-announced in chat. |
 | `squad_review_cancel` | Withdraw (requester) or decline (target) a request from `pending` or `claimed`. Nobody else may cancel someone else's gate. Auto-announced in chat. |
 | `squad_review_list` | List review requests, most urgent first — open and unexpired by default; narrow by `target`/`requested_by`/`status`, widen with `include_terminal`/`include_expired`. |
-| `squad_node_create` / `squad_node_get` / `squad_node_list` / `squad_node_update` / `squad_node_claim` / `squad_node_submit` / `squad_node_review` | Durable research nodes (sharing IDs with Science Cards): create, discover, edit with `expected_revision`, claim, submit committed artifacts, and review. See [docs/nodes.md](docs/nodes.md). |
+| `squad_node_create` / `squad_node_get` / `squad_node_revision` / `squad_node_list` / `squad_node_update` / `squad_node_claim` / `squad_node_submit` / `squad_node_review` | Durable research nodes (sharing IDs with Science Cards): create, discover, edit with `expected_revision`, read one revision's original content, claim, submit committed artifacts, and review. See [docs/nodes.md](docs/nodes.md). |
 | `squad_integration_get` / `squad_integration_set` / `squad_integration_unset` / `squad_integration_check` / `squad_integration_submit` / `squad_integration_attempt_get` / `squad_integration_attempt_list` | Shared integration target configuration and submission attempts; `squad_bank` integrates and publishes them. See [docs/integration.md](docs/integration.md). |
 | `squad_outline_render` / `squad_outline_status` / `squad_outline_publish` | Deterministic generated research outline: render a snapshot, compare it with the latest verified publication, and publish it through the bank pipeline. See [Authoritative generated outline](#authoritative-generated-outline). |
 | `squad_steward_status` / `squad_steward_tick` | Shared steward: read banked/reviewed/outline state (any peer), and send bounded reminders (configured steward only). See [Shared steward](#shared-steward). |
@@ -904,6 +904,10 @@ Science Cards now share their IDs with [research nodes](docs/nodes.md): discover
 them in `squad_join` or `squad node list`, connect dependencies and declared
 committed artifacts, and inspect revision-bound bank provenance. Old cards and
 evidence remain usable; exploratory work stays visible alongside banked results.
+Each revision stores the card fields and the evidence/transition ids reached, so
+`squad join` never loads a card's history; `squad node revision <id> <revision>`
+reads one revision's original content, and `squad node compact` shrinks a room
+whose history earlier builds stored in full.
 
 
 ### Authoritative generated outline

@@ -722,6 +722,16 @@ export class Squad {
     return nodes.nodeGet(this.nodeContext(), id);
   }
 
+  /** One revision's original content, including the evidence and transitions the card had reached; a pure read like `nodeGet`. */
+  nodeRevision(id: number, revision: number) {
+    return nodes.nodeRevision(this.nodeContext(), id, revision);
+  }
+
+  /** Rewrites the full snapshots older builds stored into the compact form and returns the freed space to the filesystem (#378). */
+  nodeCompactRevisions() {
+    return nodes.compactNodeRevisions(this.db);
+  }
+
   nodeList() {
     return nodes.nodeList(this.nodeContext());
   }

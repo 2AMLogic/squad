@@ -8,7 +8,9 @@ If the `squad_*` MCP tools are not available, stop and tell the user the squad M
 
 Research nodes reuse these same card IDs. For research discovery call
 `squad_node_list`, then `squad_node_get` to inspect dependencies, declared
-artifacts, immutable content revisions and current/stale bank links. Create a
+artifacts, revision metadata and current/stale bank links; `squad_node_get`
+lists revisions, and `squad_node_revision` (`id`, `revision`) reads one
+revision's original content. Create a
 node with `squad_node_create` (`title`, `question`, optional dependencies/artifacts).
 Update metadata with `squad_node_update` (`id`, `expected_revision`, replacement
 `dependencies` and/or `artifacts` lists). Each artifact declares `path`, full

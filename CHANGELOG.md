@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.47
+
+- Research-node revisions no longer embed a card's complete evidence and transition lists. A
+  revision stores the card fields, the node metadata and the evidence/transition ids reached, so a
+  card's history grows linearly instead of quadratically, and `squad join`, `squad_join`, node
+  reads and integration binding no longer load stored snapshots: a room whose history had grown to
+  gigabytes opens again under the default heap (#378).
+- `squad_node_get` and `squad node show` list revisions as metadata (`revision`, `actor`,
+  `session_id`, `ts`, `origin`). A revision's original content is read with the new
+  `squad_node_revision` (`id`, `revision`) or `squad node revision <id> <revision>`.
+- New `squad node compact` rewrites the full snapshots earlier builds stored into the compact form
+  with bounded memory and returns the freed disk space; it is safe to interrupt and rerun. The
+  outline version now covers revision metadata rather than every historical snapshot, so an
+  outline published by an earlier build reads as not fresh until it is published again (#378).
+
 ## 0.19.40
 
 - The `squad_claims` MCP tool now hides stale claims by default and returns `{ claims, stale_omitted }`
