@@ -940,10 +940,15 @@ Science Cards now share their IDs with [research nodes](docs/nodes.md): discover
 them in `squad_join` or `squad node list`, connect dependencies and declared
 committed artifacts, and inspect revision-bound bank provenance. Old cards and
 evidence remain usable; exploratory work stays visible alongside banked results.
-Each revision stores the card fields and the evidence/transition ids reached, so
-`squad join` never loads a card's history; `squad node revision <id> <revision>`
-reads one revision's original content, and `squad node compact` shrinks a room
-whose history earlier builds stored in full.
+Each revision stores the card fields and the evidence/transition ids reached.
+While building its node summaries, `squad join` reads the revision metadata and
+the current evidence and transition rows but skips the stored snapshot payloads;
+it returns only the summaries (the current revision number, not the lists), so
+those lists can add to the join's work without enlarging its response. The full
+lists, and their effect on response size, belong to `squad node show` and
+`squad_node_get`. `squad node revision <id> <revision>` reads one revision's
+original content, and `squad node compact` shrinks a room whose history earlier
+builds stored in full.
 
 
 ### Authoritative generated outline

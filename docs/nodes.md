@@ -103,17 +103,23 @@ including the evidence and transitions the card had then, on demand:
 squad node revision 1 3
 ```
 
-The MCP equivalent is `squad_node_revision` with `id` and `revision`. Join,
-integration binding and node reads never load stored snapshots, so a
-long-lived room does not make `squad join` slower or larger.
+The MCP equivalent is `squad_node_revision` with `id` and `revision`. While
+building each node summary, `squad join` reads the revision metadata and the
+current evidence and transition rows but skips the stored snapshot payloads. It
+returns only the summary (the current revision number, not the lists), so those
+lists can add to the join's work without enlarging its response; the full lists,
+and their effect on response size, belong to `node show` and `squad_node_get`.
+Integration binding reads nodes the same way and likewise skips the stored
+snapshots.
 
 ### Compacting a room written by an earlier build
 
-Builds through 0.19.46 embedded the complete evidence and transition lists in
+Builds through 0.19.49 stored the complete evidence and transition lists in
 every snapshot, so a card's history grew with the square of its evidence and a
-long-lived room could reach gigabytes. This build reads those revisions without
-loading them, so the room works again; the file keeps its size until its
-history is compacted. Run this with the room quiet:
+long-lived room could reach gigabytes. This build reads revision metadata
+without loading those snapshots, so the room works again; the file keeps its
+size until `squad node compact` rewrites its history. Run this with the room
+quiet:
 
 ```sh
 squad export squad-backup.db   # optional WAL-safe copy; `squad import` restores it into an empty room
