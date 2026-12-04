@@ -43,6 +43,10 @@ const object = (value) =>
 const DEFAULT_LINK_ROOT = "/opt/2amlogic";
 const LINKED_METADATA_REL = ".claude/squad-install-metadata.json";
 const LINKED_LAYOUT_VERSION = 1;
+const linkedHookSpecs = [
+  { label: "reentry", script: "squad-reentry.sh", events: ["Stop"] },
+  { label: "inbox", script: "squad-inbox.sh", events: ["PostToolUse", "UserPromptSubmit"] },
+];
 const VALID_CHANNEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PIN_FILES = [
   ".claude/skills/squad/resync-ignore",
@@ -1533,11 +1537,24 @@ function readOpenCodeFile(file) {
   return read(file);
 }
 
+function ownsLinkedOpenCodeServer(server, meta) {
+  return server?.type === "local" && ownsLinkedLauncher(server.command, meta);
+}
+
+function hasLinkedOpenCode(target, meta) {
+  if (!meta || meta.opencode === false) return false;
+  if (ownsOpenCodeLink(target, join(meta.link_root, "squad", meta.channel))) return true;
+  return ["opencode.json", "opencode.jsonc"].some(name => {
+    const text = readOpenCodeFile(join(target, name));
+    return text?.trim() && ownsLinkedOpenCodeServer(parseOpencodeConfig(text, name).mcp?.squad, meta);
+  });
+}
+
 // Check the configuration that will survive the plan. This includes local
 // hooks and JSONC, which neither writer edits. A migrated command is already
 // gone from its specific file and event, so it needs no ownership exemption.
-function referenceConflicts(target, fileChanges, { files, directories }) {
-  if (!files.length && !directories.length) return [];
+function referenceConflicts(target, fileChanges, { files, directories, retarget }) {
+  if (!files.length && !directories.length && !retarget) return [];
   const conflicts = [];
   function plannedText(rel) {
     const file = safePath(target, rel);
@@ -1546,32 +1563,41 @@ function referenceConflicts(target, fileChanges, { files, directories }) {
 
   const removedFiles = new Map(files.map(rel => [resolve(target, rel), rel]));
   const removedDirs = directories.map(rel => ({ rel, abs: resolve(target, rel) }));
-  function dependency(value) {
-    if (typeof value !== "string") return;
+  function referencedPaths(value) {
+    if (typeof value !== "string") return [];
     // Check argv verbatim. For wrapped commands, also join adjacent literal
     // shell fragments ("$PWD"/file, 'team'"'"'s repo') without executing them.
     const words = value.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\`=;|&<>()])+/g) ?? [];
     const unquote = word => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
       (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? escaped);
-    for (const candidate of [value, ...words.map(unquote)]) {
+    return [value, ...words.map(unquote)].map(candidate => {
       const expanded = candidate.replace(/\$\{(?:CLAUDE_PROJECT_DIR|PWD)\}|\$(?:CLAUDE_PROJECT_DIR|PWD)\b/g, () => target);
-      const absolute = resolve(target, expanded);
+      return resolve(target, expanded);
+    });
+  }
+  function check(location, command, environment) {
+    const values = [...command, ...Object.values(environment ?? {})];
+    const paths = new Set(values.flatMap(referencedPaths));
+    for (const absolute of paths) {
       const hit = removedFiles.get(absolute) ??
         removedDirs.find(({ abs }) => absolute === abs || absolute.startsWith(abs + sep))?.rel;
-      if (hit) return hit;
+      if (hit) {
+        conflicts.push(`${location} still uses ${hit}. Update the reference and retry.`);
+        return;
+      }
     }
-  }
-  function check(location, values) {
-    const hit = values.map(dependency).find(Boolean);
-    if (hit) conflicts.push(`${location} still uses ${hit}. Update the reference and retry.`);
+    // A retarget keeps the receipt. A bootstrap still pinned to the old
+    // channel will reject that receipt after the switch.
+    if (retarget && !equal(command, retarget.command) &&
+        paths.has(retarget.from) && paths.has(join(target, LINKED_METADATA_REL)))
+      conflicts.push(`${location} still uses ${LINKED_METADATA_REL} with the previous channel ${retarget.from}. Update the reference and retry.`);
   }
 
   const claude = parseJson(plannedText(".mcp.json"), ".mcp.json");
   for (const [key, server] of Object.entries(claude.mcpServers ?? {})) {
     if (!object(server)) continue;
-    check(`.mcp.json:mcpServers/${key}`, [
-      server.command, ...(Array.isArray(server.args) ? server.args : []), ...Object.values(server.env ?? {}),
-    ]);
+    const command = [server.command, ...(Array.isArray(server.args) ? server.args : [])];
+    check(`.mcp.json:mcpServers/${key}`, command, server.env);
   }
   for (const name of ["opencode.json", "opencode.jsonc"]) {
     // OpenCode can load a consumer-owned symlink. Inspect the effective config
@@ -1582,9 +1608,8 @@ function referenceConflicts(target, fileChanges, { files, directories }) {
     const cfg = parseOpencodeConfig(text, name);
     for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
       if (!object(server)) continue;
-      check(`${name}:mcp/${key}`, [
-        ...(Array.isArray(server.command) ? server.command : []), ...Object.values(server.environment ?? {}),
-      ]);
+      const command = Array.isArray(server.command) ? server.command : [];
+      check(`${name}:mcp/${key}`, command, server.environment);
     }
   }
   for (const name of [".claude/settings.json", ".claude/settings.local.json"]) {
@@ -2021,14 +2046,13 @@ async function linkedInstall(opts) {
     : null;
 
   if (!opts.opencode && (copyInfo.hasCopy || oldMeta)) {
-    const ownedLink = oldMeta && oldMeta.opencode !== false && ownsOpenCodeLink(opts.target, oldChannelRoot);
     // Only a copy receipt can own the flat commands. A linked install with
     // OpenCode omitted never owned the consumer's .opencode directory.
     const ownedFlat = copyInfo.hasCopy && workflows.some(name => {
       const rel = `.opencode/commands/squad-${name}.md`;
       return copyInfo.ownedHashes.has(rel) && fs.existsSync(safeAncestors(opts.target, rel));
     });
-    if (ownedFlat || ownedLink || copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/command"]) {
+    if (ownedFlat || hasLinkedOpenCode(opts.target, oldMeta) || copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/command"]) {
       refusals.push("existing OpenCode installation conflicts with --no-opencode; rerun without --no-opencode to migrate it");
     }
   }
@@ -2216,7 +2240,7 @@ async function linkedInstall(opts) {
       const existingOcSquad = ocCfg.mcp?.squad;
       const ocOwned =
         existingOcSquad === undefined ||
-        (existingOcSquad?.type === "local" && ownsLinkedLauncher(existingOcSquad.command, oldMeta)) ||
+        ownsLinkedOpenCodeServer(existingOcSquad, oldMeta) ||
         isCopyOpencodeServer(existingOcSquad);
       if (ocOwned) {
         if (ocCfg.mcp !== undefined && !object(ocCfg.mcp))
@@ -2250,22 +2274,8 @@ async function linkedInstall(opts) {
   const settingsCfg = parseJson(settingsBefore, settingsPath);
   if (settingsCfg.hooks !== undefined && !object(settingsCfg.hooks))
     throw new Error("settings.hooks must be an object");
-  const hookSpecs = [
-    {
-      label: "reentry",
-      script: "squad-reentry.sh",
-      events: ["Stop"],
-      opt: opts.reentry,
-    },
-    {
-      label: "inbox",
-      script: "squad-inbox.sh",
-      events: ["PostToolUse", "UserPromptSubmit"],
-      opt: opts.inbox,
-    },
-  ];
   const originalSettings = json(settingsCfg);
-  for (const spec of hookSpecs) {
+  for (const spec of linkedHookSpecs) {
     const command = linkedHookCommand(linkRoot, channel, spec.script);
     const managed = [command, `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${spec.script}`];
     if (oldMeta) managed.push(linkedHookCommand(oldMeta.link_root, oldMeta.channel, spec.script));
@@ -2276,7 +2286,7 @@ async function linkedInstall(opts) {
         throw new Error(`settings.hooks.${event} must be an array`);
       if (!replaceHookCommands(list ?? [], managed, command).length) missingEvents.push(event);
     }
-    if (!spec.opt && missingEvents.length === spec.events.length) continue;
+    if (!opts[spec.label] && missingEvents.length === spec.events.length) continue;
     if (!effectiveClaudePersona)
       throw new Error(`managed ${spec.label} hook requires its explicit MCP persona`);
     for (const event of missingEvents) {
@@ -2290,10 +2300,11 @@ async function linkedInstall(opts) {
     stageFile(settingsPath, settingsBefore, nextSettings);
 
   refusals.push(...referenceConflicts(opts.target, fileChanges, {
-    // A bootstrap pinned to the old channel cannot use the retargeted receipt.
-    files: [...obsoleteCopyFiles, ...filesToRemove.map(item => item.rel),
-      ...(oldMeta && oldChannelRoot !== channelRoot ? [LINKED_METADATA_REL] : [])],
+    files: [...obsoleteCopyFiles, ...filesToRemove.map(item => item.rel)],
     directories: [],
+    retarget: oldMeta && oldChannelRoot !== channelRoot
+      ? { from: oldChannelRoot, command: ["node", ...linkedMcpArgs(linkRoot, channel)] }
+      : null,
   }));
 
   // 4. CLAUDE.md and AGENTS.md
@@ -2467,8 +2478,8 @@ function planLinkedUninstall(opts, oldMeta) {
     inbox: false,
   };
 
-  const hasOpenCode = oldMeta.opencode !== false && ownsOpenCodeLink(target, oldChannelRoot);
-  for (const entry of linkedLayoutEntries(oldChannelRoot, hasOpenCode)) {
+  const ownedOpenCodeLink = oldMeta.opencode !== false && ownsOpenCodeLink(target, oldChannelRoot);
+  for (const entry of linkedLayoutEntries(oldChannelRoot, ownedOpenCodeLink)) {
     const abs = safeAncestors(target, entry.rel);
     const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
     if (!stat) continue;
@@ -2510,7 +2521,7 @@ function planLinkedUninstall(opts, oldMeta) {
 
   // opencode.json
   const ocPath = join(target, "opencode.json");
-  const ocBefore = hasOpenCode && fs.lstatSync(ocPath, { throwIfNoEntry: false })?.isFile()
+  const ocBefore = oldMeta.opencode !== false && fs.lstatSync(ocPath, { throwIfNoEntry: false })?.isFile()
     ? read(safePath(target, "opencode.json")) : null;
   if (ocBefore !== null) {
     let ocCfg = null;
@@ -2521,7 +2532,7 @@ function planLinkedUninstall(opts, oldMeta) {
     }
     if (ocCfg && ocCfg.mcp?.squad !== undefined) {
       const squad = ocCfg.mcp.squad;
-      if (squad?.type === "local" && ownsLinkedLauncher(squad.command, oldMeta)) {
+      if (ownsLinkedOpenCodeServer(squad, oldMeta)) {
         if (typeof squad.environment?.SQUAD_PERSONA === "string")
           preserved.opencodePersona = squad.environment.SQUAD_PERSONA;
         removeLinkedServer(ocCfg.mcp, "environment", ["type", "command"],
@@ -2531,7 +2542,7 @@ function planLinkedUninstall(opts, oldMeta) {
           before: ocBefore,
           content: Object.keys(ocCfg).length === 0 ? null : json(ocCfg),
         });
-      } else {
+      } else if (ownedOpenCodeLink) {
         conflicts.push(`${ocPath}:mcp/squad was customized`);
       }
     }
@@ -2544,10 +2555,7 @@ function planLinkedUninstall(opts, oldMeta) {
     const settingsCfg = parseJson(settingsBefore, settingsPath);
     if (object(settingsCfg.hooks)) {
       let changed = false;
-      for (const [label, script, events] of [
-        ["reentry", "squad-reentry.sh", ["Stop"]],
-        ["inbox", "squad-inbox.sh", ["PostToolUse", "UserPromptSubmit"]],
-      ]) {
+      for (const { label, script, events } of linkedHookSpecs) {
         for (const event of events) {
           const list = settingsCfg.hooks[event];
           if (!Array.isArray(list)) continue;
@@ -2686,8 +2694,8 @@ function linkedCheck(opts, meta, overrides = {}) {
   const problems = [];
   if (overrides.expectedRoot !== undefined && opts.opencode && meta.opencode === false)
     problems.push("OpenCode was omitted from the installed layout");
-  if (!opts.opencode && meta.opencode !== false && ownsOpenCodeLink(opts.target, channelRoot))
-    problems.push("the installed OpenCode link conflicts with --no-opencode");
+  if (!opts.opencode && hasLinkedOpenCode(opts.target, meta))
+    problems.push("the installed OpenCode integration conflicts with --no-opencode");
 
   if (!readLinkedMetadata(opts.target))
     problems.push(`missing linked metadata: ${LINKED_METADATA_REL}`);
@@ -2749,10 +2757,28 @@ function linkedCheck(opts, meta, overrides = {}) {
       problems.push(`opencode.json does not wire linked channel ${channelRoot}`);
   }
 
+  const requestedHooks = linkedHookSpecs.filter(spec => opts[spec.label]);
+  if (requestedHooks.length) {
+    const path = safePath(opts.target, ".claude/settings.json");
+    const settings = parseJson(read(path), path);
+    for (const { script, events } of requestedHooks) {
+      const command = linkedHookCommand(linkRoot, channel, script);
+      for (const event of events) {
+        const groups = settings.hooks?.[event];
+        const wired = Array.isArray(groups) && groups.some(group =>
+          Array.isArray(group?.hooks) && group.hooks.some(hook => hook?.type === "command" && hook.command === command)
+        );
+        if (!wired)
+          problems.push(`.claude/settings.json does not wire ${script} for ${event}`);
+      }
+    }
+  }
+
   if (problems.length) {
+    const hookFlags = requestedHooks.map(({ label }) => ` --${label}`).join("");
     for (const p of problems) console.error(p);
     console.log(
-      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel}${opencode ? "" : " --no-opencode"} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
+      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel}${opencode ? "" : " --no-opencode"}${hookFlags} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
     );
     process.exitCode = 1;
   } else {

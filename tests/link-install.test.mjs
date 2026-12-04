@@ -838,6 +838,35 @@ test("same-channel refresh preserves timeouts on standalone managed hooks", () =
   assert.equal(readFileSync(path, "utf8"), customized);
 });
 
+test("linked check verifies each explicitly requested hook in its own event", () => {
+  const target = initGitRepo("check-requested-hooks");
+  const args = [installSh, "--link", "--root", linkRoot, target];
+  const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "check-hooks" };
+  run("bash", [...args, "--reentry", "--inbox"], { env });
+  const path = join(target, ".claude/settings.json");
+  const installed = JSON.parse(readFileSync(path, "utf8"));
+  rmSync(path);
+  const missing = run("bash", [...args, "--reentry", "--inbox", "--check"], { env, code: 1 });
+  for (const event of ["Stop", "PostToolUse", "UserPromptSubmit"])
+    assert.ok(missing.stderr.includes(event), missing.stderr);
+  assert.equal(existsSync(path), false);
+  run("bash", [installSh, "--check", target]);
+
+  for (const [event, flag] of [["Stop", "--reentry"], ["PostToolUse", "--inbox"], ["UserPromptSubmit", "--inbox"]]) {
+    const settings = structuredClone(installed);
+    settings.hooks[event][0].hooks[0].command = "echo customized";
+    writeFileSync(path, JSON.stringify(settings));
+    const before = snapshot(target);
+    const bad = run("bash", [installSh, "--check", flag, target], { env, code: 1 });
+    assert.ok(bad.stderr.includes(event), bad.stderr);
+    run("bash", [...args, "--check", flag === "--inbox" ? "--reentry" : "--inbox"], { env });
+    assert.equal(snapshot(target), before);
+    run("bash", [...args, flag], { env });
+    run("bash", [...args, "--reentry", "--inbox", "--check"], { env });
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).hooks[event][0].hooks[0].command, "echo customized");
+  }
+});
+
 test("hook refresh, both switches and linked uninstall preserve customized hook groups", () => {
   const consumer = initGitRepo("custom-hooks");
   const copy = [installSh, "--no-codex", consumer];
@@ -917,6 +946,33 @@ test("switching a copy with owned OpenCode wiring refuses --no-opencode before w
   const result = run("bash", [installSh, "--link", "--no-opencode", "--root", linkRoot, consumer], { code: 1 });
   assert.match(result.stderr, /--no-opencode/);
   assert.equal(snapshot(consumer), before);
+});
+
+test("linked OpenCode server ownership survives a missing command link", () => {
+  for (const operation of ["uninstall", "switch"]) {
+    const target = initGitRepo("missing-opencode-link-" + operation);
+    const link = [installSh, "--link", "--root", linkRoot, target];
+    run("bash", link);
+    rmSync(join(target, ".opencode/commands/squad"));
+    const path = join(target, "opencode.json");
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    const sibling = { type: "remote", url: "https://example.org/mcp" };
+    cfg.mcp.sibling = sibling;
+    writeFileSync(path, JSON.stringify(cfg));
+    const before = snapshot(target);
+    for (const flags of [[], ["--dry-run"], ["--check"]]) {
+      const result = run("bash", [...link, "--no-opencode", ...flags], { code: 1 });
+      assert.match(result.stderr, /OpenCode.*--no-opencode/);
+      assert.equal(snapshot(target), before);
+    }
+    const args = operation === "switch" ? [installSh, "--no-codex", target] : [uninstallSh, target];
+    run("bash", args);
+    const servers = JSON.parse(readFileSync(path, "utf8")).mcp;
+    assert.deepEqual(servers.sibling, sibling);
+    if (operation === "switch") assert.deepEqual(servers.squad.command, ["node", ".claude/hooks/squad-mcp.mjs"]);
+    else assert.equal(servers.squad, undefined);
+    assert.equal(existsSync(join(target, ".claude/squad-install-metadata.json")), false);
+  }
 });
 
 test("install and check require runnable host entry points and enabled OpenCode wiring", () => {
@@ -1049,6 +1105,56 @@ test("Claude servers and hooks that use removed files or launcher metadata stop 
     const result = run("bash", args, { env, code: 1 });
     assert.match(result.stderr, /mcpServers\/other still uses/, operation);
     assert.equal(layout(consumer), before, operation);
+  }
+});
+
+test("linked consumers can retarget their managed launchers and hooks to another channel", () => {
+  const canary = join(toolRoot, "retarget-canary");
+  symlinkSync(versionTree, canary);
+  for (const opencode of [true, false]) {
+    const target = initGitRepo("retarget-" + opencode);
+    const flags = ["--root", linkRoot, "--reentry", "--inbox", target];
+    if (!opencode) flags.push("--no-opencode");
+    const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "retarget" };
+    run("bash", [installSh, "--link", ...flags], { env });
+    const path = join(target, ".mcp.json");
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    const reader = { command: "cat", args: [".claude/squad-install-metadata.json"] };
+    cfg.mcpServers.reader = reader;
+    cfg.mcpServers.squad.env.TOOL_HOME = stableChannel;
+    writeFileSync(path, JSON.stringify(cfg));
+    const retarget = [installSh, "--link=retarget-canary", ...flags];
+    if (opencode) {
+      const ocPath = join(target, "opencode.json");
+      const original = readFileSync(ocPath, "utf8");
+      const oc = JSON.parse(original);
+      oc.mcp.other = oc.mcp.squad;
+      writeFileSync(ocPath, JSON.stringify(oc));
+      const pinned = snapshot(target);
+      const refused = run("bash", retarget, { env, code: 1 });
+      assert.match(refused.stderr, /opencode\.json:mcp\/other still uses/);
+      assert.equal(snapshot(target), pinned);
+      writeFileSync(ocPath, original);
+    }
+    const before = snapshot(target);
+    run("bash", [...retarget, "--dry-run"], { env });
+    assert.equal(snapshot(target), before);
+    run("bash", retarget, { env });
+    run("bash", [...retarget, "--check"], { env });
+    const servers = JSON.parse(readFileSync(path, "utf8")).mcpServers;
+    assert.deepEqual(servers.reader, reader);
+    assert.equal(servers.squad.env.TOOL_HOME, stableChannel);
+    assert.equal(JSON.parse(run("cat", reader.args, { cwd: target }).stdout).channel, "retarget-canary");
+    assert.equal(servers.squad.args.at(-3), canary);
+    if (opencode) {
+      const oc = JSON.parse(readFileSync(join(target, "opencode.json"), "utf8"));
+      assert.deepEqual(oc.mcp.squad.command, ["node", ...servers.squad.args]);
+    } else assert.equal(existsSync(join(target, "opencode.json")), false);
+    const settings = JSON.parse(readFileSync(join(target, ".claude/settings.json"), "utf8"));
+    for (const [event, [group]] of Object.entries(settings.hooks)) {
+      const script = event === "Stop" ? "squad-reentry.sh" : "squad-inbox.sh";
+      assert.equal(group.hooks[0].command, expectedHookCommand(join(canary, "hooks", script)));
+    }
   }
 });
 
