@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   chmodSync,
@@ -728,6 +729,38 @@ test("linked uninstall from an unbuilt checkout only needs the waker helper for 
   assert.equal(existsSync(unit), false);
 });
 
+test("copy-to-linked refuses edited tracked metadata and local receipts before writing", () => {
+  const target = initGitRepo("edited-copy-metadata");
+  run("bash", [installSh, "--no-codex", "--no-link", target]);
+  const link = [installSh, "--link", "--root", linkRoot, target];
+  const tracked = [".claude", ".agents"].map(dir => dir + "/skills/squad/install-metadata.json");
+  const receipt = ".claude/skills/squad/.install-local.json";
+  const originals = new Map([...tracked, receipt].map(rel => [rel, readFileSync(join(target, rel), "utf8")]));
+  const edit = (rel, fields) =>
+    writeFileSync(join(target, rel), JSON.stringify({ ...JSON.parse(originals.get(rel)), ...fields }, null, 2) + "\n");
+  const refused = paths => {
+    const before = snapshot(target);
+    const result = run("bash", link, { code: 1 });
+    for (const rel of paths) assert.ok(result.stderr.includes(rel), result.stderr);
+    assert.equal(snapshot(target), before);
+  };
+
+  // Even a change to a recognized field must match the recorded digest.
+  for (const rel of tracked) edit(rel, { commit: "project revision" });
+  refused(tracked);
+  for (const rel of tracked) writeFileSync(join(target, rel), originals.get(rel));
+  edit(receipt, { project: "keep this" });
+  refused([receipt]);
+
+  // Clones have only the tracked metadata. Recognize the shipped format there,
+  // and preserve unknown fields when there is no independent hash.
+  rmSync(join(target, receipt));
+  for (const rel of tracked) edit(rel, { project: "keep this too" });
+  refused(tracked);
+  for (const rel of tracked) writeFileSync(join(target, rel), originals.get(rel));
+  run("bash", link);
+});
+
 test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, opt-in hooks, and siblings", () => {
   const consumer = initGitRepo("mode-switch");
   mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
@@ -1381,6 +1414,64 @@ test("a consumer destination inside the shared host tree is rejected before writ
   });
   assert.match(fromChannel.stderr, /shared Squad host tree/);
   assert.equal(layout(linkRoot), before);
+});
+
+test("a fresh CRLF checkout preserves instruction blocks through the linked lifecycle", () => {
+  const prefix = "Consumer instructions.\r\n\r\n";
+  const suffix = "\r\nMore consumer instructions.\r\n";
+  for (const useAttributes of [true, false]) {
+    const seed = initGitRepo("eol-seed-" + useAttributes);
+    if (useAttributes) writeFileSync(join(seed, ".gitattributes"), "*.md text eol=crlf\n");
+    run("bash", [installSh, "--link", "--root", linkRoot, seed]);
+    const claude = join(seed, "CLAUDE.md");
+    writeFileSync(claude, prefix.replaceAll("\r", "") + readFileSync(claude, "utf8") + suffix.replaceAll("\r", ""));
+    run("git", ["add", "-A"], { cwd: seed });
+    run("git", ["commit", "-qm", "linked install"], { cwd: seed });
+
+    const target = join(scratch, "eol-clone-" + useAttributes);
+    run("git", ["clone", "-q", "-c", "core.autocrlf=" + !useAttributes, seed, target]);
+    assert.equal(run("git", ["status", "--porcelain"], { cwd: target }).stdout, "");
+    const link = [installSh, "--link", "--root", linkRoot, target];
+    const paths = ["CLAUDE.md", "AGENTS.md"].map(rel => join(target, rel));
+    const original = paths.map(path => readFileSync(path, "utf8"));
+    for (const content of original) {
+      assert.match(content, /\r\n/);
+      assert.doesNotMatch(content, /(?<!\r)\n/);
+    }
+    run("bash", [...link, "--check"]);
+    run("bash", link);
+    assert.deepEqual(paths.map(path => readFileSync(path, "utf8")), original);
+
+    writeFileSync(paths[0], original[0].replace("## Squad", "## Local instructions"));
+    const edited = snapshot(target);
+    const refusal = run("bash", link, { code: 1 });
+    assert.match(refusal.stdout + refusal.stderr, /modified.*block/);
+    assert.equal(snapshot(target), edited);
+
+    // Refresh an unstamped block in place, including its original line endings.
+    for (const [i, path] of paths.entries())
+      writeFileSync(path, original[i].replace(/^<!-- squad:sha256=[a-f0-9]{64} -->\r\n/m, ""));
+    run("bash", link);
+    assert.deepEqual(paths.map(path => readFileSync(path, "utf8")), original);
+
+    // Older hosts could sign a CRLF template before Git normalized the file.
+    const template = readFileSync(join(stableChannel, "skills/squad/instructions.md"), "utf8");
+    const oldStamp = createHash("sha256").update(template.trimEnd().replace(/\r?\n/g, "\r\n")).digest("hex");
+    for (const [i, path] of paths.entries())
+      writeFileSync(path, original[i].replace(/squad:sha256=[a-f0-9]{64}/, "squad:sha256=" + oldStamp));
+    run("bash", [...link, "--check"]);
+
+    if (useAttributes) {
+      run("bash", [uninstallSh, target]);
+      assert.equal(readFileSync(paths[0], "utf8"), prefix + suffix);
+      assert.equal(existsSync(paths[1]), false);
+    } else {
+      run("bash", [installSh, "--no-codex", "--no-link", target]);
+      for (const [i, path] of paths.entries())
+        assert.equal(readFileSync(path, "utf8"), original[i].replace(/^<!-- squad:sha256=[a-f0-9]{64} -->\r\n/m, ""));
+      run("bash", [installSh, "--check", "--no-codex", target]);
+    }
+  }
 });
 
 test("a channel template upgrade recognizes installed instruction blocks and preserves edits", () => {

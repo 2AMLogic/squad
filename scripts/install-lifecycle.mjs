@@ -505,21 +505,14 @@ class Scope {
     const path = this.plan.path(this.root, rel),
       original = this.plan.read(path),
       current = original ?? "";
-    const starts = [...current.matchAll(new RegExp(escapeRe(begin), "g"))],
-      ends = [...current.matchAll(new RegExp(escapeRe(end), "g"))];
-    if (
-      starts.length !== ends.length ||
-      starts.length > 1 ||
-      (starts.length && starts[0].index > ends[0].index)
-    )
-      throw new Error(`malformed or duplicate markers: ${path}`);
-    const existing = starts.length
-      ? current.slice(starts[0].index, ends[0].index + end.length)
-      : null;
-    const wrap = (text) => `${begin}\n${text.trimEnd()}\n${end}`;
+    const instructions = ["CLAUDE.md", "AGENTS.md"].includes(rel);
+    const block = markerBlock(current, begin, end, path, instructions);
+    const existing = block.text;
+    const wrap = text => `${begin}\n${block.normalize(text).trimEnd()}\n${end}`;
     const desired = wrap(body);
     const alternates = alternateBodies.map(wrap);
-    const old = this.old.fragments?.[rel];
+    const old = this.old.fragments?.[rel] ??
+      this.plan.removal?.preserved.instructionBlocks.get(path);
     if (old && (old.kind !== "block" || typeof old.text !== "string"))
       throw new Error(`invalid block receipt: ${rel}`);
     const removing = this.plan.opts.action === "uninstall";
@@ -528,13 +521,13 @@ class Scope {
     // hash, even when their bytes match a past release's text.
     const legacyBlock =
       !old &&
-      ["CLAUDE.md", "AGENTS.md"].includes(rel) &&
+      instructions &&
       existing !== null &&
       (legacy.blocks.includes(hash(existing)) ||
         alternates.includes(existing));
     if (
       existing !== null &&
-      existing !== old?.text &&
+      (!old || existing !== block.normalize(old.text)) &&
       existing !== desired &&
       !legacyBlock
     ) {
@@ -545,20 +538,11 @@ class Scope {
     if (removing && !old) return;
     if (removing) {
       if (existing !== null) {
-        let after = current.slice(starts[0].index + existing.length);
-        if (after.startsWith("\n")) after = after.slice(1);
-        const content = current.slice(0, starts[0].index) + after;
+        const content = block.replace(null);
         this.plan.change(path, content || (old.created ? null : ""));
       }
     } else {
-      const content =
-        existing === null
-          ? current +
-            (current && !current.endsWith("\n") ? "\n" : "") +
-            desired +
-            "\n"
-          : current.replace(existing, desired);
-      this.plan.change(path, content);
+      this.plan.change(path, block.replace(desired));
       this.next.fragments[rel] = {
         kind: "block",
         text: desired,
@@ -729,6 +713,42 @@ class Scope {
 }
 function escapeRe(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const normalizeLineEndings = text => text.replaceAll("\r\n", "\n");
+
+// Compare canonical block text, but splice at offsets in the original file.
+function markerBlock(current, begin, end, path, useFileEol = true) {
+  const starts = [...current.matchAll(new RegExp(escapeRe(begin), "g"))];
+  const ends = [...current.matchAll(new RegExp(escapeRe(end), "g"))];
+  if (
+    starts.length !== ends.length ||
+    starts.length > 1 ||
+    (starts.length && starts[0].index > ends[0].index)
+  )
+    throw new Error(`malformed or duplicate markers: ${path}`);
+
+  const start = starts[0]?.index ?? current.length;
+  const stop = ends.length ? ends[0].index + end.length : start;
+  const raw = current.slice(start, stop);
+  const normalize = useFileEol ? normalizeLineEndings : value => value;
+  const text = starts.length ? normalize(raw) : null;
+  return {
+    text,
+    normalize,
+    replace(desired) {
+      if (desired === text) return current;
+      const before = current.slice(0, start);
+      const after = current.slice(stop);
+      if (desired === null) return before + after.replace(useFileEol ? /^\r?\n/ : /^\n/, "");
+      const newline = useFileEol
+        ? (raw.match(/\r?\n/) ?? current.match(/\r?\n/))?.[0] ?? "\n"
+        : "\n";
+      const rendered = desired.replaceAll("\n", newline);
+      if (text !== null) return before + rendered + after;
+      return current + (current && !current.endsWith("\n") ? newline : "") + rendered + newline;
+    },
+  };
 }
 
 async function main() {
@@ -1716,9 +1736,10 @@ function readPins(absFile) {
  * hook/opencode file) is unmodified Squad output before replacing it.
  */
 function inspectCopyInstall(root, channelRoot) {
+  let recordedFiles = {};
   const ownedHashes = new Map();
   const addHash = (rel, digest) => {
-    if (!validDigest(digest)) return;
+    if (!validDigest(digest) || (own(recordedFiles, rel) && recordedFiles[rel] !== digest)) return;
     let set = ownedHashes.get(rel);
     if (!set) {
       set = new Set();
@@ -1726,10 +1747,6 @@ function inspectCopyInstall(root, channelRoot) {
     }
     set.add(digest);
   };
-  for (const [rel, digests] of Object.entries(legacy.files)) {
-    for (const digest of digests) addHash(rel, digest);
-  }
-  const ownedMetaFiles = new Set();
   let copyFragments = {};
   let hasCopy = false;
 
@@ -1738,19 +1755,29 @@ function inspectCopyInstall(root, channelRoot) {
   });
   if (receiptStat?.isFile()) {
     try {
-      const parsed = parseJson(
-        fs.readFileSync(join(root, localReceipt), "utf8"),
-        localReceipt,
-      );
+      const text = fs.readFileSync(join(root, localReceipt), "utf8");
+      const parsed = parseJson(text, localReceipt);
       if (
         parsed.layout_version === 2 &&
         parsed.package === "@rjwalters/squad" &&
         object(parsed.files)
       ) {
         hasCopy = true;
-        ownedMetaFiles.add(localReceipt);
-        for (const [rel, digest] of Object.entries(parsed.files))
-          addHash(rel, digest);
+        recordedFiles = parsed.files;
+        for (const [rel, digest] of Object.entries(recordedFiles))
+          if (rel !== localReceipt) addHash(rel, digest);
+        // The receipt has no independent digest. Verify its envelope before
+        // letting the directory replacement remove the receipt itself.
+        if (
+          object(parsed.fragments) &&
+          [parsed.source, parsed.version, parsed.commit].every(value => typeof value === "string") &&
+          (!own(parsed, "hookRuntime") || typeof parsed.hookRuntime === "string") &&
+          Object.values(recordedFiles).every(validDigest) &&
+          Object.keys(parsed).every(key =>
+            ["package", "layout_version", "source", "files", "fragments", "version", "commit", "hookRuntime"].includes(key))
+        ) {
+          addHash(localReceipt, hash(text));
+        }
         if (object(parsed.fragments)) copyFragments = parsed.fragments;
       } else if (
         typeof parsed.source === "string" &&
@@ -1758,28 +1785,39 @@ function inspectCopyInstall(root, channelRoot) {
         Object.keys(parsed).every((k) => ["source", "installed_at"].includes(k))
       ) {
         hasCopy = true;
-        ownedMetaFiles.add(localReceipt);
+        addHash(localReceipt, hash(text));
       }
     } catch {
       // Malformed receipt is treated as unowned and refuses cleanly.
     }
   }
 
+  for (const [rel, digests] of Object.entries(legacy.files)) {
+    for (const digest of digests) addHash(rel, digest);
+  }
   for (const rel of metaPaths) {
     const stat = fs.lstatSync(join(root, rel), { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
     try {
       const text = fs.readFileSync(join(root, rel), "utf8");
+      const digest = hash(text);
+      // Modified metadata cannot grant ownership to itself or its payloads.
+      if (own(recordedFiles, rel) && recordedFiles[rel] !== digest) continue;
       const parsed = parseJson(text, rel);
       if (
         parsed.layout_version === 2 &&
         parsed.package === "@rjwalters/squad" &&
-        object(parsed.artifacts)
+        typeof parsed.version === "string" &&
+        typeof parsed.commit === "string" &&
+        object(parsed.artifacts) &&
+        Object.values(parsed.artifacts).every(validDigest) &&
+        Object.keys(parsed).every(key =>
+          ["package", "layout_version", "version", "commit", "artifacts"].includes(key))
       ) {
         hasCopy = true;
-        ownedMetaFiles.add(rel);
-        for (const [artRel, digest] of Object.entries(parsed.artifacts))
-          addHash(artRel, digest);
+        addHash(rel, digest);
+        for (const [artRel, artHash] of Object.entries(parsed.artifacts))
+          if (artRel !== localReceipt && !metaPaths.includes(artRel)) addHash(artRel, artHash);
       } else if (
         parsed.layout_version === 1 &&
         typeof parsed.version === "string" &&
@@ -1789,7 +1827,7 @@ function inspectCopyInstall(root, channelRoot) {
         )
       ) {
         hasCopy = true;
-        ownedMetaFiles.add(rel);
+        addHash(rel, digest);
       }
     } catch {
       // Malformed metadata is treated as unowned and refuses cleanly.
@@ -1809,7 +1847,7 @@ function inspectCopyInstall(root, channelRoot) {
     }
   }
 
-  return { hasCopy, ownedHashes, ownedMetaFiles, copyFragments };
+  return { hasCopy, ownedHashes, copyFragments };
 }
 
 function knownSquadBlocks(channelRoot, copyFragments) {
@@ -1825,7 +1863,7 @@ function knownSquadBlocks(channelRoot, copyFragments) {
   }
   const wrapped = new Set(
     candidates.map(
-      (body) => `<!-- BEGIN SQUAD -->\n${body.trimEnd()}\n<!-- END SQUAD -->`,
+      (body) => `<!-- BEGIN SQUAD -->\n${normalizeLineEndings(body).trimEnd()}\n<!-- END SQUAD -->`,
     ),
   );
   if (copyFragments) {
@@ -1834,7 +1872,7 @@ function knownSquadBlocks(channelRoot, copyFragments) {
         copyFragments[rel]?.kind === "block" &&
         typeof copyFragments[rel]?.text === "string"
       )
-        wrapped.add(copyFragments[rel].text);
+        wrapped.add(normalizeLineEndings(copyFragments[rel].text));
     }
   }
   return wrapped;
@@ -1846,49 +1884,27 @@ function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
   const current = original ?? "";
   const begin = "<!-- BEGIN SQUAD -->";
   const end = "<!-- END SQUAD -->";
-  const starts = [...current.matchAll(new RegExp(escapeRe(begin), "g"))];
-  const ends = [...current.matchAll(new RegExp(escapeRe(end), "g"))];
-  if (
-    starts.length !== ends.length ||
-    starts.length > 1 ||
-    (starts.length && starts[0].index > ends[0].index)
-  )
-    throw new Error(`malformed or duplicate markers: ${path}`);
-  const existing = starts.length
-    ? current.slice(starts[0].index, ends[0].index + end.length)
-    : null;
+  const block = markerBlock(current, begin, end, path);
+  const existing = block.text;
   // Carry the installed body digest inside each block so it survives channel
   // upgrades and host pruning without a machine-local receipt.
-  const body = desiredBody?.trimEnd();
+  const body = removing ? null : normalizeLineEndings(desiredBody).trimEnd();
   const desired = removing ? null : `${begin}\n<!-- squad:sha256=${hash(body)} -->\n${body}\n${end}`;
   const stamped = existing?.match(/^<!-- BEGIN SQUAD -->\n<!-- squad:sha256=([a-f0-9]{64}) -->\n([\s\S]*)\n<!-- END SQUAD -->$/);
-  const recognized =
-    existing !== null &&
-    (existing === desired ||
-      knownWrapped.has(existing) ||
-      (stamped && hash(stamped[2]) === stamped[1]) ||
-      legacy.blocks.includes(hash(existing)));
-  if (existing !== null && !recognized) {
+  // Older stamps used the host template's native line endings.
+  const validStamp = stamped && (
+    hash(stamped[2]) === stamped[1] || hash(stamped[2].replaceAll("\n", "\r\n")) === stamped[1]
+  );
+  if ((validStamp && stamped[2] === body) || (removing && existing === null))
+    return { path, before: original, next: original };
+  if (existing !== null && !validStamp && !knownWrapped.has(existing) && !legacy.blocks.includes(hash(existing))) {
     return {
       path,
       conflict: `${path} has a modified or legacy unmanaged block`,
     };
   }
-  if (removing) {
-    if (existing === null) return { path, before: original, next: original };
-    let after = current.slice(starts[0].index + existing.length);
-    if (after.startsWith("\n")) after = after.slice(1);
-    const content = current.slice(0, starts[0].index) + after;
-    return { path, before: original, next: content === "" ? null : content };
-  }
-  const content =
-    existing === null
-      ? current +
-        (current && !current.endsWith("\n") ? "\n" : "") +
-        desired +
-        "\n"
-      : current.replace(existing, () => desired);
-  return { path, before: original, next: content };
+  const content = block.replace(desired);
+  return { path, before: original, next: removing && content === "" ? null : content, existing };
 }
 
 // Layout 1 promises these entry points in every linked directory. In
@@ -2076,7 +2092,6 @@ async function linkedInstall(opts) {
         dirClean = false;
         continue; // already reported above as pin refusal
       }
-      if (copyInfo.ownedMetaFiles.has(fileRel)) continue;
       const digest = hash(fs.readFileSync(join(opts.target, fileRel), "utf8"));
       const known = copyInfo.ownedHashes.get(fileRel);
       if (known?.has(digest)) continue;
@@ -2447,6 +2462,7 @@ function planLinkedUninstall(opts, oldMeta) {
   const messages = [];
   const preserved = {
     externalServerFiles: new Set(),
+    instructionBlocks: new Map(),
     claudePersona: undefined,
     opencodePersona: undefined,
     reentry: false,
@@ -2568,8 +2584,17 @@ function planLinkedUninstall(opts, oldMeta) {
   for (const name of ["CLAUDE.md", "AGENTS.md"]) {
     const res = planMarkerBlock(target, name, null, knownBlocks, true);
     if (res.conflict) blockConflicts.push(res.conflict);
-    else if (res.next !== res.before)
-      fileChanges.set(res.path, { before: res.before, content: res.next });
+    else if (res.next !== res.before) {
+      // Transfer the verified block to the copy writer so it can replace it in
+      // place, retaining its position and line endings even in a block-only file.
+      if (switching)
+        preserved.instructionBlocks.set(res.path, {
+          kind: "block",
+          text: res.existing,
+          created: res.next === null,
+        });
+      else fileChanges.set(res.path, { before: res.before, content: res.next });
+    }
   }
   if (blockConflicts.length) throw new Error(blockConflicts.join("\n"));
 
