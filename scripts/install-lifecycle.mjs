@@ -19,6 +19,8 @@ const globalReceipt = ".squad-install.json";
 const metaPaths = [".claude", ".agents"].map(
   (r) => `${r}/skills/squad/install-metadata.json`,
 );
+const validDigest = (value) =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 // Hashes of artifacts shipped by past releases that predate ownership receipts.
 // A byte-identical match proves the installer wrote it, so it can be adopted.
@@ -71,7 +73,7 @@ function options() {
 Install/update copies canonical workflows for Claude, Codex and opencode. Modified or
 unowned files are preserved and reported; resolve conflicts and rerun.
   -y              accept optional machine-wide Codex registration / npm link
-  --no-codex      skip ALL global setup (repo-scoped Codex skills still install)
+  --no-codex      skip ALL global setup
   --no-opencode   skip repo-scoped opencode wiring (opencode.json + .opencode/commands)
   --no-link       skip the optional npm link
   --reentry       opt-in hook; requires SQUAD_CLAUDE_PERSONA=<unique-name>
@@ -86,7 +88,7 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --global        uninstall only: also remove owned global Codex artifacts
 Global Codex home: CODEX_HOME, or ~/.codex. Repo uninstall leaves globals alone.
 Runtime stays in this checkout; build it and rerun install to refresh adapters.
-Local metadata: both runtime skill directories. Global receipt: .squad-install.json.
+Local metadata: each installed runtime skill directory. Global receipt: .squad-install.json.
 CLI npm links are machine-wide and are never removed by repo uninstall.
 An actual install/update also runs 'squad heal' once over the parent of this
 source checkout (SQUAD_HEAL_ROOT overrides it), so rooms earlier versions left
@@ -274,7 +276,7 @@ function atomicWrite(file, content, mode) {
 }
 
 class Scope {
-  constructor(plan, root, receiptRel, allowed) {
+  constructor(plan, root, receiptRel, allowed, skipped = new Set()) {
     this.plan = plan;
     this.root = root;
     this.receiptRel = receiptRel;
@@ -305,9 +307,10 @@ class Scope {
       )
         throw new Error(`invalid ownership receipt: ${file}`);
       for (const [rel, value] of Object.entries(this.old.files)) {
-        if (!allowed.has(rel) || !/^[a-f0-9]{64}$/.test(value))
+        if (!allowed.has(rel) || !validDigest(value))
           throw new Error(`invalid artifact in receipt: ${rel}`);
-        safePath(root, rel);
+        if (skipped.has(rel)) delete this.old.files[rel];
+        else safePath(root, rel);
       }
     }
     this.next = {
@@ -342,7 +345,7 @@ class Scope {
     }
     if (!removing) this.next.files[rel] = hash(desired);
   }
-  block(rel, begin, end, body) {
+  block(rel, begin, end, body, alternateBodies = []) {
     const path = safePath(this.root, rel),
       original = read(path),
       current = original ?? "";
@@ -357,7 +360,9 @@ class Scope {
     const existing = starts.length
       ? current.slice(starts[0].index, ends[0].index + end.length)
       : null;
-    const desired = `${begin}\n${body.trimEnd()}\n${end}`;
+    const wrap = (text) => `${begin}\n${text.trimEnd()}\n${end}`;
+    const desired = wrap(body);
+    const alternates = alternateBodies.map(wrap);
     const old = this.old.fragments?.[rel];
     if (old && (old.kind !== "block" || typeof old.text !== "string"))
       throw new Error(`invalid block receipt: ${rel}`);
@@ -369,7 +374,8 @@ class Scope {
       !old &&
       ["CLAUDE.md", "AGENTS.md"].includes(rel) &&
       existing !== null &&
-      legacy.blocks.includes(hash(existing));
+      (legacy.blocks.includes(hash(existing)) ||
+        alternates.includes(existing));
     if (
       existing !== null &&
       existing !== old?.text &&
@@ -669,7 +675,34 @@ async function main() {
   const hookRel = ".claude/hooks/squad-reentry.sh";
   const inboxRel = ".claude/hooks/squad-inbox.sh";
   const allowed = new Set([...artifacts.keys(), ...opencodeRels, ...metaPaths, hookRel, inboxRel]);
-  const scope = new Scope(plan, opts.target, localReceipt, allowed);
+  // A real .agents directory may link its skills to another project's defaults.
+  // Keep the full allowlist for validating receipts, but never inspect the target.
+  const agentsDir = join(opts.target, ".agents");
+  const skipped = new Set();
+  if (
+    fs.lstatSync(agentsDir, { throwIfNoEntry: false })?.isDirectory() &&
+    fs
+      .lstatSync(join(agentsDir, "skills"), { throwIfNoEntry: false })
+      ?.isSymbolicLink()
+  ) {
+    for (const rel of allowed) {
+      if (rel.startsWith(".agents/skills/squad/")) {
+        skipped.add(rel);
+        artifacts.delete(rel);
+      }
+    }
+    for (const rel of opencodeRels)
+      if (artifacts.has(rel))
+        artifacts.set(
+          rel,
+          artifacts
+            .get(rel)
+            .replaceAll(".agents/skills/squad/", ".claude/skills/squad/"),
+        );
+    plan.note("skipped: .agents/skills/squad (.agents/skills is a symlink)");
+  }
+  const selectedMetaPaths = metaPaths.filter((rel) => !skipped.has(rel));
+  const scope = new Scope(plan, opts.target, localReceipt, allowed, skipped);
   // A cloned consumer has tracked artifact hashes but no machine-local config
   // receipt. Recover only file ownership; never infer config ownership.
   if (!scope.old.layout_version && opts.action === "install") {
@@ -681,12 +714,13 @@ async function main() {
         metadata.package === "@rjwalters/squad" &&
         object(metadata.artifacts)
       ) {
+        scope.old.files = {};
         for (const [rel, digest] of Object.entries(metadata.artifacts)) {
-          if (!allowed.has(rel) || !/^[a-f0-9]{64}$/.test(digest))
+          if (!allowed.has(rel) || !validDigest(digest))
             throw new Error(`invalid tracked ownership artifact: ${rel}`);
+          if (!skipped.has(rel)) scope.old.files[rel] = digest;
         }
-        scope.old.files = { ...metadata.artifacts };
-        for (const rel of metaPaths) {
+        for (const rel of selectedMetaPaths) {
           const copy = read(safePath(opts.target, rel));
           if (copy === tracked) scope.old.files[rel] = hash(copy);
         }
@@ -856,12 +890,24 @@ async function main() {
       throw new Error(
         `--${flag} persona conflicts with preserved MCP configuration`,
       );
-  const block = fs.readFileSync(
+  const canonicalBlock = fs.readFileSync(
     join(source, "skills/squad/instructions.md"),
     "utf8",
   );
+  const fallbackBlock = canonicalBlock.replaceAll(
+    ".agents/skills/squad/",
+    ".claude/skills/squad/",
+  );
+  const block = skipped.size ? fallbackBlock : canonicalBlock;
+  const alternateBlocks = [skipped.size ? canonicalBlock : fallbackBlock];
   for (const name of ["CLAUDE.md", "AGENTS.md"])
-    scope.block(name, "<!-- BEGIN SQUAD -->", "<!-- END SQUAD -->", block);
+    scope.block(
+      name,
+      "<!-- BEGIN SQUAD -->",
+      "<!-- END SQUAD -->",
+      block,
+      alternateBlocks,
+    );
   // Each opt-in hook script: requested explicitly, or already installed (an
   // ordinary refresh never silently drops a hook the operator opted into).
   // `events` is every settings.json hooks array the script is wired into; the
@@ -952,7 +998,7 @@ async function main() {
       [...artifacts].map(([rel, body]) => [rel, hash(body)]),
     ),
   };
-  for (const rel of metaPaths) {
+  for (const rel of selectedMetaPaths) {
     // v1 metadata is recognized, but does not confer ownership on payloads.
     const file = safePath(opts.target, rel),
       existing = read(file);
@@ -992,13 +1038,21 @@ async function main() {
     );
   for (const message of plan.attention) console.error(message);
   if (opts.check) {
-    console.log(
-      stale || plan.conflicts.length || plan.attention.length
-        ? `attention required; update with: bash ${shellQuote(join(source, "install.sh"))} --no-link ${shellQuote(opts.target)}`
-        : "current: local and selected global Squad artifacts match this source",
-    );
-    process.exitCode =
-      stale || plan.conflicts.length || plan.attention.length ? 1 : 0;
+    if (stale || plan.conflicts.length || plan.attention.length) {
+      console.log(
+        `attention required; update with: bash ${shellQuote(join(source, "install.sh"))} --no-link ${shellQuote(opts.target)}`,
+      );
+      process.exitCode = 1;
+    } else if (skipped.size) {
+      console.log(
+        "check incomplete: all evaluated artifacts match this source",
+      );
+      process.exitCode = 1;
+    } else {
+      console.log(
+        "current: local and selected global Squad artifacts match this source",
+      );
+    }
     return;
   }
   if (opts.dry) {
