@@ -108,7 +108,7 @@ function snapshot(dir) {
       const p = join(d, entry.name);
       const st = lstatSync(p);
       out.push(
-        `${p} ${st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isDirectory() ? "D" : `F:${st.size}`} ${st.mtimeMs}`,
+        `${p} ${st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isDirectory() ? "D" : `F:${st.size}`} ${st.mode} ${st.mtimeMs}`,
       );
       if (entry.isDirectory()) walk(p);
     }
@@ -909,6 +909,38 @@ test("receipt-free clones migrate rendered 0.19.50 hooks and preserve edits", ()
   refused(shallow);
 });
 
+test("copy-to-linked preserves executable-bit edits to hooks and payload files", () => {
+  const target = initGitRepo("copy-executable-bits");
+  const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "mode-check" };
+  run("bash", [installSh, "--no-codex", "--no-link", "--reentry", "--inbox", target], { env });
+  run("git", ["add", "-A"], { cwd: target });
+  run("git", ["commit", "-qm", "copy install"], { cwd: target });
+  const paths = [
+    ".claude/hooks/squad-reentry.sh", ".claude/hooks/squad-inbox.sh",
+    ".claude/hooks/squad-mcp.mjs", ".opencode/commands/squad-join.md",
+    ".claude/commands/squad/join.md", ".claude/skills/squad/SKILL.md", ".agents/skills/squad/SKILL.md",
+  ];
+  const link = [installSh, "--link", "--root", linkRoot, target];
+  const refuse = () => {
+    const before = snapshot(target);
+    for (const args of [[...link, "--dry-run"], link]) {
+      const result = run("bash", args, { code: 1 });
+      for (const rel of paths) assert.ok(result.stderr.includes(rel), result.stderr);
+      assert.equal(snapshot(target), before);
+    }
+  };
+  for (const rel of paths) chmodSync(join(target, rel), rel.endsWith(".sh") ? 0o644 : 0o755);
+  refuse();
+
+  // Leave the mode changes staged, with the installed modes back on disk.
+  run("git", ["add", "--", ...paths], { cwd: target });
+  run("git", ["restore", "--source=HEAD", "--worktree", "--", ...paths], { cwd: target });
+  refuse();
+  run("git", ["restore", "--staged", "--", ...paths], { cwd: target });
+  chmodSync(join(target, paths[0]), 0o700);
+  run("bash", link);
+});
+
 test("copy-to-linked accepts clean CRLF payloads and preserves edits in fresh clones", () => {
   for (const useAttributes of [true, false]) {
     const seed = initGitRepo("copy-eol-seed-" + useAttributes);
@@ -1680,6 +1712,56 @@ test("copy-to-linked checks surviving hooks in their actual file and event", () 
     assert.ok(res.stderr.includes(`settings.local.json:hooks/${event} still uses`), res.stderr);
   assert.ok(res.stderr.includes("settings.json:hooks/SessionStart still uses"), res.stderr);
   assert.equal(snapshot(consumer), before);
+});
+
+test("symlinked personal Claude settings survive both mode switches and linked uninstall", () => {
+  const consumer = initGitRepo("personal-settings-link");
+  const settings = join(consumer, ".claude/settings.local.json");
+  const personal = join(scratch, "personal-claude.json");
+  const config = command => JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command }] }] } });
+  mkdirSync(dirname(settings));
+  writeFileSync(personal, config("pwd"));
+  symlinkSync(personal, settings);
+  const link = [installSh, "--link", "--root", linkRoot, consumer];
+  const copy = [installSh, "--no-codex", "--no-link", consumer];
+  run("bash", link);
+
+  for (const [args, dependency] of [
+    [copy, ".claude/skills/squad/instructions.md"],
+    [link, ".claude/hooks/squad-mcp.mjs"],
+    [[uninstallSh, consumer], ".claude/skills/squad/SKILL.md"],
+  ]) {
+    const dependent = config("cat " + dependency);
+    writeFileSync(personal, dependent);
+    const before = snapshot(consumer);
+    for (const attempt of [[...args, "--dry-run"], args]) {
+      const refused = run("bash", attempt, { code: 1 });
+      assert.ok(refused.stderr.includes("settings.local.json:hooks/Stop still uses " + dependency), refused.stderr);
+      assert.equal(snapshot(consumer), before);
+      assert.equal(readFileSync(personal, "utf8"), dependent);
+    }
+    writeFileSync(personal, config("pwd"));
+    run("bash", [...args, "--dry-run"]);
+    assert.equal(snapshot(consumer), before);
+    run("bash", args);
+    assert.equal(readlinkSync(settings), personal);
+    assert.equal(readFileSync(personal, "utf8"), config("pwd"));
+  }
+});
+
+test("linked removal preserves the file a personal settings symlink points to", () => {
+  const consumer = initGitRepo("personal-settings-target");
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  const settings = join(consumer, ".claude/settings.local.json");
+  symlinkSync("squad-install-metadata.json", settings);
+  const original = readFileSync(settings, "utf8");
+  const before = snapshot(consumer);
+  for (const args of [[uninstallSh, consumer], [installSh, "--no-codex", consumer]]) {
+    const refused = run("bash", args, { code: 1 });
+    assert.match(refused.stderr, /settings\.local\.json.*squad-install-metadata\.json/);
+    assert.equal(snapshot(consumer), before);
+    assert.equal(readFileSync(settings, "utf8"), original);
+  }
 });
 
 test("linked and copy installs preserve a consumer hook that reads shared payload paths", () => {

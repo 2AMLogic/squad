@@ -1549,10 +1549,10 @@ function parseOpencodeConfig(text, file) {
   }
 }
 
-function readOpenCodeFile(file) {
+function readConfigFile(file) {
   const stat = fs.statSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  if (!stat.isFile()) throw new Error(`cannot verify OpenCode config: ${file} is not a regular file`);
+  if (!stat.isFile()) throw new Error(`cannot verify config: ${file} is not a regular file`);
   return read(file);
 }
 
@@ -1564,7 +1564,7 @@ function hasLinkedOpenCode(target, meta) {
   if (!meta || meta.opencode === false) return false;
   if (ownsOpenCodeLink(target, join(meta.link_root, "squad", meta.channel))) return true;
   return ["opencode.json", "opencode.jsonc"].some(name => {
-    const text = readOpenCodeFile(join(target, name));
+    const text = readConfigFile(join(target, name));
     return text?.trim() && ownsLinkedOpenCodeServer(parseOpencodeConfig(text, name).mcp?.squad, meta);
   });
 }
@@ -1674,15 +1674,19 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
       return resolve(target, expanded);
     });
   }
+  function willRemove(absolute) {
+    // The copy plan recreates both the files it writes and their parent directories.
+    return removedFiles.has(absolute) || (
+      removedDirs.some(dir => absolute === dir || absolute.startsWith(dir + sep)) &&
+      !writtenFiles.some(file => file === absolute || file.startsWith(absolute + sep))
+    );
+  }
   function check(location, command, environment) {
     const paths = new Set(typeof command === "string"
       ? hookPaths(command, target, matchPaths)
       : [...command, ...Object.values(environment ?? {})].flatMap(referencedPaths));
     for (const absolute of paths) {
-      // The copy plan recreates both the files it writes and their parent directories.
-      const lostWithLink = removedDirs.some(dir => absolute === dir || absolute.startsWith(dir + sep)) &&
-        !writtenFiles.some(file => file === absolute || file.startsWith(absolute + sep));
-      if (removedFiles.has(absolute) || lostWithLink) {
+      if (willRemove(absolute)) {
         conflicts.push(`${location} still uses ${relative(target, absolute)}. Update the reference and retry.`);
         return;
       }
@@ -1704,7 +1708,7 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
     // OpenCode can load a consumer-owned symlink. Inspect the effective config
     // read-only even when no OpenCode integration was installed.
     const file = join(target, name);
-    const text = fileChanges.has(file) ? fileChanges.get(file).content : readOpenCodeFile(file);
+    const text = fileChanges.has(file) ? fileChanges.get(file).content : readConfigFile(file);
     if (!text?.trim()) continue;
     const cfg = parseOpencodeConfig(text, name);
     for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
@@ -1713,8 +1717,20 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
       check(`${name}:mcp/${key}`, command, server.environment);
     }
   }
+  function personalSettingsText(name) {
+    const file = safeAncestors(target, name);
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      // A consumer can link to its own settings. The target must also survive
+      // the plan, including when reached through a directory link we remove.
+      const destination = resolve(dirname(file), fs.readlinkSync(file));
+      const changed = [destination, fs.realpathSync(file)].find(path => willRemove(path) || fileChanges.has(path));
+      if (changed) conflicts.push(`${name} points to ${relative(target, changed)}, which this operation would change.`);
+    }
+    return readConfigFile(file);
+  }
   for (const name of [".claude/settings.json", ".claude/settings.local.json"]) {
-    const cfg = parseJson(plannedText(name), name);
+    const text = name === ".claude/settings.local.json" ? personalSettingsText(name) : plannedText(name);
+    const cfg = parseJson(text, name);
     for (const [event, groups] of Object.entries(cfg.hooks ?? {})) {
       for (const group of Array.isArray(groups) ? groups : []) {
         for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
@@ -1841,7 +1857,7 @@ function readPins(absFile) {
 // Copy manifests record the bytes the installer wrote. A Git checkout can
 // change line endings, but only accept the alternate digest for committed
 // text that Git itself considers unchanged at this path.
-function matchesCopyFile(root, rel, text, hashes) {
+function matchesCopyHash(root, rel, text, hashes) {
   if (!hashes) return false;
   if (hashes.has(hash(text))) return true;
   const lf = normalizeLineEndings(text);
@@ -1994,7 +2010,7 @@ function inspectCopyInstall(root, channelRoot) {
       let text;
       if (own(recordedFiles, rel)) {
         text = fs.readFileSync(join(root, rel), "utf8");
-        if (!matchesCopyFile(root, rel, text, ownedHashes.get(rel))) continue;
+        if (!matchesCopyHash(root, rel, text, ownedHashes.get(rel))) continue;
       } else {
         // A fresh clone has no machine-local receipt. Read the manifest from
         // HEAD so neither staged nor unstaged edits can grant ownership.
@@ -2225,6 +2241,26 @@ async function linkedInstall(opts) {
   const obsoleteCopyFiles = [];
   const filesToRemove = [];
   const linksToWrite = [];
+  const copyHooks = hookSpecs.map(({ script }) => `.claude/hooks/${script}`);
+  const flatCopyFiles = [
+    copyLauncherRel, ...copyHooks,
+    ...(opts.opencode ? workflows.map(name => `.opencode/commands/squad-${name}.md`) : []),
+  ];
+  // Git tracks the owner's execute bit. Only the opt-in hooks get it in a
+  // copy install. Preserve staged chmods even if the working mode was restored.
+  const indexModeEdits = new Set();
+  const index = gitText(opts.target, "ls-files", "--stage", "-z", "--",
+    ...layoutEntries.map(entry => entry.rel), ...flatCopyFiles);
+  for (const entry of (index ?? "").split("\0")) {
+    if (!entry) continue;
+    const rel = entry.slice(entry.indexOf("\t") + 1);
+    const expectedMode = copyHooks.includes(rel) ? "100755" : "100644";
+    if (!entry.startsWith(expectedMode + " ")) indexModeEdits.add(rel);
+  }
+  function matchesCopyFile(rel, text, mode, hashes) {
+    return Boolean(mode & 0o100) === copyHooks.includes(rel) && !indexModeEdits.has(rel) &&
+      matchesCopyHash(opts.target, rel, text, hashes);
+  }
 
   for (const pinRel of PIN_FILES) {
     const parentRel = dirname(pinRel);
@@ -2308,8 +2344,9 @@ async function linkedInstall(opts) {
       }
       const known = copyInfo.ownedHashes.get(fileRel);
       if (known) {
-        const text = fs.readFileSync(join(opts.target, fileRel), "utf8");
-        if (matchesCopyFile(opts.target, fileRel, text, known)) continue;
+        const file = join(opts.target, fileRel);
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && matchesCopyFile(fileRel, fs.readFileSync(file, "utf8"), stat.mode, known)) continue;
       }
       dirClean = false;
       refusals.push(
@@ -2330,14 +2367,6 @@ async function linkedInstall(opts) {
 
   // Flat copy-mode files that must be cleared when switching copy -> linked
   // so no mix of copied and linked payload remains.
-  const flatCopyFiles = [
-    copyLauncherRel,
-    ".claude/hooks/squad-reentry.sh",
-    ".claude/hooks/squad-inbox.sh",
-    ...(opts.opencode
-      ? workflows.map((name) => `.opencode/commands/squad-${name}.md`)
-      : []),
-  ];
   for (const rel of flatCopyFiles) {
     const abs = safeAncestors(opts.target, rel);
     const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
@@ -2352,7 +2381,7 @@ async function linkedInstall(opts) {
     }
     const content = fs.readFileSync(abs, "utf8");
     const known = copyInfo.ownedHashes.get(rel);
-    if (matchesCopyFile(opts.target, rel, content, known)) {
+    if (matchesCopyFile(rel, content, stat.mode, known)) {
       filesToRemove.push({ rel, abs, before: content, mode: stat.mode & 0o777 });
     } else {
       refusals.push(
