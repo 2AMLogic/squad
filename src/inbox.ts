@@ -157,9 +157,8 @@ export function renderNotice(
     );
   }
   return (
-    `\u{1F4EC} squad: ${parts.join(" · ")}. Nothing was consumed — run squad_check` +
-    (reviews.length ? " / squad_review open" : "") +
-    " to read and act on it."
+    `\u{1F4EC} squad: ${parts.join(" · ")}. Nothing was consumed — run squad_check ` +
+    "to read and act on it."
   );
 }
 
