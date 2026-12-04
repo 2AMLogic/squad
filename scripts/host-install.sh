@@ -21,7 +21,7 @@ set -euo pipefail
 # The set of links a consumer commits (L3); bumped only when that set changes.
 LAYOUT_VERSION=1
 # The contract's default; --root overrides it.
-DEFAULT_ROOT=/opt/agent-tools
+DEFAULT_ROOT=/opt/2amlogic
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-install.sh"
 
 TOOL_NAME=squad
@@ -104,13 +104,20 @@ installed_versions() {
 ensure_writable() {
   local dir="$TOOL" state
   [ -d "$dir" ] || dir="$ROOT"
-  [ -d "$dir" ] && [ -w "$dir" ] && return 0
+  [ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] && return 0
   if [ -d "$dir" ]; then state="is not writable by $(id -un)"; else state="is missing"; fi
-  cat >&2 <<EOF
-host-install: link root $ROOT $state; an administrator creates it once with the right owner:
-  sudo mkdir -p '$dir' && sudo chown $(id -un) '$dir'
-EOF
+  printf 'host-install: link root %s %s; an administrator can prepare it with:\n' "$dir" "$state" >&2
+  printf '  sudo mkdir -p %q && sudo chown %q %q && sudo chmod u+rwx %q\n' "$dir" "$(id -un)" "$dir" "$dir" >&2
   return 1
+}
+
+# Lock the existing directory without changing its contents or timestamps. Perl's
+# flock works on Linux and macOS. The shell keeps the descriptor (and lock) until exit.
+lock_versions() {
+  exec 9<"$VERSIONS"
+  perl -MFcntl=:flock -e '
+    flock(STDIN, $ARGV[0] eq "exclusive" ? LOCK_EX : LOCK_SH) or die "lock $ARGV[1]: $!\n";
+  ' "$1" "$VERSIONS" <&9
 }
 
 # Repoint the channel through a new symlink renamed over the old one: a reader
@@ -137,6 +144,24 @@ if $LIST; then
   exit 0
 fi
 
+[ -n "$CHANNEL" ] && valid_name "$CHANNEL"
+[ -n "$ACTIVATE" ] && valid_name "$ACTIVATE"
+if $PRUNE || [ -n "$ACTIVATE" ]; then
+  # Only the installer creates the versions directory. Its absence is an empty store.
+  if [ ! -d "$VERSIONS" ]; then
+    while IFS= read -r requested; do
+      [ -n "$requested" ] || continue
+      valid_name "$requested"
+      fail "versions/$requested is not installed under $VERSIONS"
+    done <<<"${ACTIVATE:-$named}"
+    echo "no versions installed under $VERSIONS"
+    exit 0
+  fi
+  if ! $DRY; then
+    if $PRUNE; then lock_versions exclusive; else lock_versions shared; fi
+  fi
+fi
+
 if $PRUNE; then
   if [ -n "$named" ]; then
     # Named trees are all or nothing: every one must exist and be unreferenced.
@@ -147,9 +172,6 @@ if $PRUNE; then
       channels="$(channels_for "$v")"
       [ -z "$channels" ] || fail "refusing to remove versions/$v: pointed at by $channels"
     done <<<"$named"
-  elif [ ! -d "$VERSIONS" ]; then
-    echo "no versions installed under $VERSIONS"
-    exit 0
   fi
   $DRY || ensure_writable
   candidates="$named"
@@ -165,9 +187,7 @@ if $PRUNE; then
   exit 0
 fi
 
-[ -n "$CHANNEL" ] && valid_name "$CHANNEL"
 if [ -n "$ACTIVATE" ]; then
-  valid_name "$ACTIVATE"
   [ -d "$VERSIONS/$ACTIVATE" ] || fail "versions/$ACTIVATE is not installed under $VERSIONS"
   if $DRY; then
     echo "dry-run: would point $CHANNEL -> versions/$ACTIVATE"
@@ -204,6 +224,8 @@ find "$stage/node_modules" -type d -name .bin -prune -exec rm -rf -- {} +
 chmod +x "$stage/dist/index.js" "$stage/install.sh" "$stage/uninstall.sh"
 printf '%s\n' "$LAYOUT_VERSION" >"$stage/layout_version"
 
+# A prune must wait from the first destination check through channel publication.
+lock_versions shared
 if [ ! -e "$TREE" ]; then
   # Bring the complete stage onto the destination filesystem before publishing.
   placed="$(mktemp -d "$TOOL/.stage-$VERSION-XXXXXXXX")"

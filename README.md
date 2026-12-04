@@ -355,7 +355,7 @@ link root that must sit at the same absolute path on every machine (the
 
 ```bash
 CI=true pnpm install --frozen-lockfile    # once, in the clone
-sudo mkdir -p /opt/agent-tools && sudo chown "$USER" /opt/agent-tools   # once, per machine
+sudo mkdir -p /opt/2amlogic && sudo chown "$USER" /opt/2amlogic && sudo chmod u+rwx /opt/2amlogic
 install.sh --host --channel stable        # install this checkout's VERSION; stable -> it
 install.sh --host --list                  # each version and the channels pointing at it
 install.sh --host --activate 0.19.44 --channel canary   # repoint a channel atomically
@@ -369,8 +369,9 @@ refused rather than rewritten, so bump `VERSION` to install a changed build.
 pointer move without building or writing, and `--host` takes no target repo: it
 never installs into a consumer, prompts, or runs `sudo` — when the root is
 missing or unwritable it prints the command an administrator runs once.
-Activating the previous version is the rollback. Consumer-side links are not
-part of this step yet (#357).
+The host installer uses Perl's `flock` to keep pruning from removing a tree
+while a channel is being set. Activating the previous version is the rollback.
+Consumer-side links are not part of this step yet (#357).
 
 ### Healing rooms earlier versions left untracked
 

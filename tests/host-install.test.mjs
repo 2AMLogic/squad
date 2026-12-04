@@ -15,7 +15,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const script = resolve("scripts/host-install.sh");
 const version = readFileSync("VERSION", "utf8").trim();
@@ -192,6 +197,9 @@ test("--channel points at the installed version; without it nothing is activated
 });
 
 test("--dry-run prints the tree and pointer move and changes nothing", () => {
+  assert.ok(install(["--host", "--dry-run"]).startsWith(
+    `dry-run: would install /opt/2amlogic/squad/versions/${version} from `,
+  ));
   const fresh = join(scratch, "dry-root");
   mkdirSync(fresh);
   const before = spawnSync("find", [fresh], { encoding: "utf8" }).stdout;
@@ -220,27 +228,28 @@ dry-run: no files changed
 });
 
 test("an unwritable or missing root prints the admin command instead of running sudo", () => {
-  const locked = join(scratch, "locked-root");
+  const locked = join(scratch, "owner's locked root");
   mkdirSync(locked);
   spawnSync("chmod", ["555", locked]);
   try {
     const output = hostErr(["--root", locked], 1);
     const user = spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim();
-    assert.equal(
-      output,
-      `host-install: link root ${locked} is not writable by ${user}; an administrator creates it once with the right owner:
-  sudo mkdir -p '${locked}' && sudo chown ${user} '${locked}'
-`,
-    );
+    assert.ok(output.includes(`is not writable by ${user}`), output);
+    const command = output.trim().split("\n").at(-1).trim();
+    assert.match(command, /^sudo /);
     assert.deepEqual(readdirSync(locked), []);
+    // The fixture already belongs to us. Run the printed command as its owner.
+    run("bash", ["-ec", `sudo() { "$@"; }\n${command}`]);
+    writeFileSync(join(locked, "writability-check"), "");
   } finally {
     spawnSync("chmod", ["755", locked]);
   }
   const missing = join(scratch, "missing-root");
   const output = hostErr(["--root", missing], 1);
   assert.match(output, new RegExp(`link root ${missing} is missing;`));
-  assert.match(output, new RegExp(`sudo mkdir -p '${missing}' && sudo chown \\S+ '${missing}'`));
   assert.equal(existsSync(missing), false);
+  run("bash", ["-ec", `sudo() { "$@"; }\n${output.trim().split("\n").at(-1)}`]);
+  writeFileSync(join(missing, "writability-check"), "");
   assert.match(hostErr(["--root", "relative/root"], 2), /--root must be an absolute path/);
 });
 
@@ -312,6 +321,53 @@ test("--prune removes unreferenced trees and refuses one a channel points at", (
   assert.equal(host(["--root", root, "--prune"]), `kept versions/${version} (stable)\n`);
   assert.ok(existsSync(tree));
 });
+
+for (const explicit of [true, false]) {
+  test(`prune preserves a channel being set by ${explicit ? "--activate" : "install --channel"}`, async () => {
+    const raceRoot = mkdtempSync(join(scratch, "prune-"));
+    const raceTool = join(raceRoot, "squad");
+    const bin = mkdtempSync(join(scratch, "bin-"));
+    const target = join(raceTool, "versions", version);
+    if (explicit) mkdirSync(target, { recursive: true });
+
+    // Pause the real pointer change after the installer has checked its tree.
+    writeFileSync(join(bin, "ln"), `#!/usr/bin/env bash
+if [[ "$1" == -s && "$2" == "versions/$VERSION_UNDER_TEST" ]]; then
+  echo "ready to point channel"
+  read -r -t 30 || exit 1
+fi
+PATH="$ORIGINAL_PATH" exec ln "$@"
+`, { mode: 0o755 });
+    const args = [resolve("install.sh"), "--host", "--root", raceRoot];
+    const pointing = execFileAsync("bash", [...args, ...(explicit ? ["--activate", version] : []), "--channel", "stable"], {
+      env: { ...env, PATH: `${bin}:${env.PATH}`, ORIGINAL_PATH: env.PATH, VERSION_UNDER_TEST: version },
+      cwd: scratch,
+    });
+    let pruning;
+    const lines = createInterface({ input: pointing.child.stdout });
+    const overlap = async () => {
+      for await (const line of lines) {
+        if (line !== "ready to point channel") continue;
+        pruning = execFileAsync("bash", [...args, "--prune", ...(explicit ? [version] : [])], { env, cwd: scratch })
+          .catch((error) => error);
+        // An uncoordinated prune finishes here. A coordinated one waits for the pointer.
+        await Promise.race([pruning, delay(1000)]);
+        pointing.child.stdin.end("\n");
+      }
+    };
+    await Promise.all([pointing, overlap()]);
+    assert.ok(pruning, "the channel update must overlap the prune");
+    const result = await pruning;
+    assert.equal(readlinkSync(join(raceTool, "stable")), `versions/${version}`);
+    assert.ok(existsSync(join(raceTool, "stable")), "the channel must resolve to a live tree");
+    if (explicit) {
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /pointed at by stable/);
+    } else {
+      assert.equal(result.stdout, `kept versions/${version} (stable)\n`);
+    }
+  });
+}
 
 test("--prune refuses a name that is not a bare version and removes nothing", () => {
   const before = snapshot(tool);

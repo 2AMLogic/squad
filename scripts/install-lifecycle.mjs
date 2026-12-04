@@ -131,7 +131,7 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --host          linked install mode, host side: install this checkout's version
                   under a shared link root (the same path on every machine)
                   instead of into a consumer; takes no target, never prompts
-    --root <dir>    link root (default /opt/agent-tools)
+    --root <dir>    link root (default /opt/2amlogic)
     --channel <n>   also point channel <n> at the installed version
     --activate <v>  with --channel <n>: point channel <n> at version <v> instead
     --list          print installed versions and the channels pointing at them
