@@ -36,15 +36,25 @@ const object = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 // Linked install mode, host side (INSTALLER-CONTRACT.md L1, L2; #357): --host
 // installs into a shared link root instead of a consumer, and scripts/
-// host-install.sh owns it. The rest of this file is the consumer install.
-const HOST_OPTIONS = [
+// host-install.sh owns it. The consumer side (`--link[=<channel>]`, L3, L5-L8)
+// commits directory symlinks into that root and keeps metadata in a repo-owned
+// file outside every linked directory.
+const DEFAULT_LINK_ROOT = "/opt/2amlogic";
+const LINKED_METADATA_REL = ".claude/squad-install-metadata.json";
+const LINKED_LAYOUT_VERSION = 1;
+const VALID_CHANNEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PIN_FILES = [
+  ".claude/skills/squad/resync-ignore",
+  ".agents/skills/squad/resync-ignore",
+];
+const HOST_ONLY_OPTIONS = [
   "--host",
-  "--root",
   "--channel",
   "--activate",
   "--list",
   "--prune",
 ];
+const HOST_OPTIONS = [...HOST_ONLY_OPTIONS, "--root"];
 const SHARED_OPTIONS = ["-y", "--dry-run", "-h", "--help"];
 
 function options() {
@@ -63,9 +73,13 @@ function options() {
     inbox: false,
     waker: undefined,
     host: null,
+    linked: null,
   };
   const positionals = [];
   let hostSeen = false;
+  let linkedSeen = false;
+  let linkedChannel = "stable";
+  let rootArg = undefined;
   let firstHostFlag = "";
   let firstConsumerFlag = "";
   for (let i = 0; i < args.length; i++) {
@@ -82,7 +96,23 @@ function options() {
       opts.link = false;
     } else if (arg === "--no-opencode") opts.opencode = false;
     else if (arg === "--no-link") opts.link = false;
-    else if (arg === "--global") opts.global = true;
+    else if (arg === "--link" || arg.startsWith("--link=")) {
+      linkedSeen = true;
+      if (arg.startsWith("--link=")) {
+        const ch = arg.slice("--link=".length);
+        if (!ch) throw new Error("--link=<channel> requires a channel name");
+        if (!VALID_CHANNEL_RE.test(ch) || ch === "versions")
+          throw new Error(`invalid channel name: ${ch}`);
+        linkedChannel = ch;
+      } else {
+        linkedChannel = "stable";
+      }
+    } else if (arg === "--root") {
+      const value = args[++i];
+      if (value === undefined || value.startsWith("-"))
+        throw new Error("--root requires a value");
+      rootArg = value;
+    } else if (arg === "--global") opts.global = true;
     else if (arg === "--check") opts.check = true;
     else if (arg === "--dry-run") opts.dry = true;
     else if (arg === "--reentry") opts.reentry = true;
@@ -91,7 +121,7 @@ function options() {
     else if (arg === "--no-inbox") opts.inbox = false;
     else if (arg === "--waker") opts.waker = true;
     else if (arg === "--no-waker") opts.waker = false;
-    else if (HOST_OPTIONS.includes(arg)) {
+    else if (HOST_ONLY_OPTIONS.includes(arg)) {
       const key = arg.slice(2);
       const host = (opts.host ??= {
         root: undefined,
@@ -121,6 +151,9 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --no-codex      skip ALL global setup
   --no-opencode   skip repo-scoped opencode wiring (opencode.json + .opencode/commands)
   --no-link       skip the optional npm link
+  --link[=<ch>]   linked install mode, consumer side: commit directory symlinks
+                  into <root>/squad/<ch> (default channel: stable, default
+                  --root: /opt/2amlogic) and repo-owned linked metadata
   --reentry       opt-in hook; requires SQUAD_CLAUDE_PERSONA=<unique-name>
   --no-reentry    do not add a hook (existing managed hooks remain installed)
   --inbox         opt-in mid-turn inbox hook; same persona requirement
@@ -131,7 +164,7 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --host          linked install mode, host side: install this checkout's version
                   under a shared link root (the same path on every machine)
                   instead of into a consumer; takes no target, never prompts
-    --root <dir>    link root (default /opt/2amlogic)
+    --root <dir>    link root for --host or --link (default /opt/2amlogic)
     --channel <n>   also point channel <n> at the installed version
     --activate <v>  with --channel <n>: point channel <n> at version <v> instead
     --list          print installed versions and the channels pointing at them
@@ -141,11 +174,11 @@ unowned files are preserved and reported; resolve conflicts and rerun.
   --global        uninstall only: also remove owned global Codex artifacts
 Global Codex home: CODEX_HOME, or ~/.codex. Repo uninstall leaves globals alone.
 Runtime stays in this checkout; build it and rerun install to refresh adapters.
-Local metadata: each installed runtime skill directory. Global receipt: .squad-install.json.
+Local metadata: each installed runtime skill directory (or .claude/squad-install-metadata.json in linked mode). Global receipt: .squad-install.json.
 CLI npm links are machine-wide and are never removed by repo uninstall.
 An actual install/update also runs 'squad heal' once over the parent of this
 source checkout (SQUAD_HEAL_ROOT overrides it), so rooms earlier versions left
-untracked get a local .git/info/exclude entry. --check, --dry-run and
+untracked get a local .git/info/exclude entry. --check, --dry-run, --link and
 uninstall never heal.`);
       process.exit(0);
     } else if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
@@ -160,10 +193,23 @@ uninstall never heal.`);
       throw new Error(
         `${firstConsumerFlag} installs into a consumer; --host takes none`,
       );
+    if (rootArg !== undefined) opts.host.root = rootArg;
     if (opts.host.prune) opts.host.versions = positionals;
     else if (positionals.length)
       throw new Error("--host takes no consumer argument; the link root is --root");
     return opts;
+  }
+  if (rootArg !== undefined && !linkedSeen)
+    throw new Error("--root requires --host or --link");
+  if (linkedSeen) {
+    if (action !== "install") throw new Error("--link is an install option");
+    const linkRoot = rootArg ?? DEFAULT_LINK_ROOT;
+    if (!isAbsolute(linkRoot))
+      throw new Error(`--root must be an absolute path: ${linkRoot}`);
+    opts.linked = {
+      root: linkRoot.length > 1 ? linkRoot.replace(/\/+$/, "") : linkRoot,
+      channel: linkedChannel,
+    };
   }
   if (positionals.length > 1)
     throw new Error("only one target repository is accepted");
@@ -638,6 +684,18 @@ function escapeRe(text) {
 async function main() {
   const opts = options();
   if (opts.host) return hostInstall(opts);
+  if (opts.linked) return linkedInstall(opts);
+  const existingLinked = readLinkedMetadata(opts.target);
+  if (existingLinked) {
+    if (opts.action === "uninstall")
+      return linkedUninstall(opts, existingLinked);
+    if (opts.check) return linkedCheck(opts, existingLinked);
+    return switchLinkedToCopy(opts, existingLinked);
+  }
+  return copyLifecycle(opts);
+}
+
+async function copyLifecycle(opts) {
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   // Same reason as --reentry: a separate hook process cannot discover an
@@ -1169,6 +1227,1339 @@ function hostInstall(opts) {
   );
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
+}
+
+function compareSemver(a, b) {
+  const parse = (value) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(
+      String(value).trim(),
+    );
+    if (!match) return null;
+    return {
+      major: Number(match[1]),
+      minor: Number(match[2]),
+      patch: Number(match[3]),
+      pre: match[4] ? match[4].split(".") : [],
+    };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return null;
+  for (const key of ["major", "minor", "patch"]) {
+    if (pa[key] !== pb[key]) return pa[key] - pb[key];
+  }
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const an = /^\d+$/.test(ai);
+    const bn = /^\d+$/.test(bi);
+    if (an && bn) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (an !== bn) {
+      return an ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Committed directory symlinks for linked layout_version 1 (L3; #360).
+ * 5 directory symlinks by default; 4 when --no-opencode omits opencode.
+ */
+function linkedLayoutEntries(channelRoot, includeOpencode = true) {
+  const entries = [
+    { rel: ".claude/skills/squad", subdir: "skills/squad" },
+    { rel: ".agents/skills/squad", subdir: "skills/squad" },
+    { rel: ".claude/commands/squad", subdir: "commands/squad" },
+    { rel: ".claude/hooks/squad", subdir: "hooks" },
+  ];
+  if (includeOpencode) {
+    entries.push({
+      rel: ".opencode/commands/squad",
+      subdir: "opencode/commands",
+    });
+  }
+  return entries.map((entry) => ({
+    ...entry,
+    target: join(channelRoot, entry.subdir),
+  }));
+}
+
+/**
+ * Version-independent MCP launcher wiring for linked mode (L6; #360).
+ * Runs inside the consumer's merged config so a missing channel still fails
+ * closed with a clear message naming the link root and host-install command.
+ */
+function linkedMcpArgs(linkRoot, channel) {
+  const channelRoot = join(linkRoot, "squad", channel);
+  return [
+    "-c",
+    'f="$1/hooks/squad-mcp.mjs"; [ -f "$f" ] && exec node "$f"; printf \'squad: linked channel missing at %s (link root %s); restore it with: install.sh --host --root %s --channel %s\\n\' "$1" "$2" "$2" "$3" >&2; exit 1',
+    "squad-mcp",
+    channelRoot,
+    linkRoot,
+    channel,
+  ];
+}
+
+/**
+ * Version-independent opt-in hook wiring for linked mode (L6; #360).
+ * Squad has no safety guards: a missing channel exits 0 without blocking.
+ */
+function linkedHookCommand(linkRoot, channel, scriptName) {
+  const scriptPath = join(linkRoot, "squad", channel, "hooks", scriptName);
+  return `h=${shellQuote(scriptPath)}; [ -f "$h" ] && exec bash "$h"; exit 0`;
+}
+
+function isLinkedMcpServer(server, channelRoot) {
+  return (
+    object(server) &&
+    server.command === "sh" &&
+    Array.isArray(server.args) &&
+    server.args[2] === "squad-mcp" &&
+    (channelRoot === undefined || server.args[3] === channelRoot)
+  );
+}
+
+function isLinkedOpencodeServer(server, channelRoot) {
+  return (
+    object(server) &&
+    server.type === "local" &&
+    Array.isArray(server.command) &&
+    server.command[0] === "sh" &&
+    server.command[3] === "squad-mcp" &&
+    (channelRoot === undefined || server.command[4] === channelRoot)
+  );
+}
+
+function isLinkedHookEntry(entry, linkRoot, channel, scriptName) {
+  if (
+    !object(entry) ||
+    entry.matcher !== "" ||
+    !Array.isArray(entry.hooks) ||
+    entry.hooks.length !== 1 ||
+    entry.hooks[0]?.type !== "command" ||
+    typeof entry.hooks[0]?.command !== "string"
+  )
+    return false;
+  if (linkRoot !== undefined && channel !== undefined) {
+    return (
+      entry.hooks[0].command === linkedHookCommand(linkRoot, channel, scriptName)
+    );
+  }
+  return (
+    entry.hooks[0].command.includes(`/hooks/${scriptName}`) &&
+    entry.hooks[0].command.endsWith('; [ -f "$h" ] && exec bash "$h"; exit 0')
+  );
+}
+
+function isCopyMcpServer(server) {
+  return (
+    object(server) &&
+    server.command === "node" &&
+    Array.isArray(server.args) &&
+    server.args.length === 1 &&
+    typeof server.args[0] === "string" &&
+    (server.args[0] === ".claude/hooks/squad-mcp.mjs" ||
+      server.args[0].endsWith("/dist/index.js"))
+  );
+}
+
+function isCopyOpencodeServer(server) {
+  return (
+    object(server) &&
+    server.type === "local" &&
+    Array.isArray(server.command) &&
+    server.command[0] === "node" &&
+    server.command.length === 2 &&
+    typeof server.command[1] === "string" &&
+    server.command[1] === ".claude/hooks/squad-mcp.mjs"
+  );
+}
+
+function isCopyHookEntry(entry, scriptName) {
+  return (
+    object(entry) &&
+    entry.matcher === "" &&
+    Array.isArray(entry.hooks) &&
+    entry.hooks.length === 1 &&
+    entry.hooks[0]?.type === "command" &&
+    entry.hooks[0]?.command === `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${scriptName}`
+  );
+}
+
+/**
+ * Verify that `rel` stays under `root` and no strict ancestor is a symlink
+ * or non-directory. Unlike `safePath`, the leaf itself may be a symlink or
+ * directory (caller inspects `lstatSync` on the leaf).
+ */
+function safeAncestors(root, rel) {
+  if (
+    typeof rel !== "string" ||
+    !rel ||
+    rel.startsWith("/") ||
+    rel.split(/[\\/]/).some((p) => p === ".." || p === ".")
+  )
+    throw new Error(`unsafe path: ${rel}`);
+  const file = resolve(root, rel);
+  if (!file.startsWith(root + sep))
+    throw new Error(`path escapes install root: ${rel}`);
+  const parts = rel.split("/");
+  let current = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = join(current, parts[i]);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink())
+      throw new Error(`symlink ancestor preserved: ${current}`);
+    if (!stat.isDirectory())
+      throw new Error(`destination ancestor is not a directory: ${current}`);
+  }
+  return file;
+}
+
+function atomicSymlink(dst, target) {
+  fs.mkdirSync(dirname(dst), { recursive: true });
+  const temp = `${dst}.squad-${randomUUID()}`;
+  try {
+    fs.symlinkSync(target, temp, "dir");
+    fs.renameSync(temp, dst);
+  } finally {
+    try {
+      if (fs.lstatSync(temp, { throwIfNoEntry: false })) fs.unlinkSync(temp);
+    } catch {}
+  }
+}
+
+function pruneEmptyParents(root, absPath) {
+  for (
+    let dir = dirname(absPath);
+    dir !== root && dir.startsWith(root + sep);
+    dir = dirname(dir)
+  ) {
+    try {
+      fs.rmdirSync(dir);
+    } catch (e) {
+      if (!["ENOTEMPTY", "ENOENT"].includes(e.code)) throw e;
+    }
+  }
+}
+
+function readLinkedMetadata(root) {
+  const file = safeAncestors(root, LINKED_METADATA_REL);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (stat.isSymbolicLink())
+    throw new Error(`symlink metadata preserved: ${file}`);
+  if (!stat.isFile())
+    throw new Error(`metadata path is not a regular file: ${file}`);
+  const parsed = parseJson(fs.readFileSync(file, "utf8"), file);
+  if (parsed.mode !== "linked")
+    throw new Error(`unrecognized metadata at ${file}`);
+  if (
+    typeof parsed.link_root !== "string" ||
+    !parsed.link_root ||
+    !isAbsolute(parsed.link_root) ||
+    typeof parsed.channel !== "string" ||
+    !VALID_CHANNEL_RE.test(parsed.channel) ||
+    !Number.isInteger(parsed.layout_version) ||
+    typeof parsed.min_version !== "string" ||
+    !parsed.min_version.trim()
+  )
+    throw new Error(`malformed linked metadata at ${file}`);
+  return parsed;
+}
+
+function walkRealDir(root, relDir) {
+  const files = [];
+  const symlinks = [];
+  const walk = (rel) => {
+    const abs = join(root, rel);
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      const childRel = `${rel}/${entry.name}`;
+      if (entry.isSymbolicLink()) symlinks.push(childRel);
+      else if (entry.isDirectory()) walk(childRel);
+      else files.push(childRel);
+    }
+  };
+  walk(relDir);
+  return { files: files.sort(), symlinks: symlinks.sort() };
+}
+
+function readPins(absFile) {
+  const text = read(absFile);
+  if (text === null) return [];
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+}
+
+/**
+ * Inspect any existing copy-mode ownership state in `root` so `copy -> linked`
+ * can verify that every file inside target directories (and every flat copy
+ * hook/opencode file) is unmodified Squad output before replacing it.
+ */
+function inspectCopyInstall(root, channelRoot) {
+  const ownedHashes = new Map();
+  const addHash = (rel, digest) => {
+    if (!validDigest(digest)) return;
+    let set = ownedHashes.get(rel);
+    if (!set) {
+      set = new Set();
+      ownedHashes.set(rel, set);
+    }
+    set.add(digest);
+  };
+  for (const [rel, digests] of Object.entries(legacy.files)) {
+    for (const digest of digests) addHash(rel, digest);
+  }
+  const ownedMetaFiles = new Set();
+  let copyFragments = {};
+  let hasCopy = false;
+
+  const receiptStat = fs.lstatSync(join(root, localReceipt), {
+    throwIfNoEntry: false,
+  });
+  if (receiptStat?.isFile()) {
+    try {
+      const parsed = parseJson(
+        fs.readFileSync(join(root, localReceipt), "utf8"),
+        localReceipt,
+      );
+      if (
+        parsed.layout_version === 2 &&
+        parsed.package === "@rjwalters/squad" &&
+        object(parsed.files)
+      ) {
+        hasCopy = true;
+        ownedMetaFiles.add(localReceipt);
+        for (const [rel, digest] of Object.entries(parsed.files))
+          addHash(rel, digest);
+        if (object(parsed.fragments)) copyFragments = parsed.fragments;
+      } else if (
+        typeof parsed.source === "string" &&
+        typeof parsed.installed_at === "string" &&
+        Object.keys(parsed).every((k) => ["source", "installed_at"].includes(k))
+      ) {
+        hasCopy = true;
+        ownedMetaFiles.add(localReceipt);
+      }
+    } catch {
+      // Malformed receipt is treated as unowned and refuses cleanly.
+    }
+  }
+
+  for (const rel of metaPaths) {
+    const stat = fs.lstatSync(join(root, rel), { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    try {
+      const text = fs.readFileSync(join(root, rel), "utf8");
+      const parsed = parseJson(text, rel);
+      if (
+        parsed.layout_version === 2 &&
+        parsed.package === "@rjwalters/squad" &&
+        object(parsed.artifacts)
+      ) {
+        hasCopy = true;
+        ownedMetaFiles.add(rel);
+        for (const [artRel, digest] of Object.entries(parsed.artifacts))
+          addHash(artRel, digest);
+      } else if (
+        parsed.layout_version === 1 &&
+        typeof parsed.version === "string" &&
+        typeof parsed.commit === "string" &&
+        Object.keys(parsed).every((k) =>
+          ["version", "commit", "layout_version"].includes(k),
+        )
+      ) {
+        hasCopy = true;
+        ownedMetaFiles.add(rel);
+      }
+    } catch {
+      // Malformed metadata is treated as unowned and refuses cleanly.
+    }
+  }
+
+  if (hasCopy) {
+    // A cloned copy-mode consumer has tracked metadata but no .install-local.json;
+    // opt-in hooks aren't listed in metadata.artifacts, so allow unmodified copies
+    // matching the shipped hook scripts when switching copy -> linked.
+    for (const dir of [channelRoot, source]) {
+      if (!dir) continue;
+      for (const name of ["squad-reentry.sh", "squad-inbox.sh"]) {
+        const text = read(join(dir, "hooks", name));
+        if (text !== null) addHash(`.claude/hooks/${name}`, hash(text));
+      }
+    }
+  }
+
+  return { hasCopy, ownedHashes, ownedMetaFiles, copyFragments };
+}
+
+function knownSquadBlocks(channelRoot, copyFragments) {
+  const candidates = [];
+  for (const dir of [channelRoot, source]) {
+    if (!dir) continue;
+    const text = read(join(dir, "skills/squad/instructions.md"));
+    if (!text) continue;
+    candidates.push(text);
+    candidates.push(
+      text.replaceAll(".agents/skills/squad/", ".claude/skills/squad/"),
+    );
+  }
+  const wrapped = new Set(
+    candidates.map(
+      (body) => `<!-- BEGIN SQUAD -->\n${body.trimEnd()}\n<!-- END SQUAD -->`,
+    ),
+  );
+  if (copyFragments) {
+    for (const rel of ["CLAUDE.md", "AGENTS.md"]) {
+      if (
+        copyFragments[rel]?.kind === "block" &&
+        typeof copyFragments[rel]?.text === "string"
+      )
+        wrapped.add(copyFragments[rel].text);
+    }
+  }
+  return wrapped;
+}
+
+function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
+  const path = safePath(root, rel);
+  const original = read(path);
+  const current = original ?? "";
+  const begin = "<!-- BEGIN SQUAD -->";
+  const end = "<!-- END SQUAD -->";
+  const starts = [...current.matchAll(new RegExp(escapeRe(begin), "g"))];
+  const ends = [...current.matchAll(new RegExp(escapeRe(end), "g"))];
+  if (
+    starts.length !== ends.length ||
+    starts.length > 1 ||
+    (starts.length && starts[0].index > ends[0].index)
+  )
+    throw new Error(`malformed or duplicate markers: ${path}`);
+  const existing = starts.length
+    ? current.slice(starts[0].index, ends[0].index + end.length)
+    : null;
+  const desired = desiredBody
+    ? `${begin}\n${desiredBody.trimEnd()}\n${end}`
+    : null;
+  const recognized =
+    existing !== null &&
+    (existing === desired ||
+      knownWrapped.has(existing) ||
+      legacy.blocks.includes(hash(existing)));
+  if (existing !== null && !recognized) {
+    return {
+      path,
+      conflict: `${path} has a modified or legacy unmanaged block`,
+    };
+  }
+  if (removing) {
+    if (existing === null) return { path, next: original };
+    let after = current.slice(starts[0].index + existing.length);
+    if (after.startsWith("\n")) after = after.slice(1);
+    const content = current.slice(0, starts[0].index) + after;
+    return { path, before: original, next: content === "" ? null : content };
+  }
+  const content =
+    existing === null
+      ? current +
+        (current && !current.endsWith("\n") ? "\n" : "") +
+        desired +
+        "\n"
+      : current.replace(existing, desired);
+  return { path, before: original, next: content };
+}
+
+/**
+ * Linked install mode, consumer side (L3, L5-L8; #360): commit directory
+ * symlinks into `<root>/squad/<channel>/`, write tracked L5 metadata at
+ * `.claude/squad-install-metadata.json` (no C6 sidecar), and wire version-
+ * independent channel paths into merged configs.
+ */
+async function linkedInstall(opts) {
+  const { root: linkRoot, channel } = opts.linked;
+  const channelRoot = join(linkRoot, "squad", channel);
+  const oldMeta = readLinkedMetadata(opts.target);
+
+  if (opts.check) {
+    return linkedCheck(
+      opts,
+      oldMeta ?? {
+        mode: "linked",
+        link_root: linkRoot,
+        channel,
+        layout_version: LINKED_LAYOUT_VERSION,
+        min_version: "",
+      },
+      { expectedRoot: linkRoot, expectedChannel: channel },
+    );
+  }
+
+  if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
+    throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
+  if (opts.inbox && !process.env.SQUAD_CLAUDE_PERSONA)
+    throw new Error("--inbox requires SQUAD_CLAUDE_PERSONA=<unique-name>");
+
+  // Verify the target channel exists and has top-level VERSION, layout_version,
+  // and every payload directory before touching the consumer.
+  const layoutEntries = linkedLayoutEntries(channelRoot, opts.opencode);
+  const versionFile = join(channelRoot, "VERSION");
+  const layoutFile = join(channelRoot, "layout_version");
+  const missingHostParts = [];
+  if (!fs.existsSync(versionFile)) missingHostParts.push("VERSION");
+  if (!fs.existsSync(layoutFile)) missingHostParts.push("layout_version");
+  for (const entry of layoutEntries) {
+    if (!fs.existsSync(entry.target)) missingHostParts.push(entry.subdir);
+  }
+  if (missingHostParts.length) {
+    throw new Error(
+      `linked channel "${channel}" is not installed at ${channelRoot} (link root ${linkRoot}, missing: ${missingHostParts.join(", ")}); install it with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+    );
+  }
+  const channelVersion = fs.readFileSync(versionFile, "utf8").trim();
+  const channelLayoutText = fs.readFileSync(layoutFile, "utf8").trim();
+  const channelLayout = Number(channelLayoutText);
+  if (!channelVersion)
+    throw new Error(`channel VERSION is empty: ${versionFile}`);
+  if (
+    !/^\d+$/.test(channelLayoutText) ||
+    !Number.isInteger(channelLayout) ||
+    channelLayout !== LINKED_LAYOUT_VERSION
+  ) {
+    throw new Error(
+      `unsupported channel layout_version ${channelLayoutText} at ${layoutFile} (this installer supports layout_version ${LINKED_LAYOUT_VERSION})`,
+    );
+  }
+
+  // Preflight: pins, destination ancestry, target directory contents, and
+  // any copy-mode flat files that must be removed so no mix remains.
+  const refusals = [];
+  const copyInfo = inspectCopyInstall(opts.target, channelRoot);
+  const dirsToRemove = [];
+  const filesToRemove = [];
+  const linksToWrite = [];
+
+  for (const pinRel of PIN_FILES) {
+    const parentRel = dirname(pinRel);
+    const parentStat = fs.lstatSync(join(opts.target, parentRel), {
+      throwIfNoEntry: false,
+    });
+    if (parentStat?.isDirectory()) {
+      const pinAbs = join(opts.target, pinRel);
+      const pinStat = fs.lstatSync(pinAbs, { throwIfNoEntry: false });
+      if (pinStat) {
+        const pins = pinStat.isFile() ? readPins(pinAbs) : [];
+        refusals.push(
+          pins.length
+            ? `consumer has pins in ${pinRel}: ${pins.join(", ")}`
+            : `consumer has pin file ${pinRel}`,
+        );
+      }
+    }
+  }
+
+  const oldChannelRoot = oldMeta
+    ? join(oldMeta.link_root, "squad", oldMeta.channel)
+    : null;
+
+  for (const entry of layoutEntries) {
+    const abs = safeAncestors(opts.target, entry.rel);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!stat) {
+      linksToWrite.push({ rel: entry.rel, abs, target: entry.target, before: null });
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      const currentTarget = fs.readlinkSync(abs);
+      if (currentTarget === entry.target) continue;
+      if (oldChannelRoot && currentTarget === join(oldChannelRoot, entry.subdir)) {
+        linksToWrite.push({
+          rel: entry.rel,
+          abs,
+          target: entry.target,
+          before: currentTarget,
+        });
+      } else {
+        refusals.push(
+          `unowned symlink at ${entry.rel} -> ${currentTarget}`,
+        );
+      }
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      refusals.push(
+        `${entry.rel} exists and is not a directory or managed symlink`,
+      );
+      continue;
+    }
+    // Real directory at link target: allow replacement ONLY if every entry
+    // inside is an unmodified Squad copy-mode artifact or receipt.
+    const walked = walkRealDir(opts.target, entry.rel);
+    for (const symRel of walked.symlinks) {
+      refusals.push(`unowned symlink inside ${entry.rel}: ${symRel}`);
+    }
+    let dirClean = walked.symlinks.length === 0;
+    for (const fileRel of walked.files) {
+      if (PIN_FILES.includes(fileRel)) {
+        dirClean = false;
+        continue; // already reported above as pin refusal
+      }
+      if (copyInfo.ownedMetaFiles.has(fileRel)) continue;
+      const digest = hash(fs.readFileSync(join(opts.target, fileRel), "utf8"));
+      const known = copyInfo.ownedHashes.get(fileRel);
+      if (known?.has(digest)) continue;
+      dirClean = false;
+      refusals.push(
+        known
+          ? `modified Squad file in ${entry.rel}: ${fileRel}`
+          : `unowned file in ${entry.rel}: ${fileRel}`,
+      );
+    }
+    if (dirClean) {
+      dirsToRemove.push({ rel: entry.rel, abs });
+      linksToWrite.push({ rel: entry.rel, abs, target: entry.target, before: null });
+    }
+  }
+
+  // Flat copy-mode files that must be cleared when switching copy -> linked
+  // so no mix of copied and linked payload remains.
+  const flatCopyFiles = [
+    ".claude/hooks/squad-mcp.mjs",
+    ".claude/hooks/squad-reentry.sh",
+    ".claude/hooks/squad-inbox.sh",
+    ...(opts.opencode
+      ? workflows.map((name) => `.opencode/commands/squad-${name}.md`)
+      : []),
+  ];
+  for (const rel of flatCopyFiles) {
+    const abs = safeAncestors(opts.target, rel);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      refusals.push(`unowned symlink at ${rel}`);
+      continue;
+    }
+    if (!stat.isFile()) {
+      refusals.push(`unowned entry at ${rel}`);
+      continue;
+    }
+    const content = fs.readFileSync(abs, "utf8");
+    const digest = hash(content);
+    const known = copyInfo.ownedHashes.get(rel);
+    if (known?.has(digest)) {
+      filesToRemove.push({ rel, abs, before: content, mode: stat.mode & 0o777 });
+    } else {
+      refusals.push(
+        known
+          ? `modified Squad file blocks switch to linked mode: ${rel}`
+          : `unowned file blocks switch to linked mode: ${rel}`,
+      );
+    }
+  }
+
+  // Plan merged config files and metadata.
+  const fileChanges = new Map();
+  const messages = [];
+  const conflicts = [];
+  const stageFile = (abs, before, content, mode) => {
+    if (before !== content) fileChanges.set(abs, { before, content, mode });
+  };
+
+  // 1. .mcp.json
+  const mcpPath = safePath(opts.target, ".mcp.json");
+  const mcpBefore = read(mcpPath);
+  const mcpCfg = parseJson(mcpBefore, mcpPath);
+  const existingMcpSquad = mcpCfg.mcpServers?.squad;
+  const mcpOwnedBySquad =
+    existingMcpSquad === undefined ||
+    isLinkedMcpServer(existingMcpSquad, oldChannelRoot ?? undefined) ||
+    isLinkedMcpServer(existingMcpSquad) ||
+    isCopyMcpServer(existingMcpSquad) ||
+    Boolean(copyInfo.copyFragments?.[".mcp.json"]?.values?.["mcpServers/squad/command"]);
+  let effectiveClaudePersona =
+    process.env.SQUAD_CLAUDE_PERSONA ||
+    existingMcpSquad?.env?.SQUAD_PERSONA ||
+    undefined;
+  if (mcpOwnedBySquad) {
+    const desiredMcp = {
+      command: "sh",
+      args: linkedMcpArgs(linkRoot, channel),
+      env: {
+        SQUAD_DIR: ".squad",
+        ...(effectiveClaudePersona
+          ? { SQUAD_PERSONA: effectiveClaudePersona }
+          : {}),
+      },
+    };
+    if (mcpCfg.mcpServers !== undefined && !object(mcpCfg.mcpServers))
+      throw new Error("expected config object at .mcp.json:mcpServers");
+    mcpCfg.mcpServers ??= {};
+    if (!equal(mcpCfg.mcpServers.squad, desiredMcp)) {
+      mcpCfg.mcpServers.squad = desiredMcp;
+      stageFile(mcpPath, mcpBefore, json(mcpCfg));
+    }
+  } else {
+    messages.push(
+      `preserved external launcher: ${mcpPath}:mcpServers/squad`,
+    );
+    effectiveClaudePersona = existingMcpSquad?.env?.SQUAD_PERSONA;
+  }
+
+  for (const flag of ["reentry", "inbox"]) {
+    if (
+      opts[flag] &&
+      effectiveClaudePersona !== process.env.SQUAD_CLAUDE_PERSONA
+    ) {
+      throw new Error(
+        `--${flag} persona conflicts with preserved MCP configuration`,
+      );
+    }
+  }
+
+  // 2. opencode.json
+  if (opts.opencode) {
+    const ocPath = safePath(opts.target, "opencode.json");
+    const ocBefore = read(ocPath);
+    let ocCfg = null;
+    let ocSkip = null;
+    if (
+      ocBefore === null &&
+      read(safePath(opts.target, "opencode.jsonc")) !== null
+    )
+      ocSkip = "opencode.jsonc";
+    else {
+      try {
+        ocCfg = parseJson(ocBefore, ocPath);
+      } catch {
+        ocSkip = "opencode.json";
+      }
+    }
+    if (ocSkip) {
+      messages.push(
+        `preserved ${ocSkip} untouched (comments/unparseable); configure mcp.squad manually for ${channelRoot}`,
+      );
+    } else {
+      const existingOcSquad = ocCfg.mcp?.squad;
+      const ocOwned =
+        existingOcSquad === undefined ||
+        isLinkedOpencodeServer(existingOcSquad, oldChannelRoot ?? undefined) ||
+        isLinkedOpencodeServer(existingOcSquad) ||
+        isCopyOpencodeServer(existingOcSquad) ||
+        Boolean(copyInfo.copyFragments?.["opencode.json"]?.values?.["mcp/squad/command"]);
+      if (ocOwned) {
+        if (ocCfg.mcp !== undefined && !object(ocCfg.mcp))
+          throw new Error("expected config object at opencode.json:mcp");
+        const ocPersona =
+          process.env.SQUAD_OPENCODE_PERSONA ||
+          existingOcSquad?.environment?.SQUAD_PERSONA ||
+          undefined;
+        const desiredOc = {
+          type: "local",
+          command: ["sh", ...linkedMcpArgs(linkRoot, channel)],
+          environment: {
+            SQUAD_DIR: ".squad",
+            ...(ocPersona ? { SQUAD_PERSONA: ocPersona } : {}),
+          },
+        };
+        const nextOc = { ...ocCfg };
+        if (ocBefore === null && nextOc.$schema === undefined)
+          nextOc.$schema = "https://opencode.ai/config.json";
+        nextOc.mcp = { ...(ocCfg.mcp ?? {}), squad: desiredOc };
+        if (!equal(ocCfg, nextOc)) stageFile(ocPath, ocBefore, json(nextOc));
+      } else {
+        messages.push(`preserved external config: ${ocPath}:mcp/squad`);
+      }
+    }
+  }
+
+  // 3. .claude/settings.json (opt-in hooks)
+  const settingsPath = safePath(opts.target, ".claude/settings.json");
+  const settingsBefore = read(settingsPath);
+  const settingsCfg = parseJson(settingsBefore, settingsPath);
+  if (settingsCfg.hooks !== undefined && !object(settingsCfg.hooks))
+    throw new Error("settings.hooks must be an object");
+  const hookSpecs = [
+    {
+      label: "reentry",
+      script: "squad-reentry.sh",
+      events: ["Stop"],
+      opt: opts.reentry,
+    },
+    {
+      label: "inbox",
+      script: "squad-inbox.sh",
+      events: ["PostToolUse", "UserPromptSubmit"],
+      opt: opts.inbox,
+    },
+  ];
+  let settingsChanged = false;
+  for (const spec of hookSpecs) {
+    for (const event of spec.events) {
+      if (
+        settingsCfg.hooks?.[event] !== undefined &&
+        !Array.isArray(settingsCfg.hooks[event])
+      )
+        throw new Error(`settings.hooks.${event} must be an array`);
+    }
+    const hasExisting = spec.events.some((event) =>
+      (settingsCfg.hooks?.[event] ?? []).some(
+        (entry) =>
+          isLinkedHookEntry(entry, undefined, undefined, spec.script) ||
+          isCopyHookEntry(entry, spec.script),
+      ),
+    );
+    if (!spec.opt && !hasExisting) continue;
+    if (!effectiveClaudePersona)
+      throw new Error(
+        `managed ${spec.label} hook requires its explicit MCP persona`,
+      );
+    const desiredEntry = {
+      matcher: "",
+      hooks: [
+        {
+          type: "command",
+          command: linkedHookCommand(linkRoot, channel, spec.script),
+        },
+      ],
+    };
+    for (const event of spec.events) {
+      settingsCfg.hooks ??= {};
+      settingsCfg.hooks[event] ??= [];
+      const list = settingsCfg.hooks[event];
+      const idx = list.findIndex(
+        (entry) =>
+          isLinkedHookEntry(entry, undefined, undefined, spec.script) ||
+          isCopyHookEntry(entry, spec.script),
+      );
+      if (idx !== -1) {
+        if (!equal(list[idx], desiredEntry)) {
+          list[idx] = desiredEntry;
+          settingsChanged = true;
+        }
+      } else {
+        list.push(desiredEntry);
+        settingsChanged = true;
+      }
+    }
+  }
+  if (settingsChanged)
+    stageFile(settingsPath, settingsBefore, json(settingsCfg));
+
+  // 4. CLAUDE.md and AGENTS.md
+  const instructionsBody =
+    read(join(channelRoot, "skills/squad/instructions.md")) ??
+    fs.readFileSync(join(source, "skills/squad/instructions.md"), "utf8");
+  const knownBlocks = knownSquadBlocks(channelRoot, copyInfo.copyFragments);
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    const res = planMarkerBlock(
+      opts.target,
+      name,
+      instructionsBody,
+      knownBlocks,
+      false,
+    );
+    if (res.conflict) conflicts.push(res.conflict);
+    else if (res.next !== res.before) stageFile(res.path, res.before, res.next);
+  }
+
+  // 5. .gitignore (only .squad/, never a C6 sidecar)
+  const giPath = safePath(opts.target, ".gitignore");
+  const giBefore = read(giPath);
+  const giCurrent = giBefore ?? "";
+  if (!giCurrent.split(/\r?\n/).includes(".squad/")) {
+    const giNext =
+      giCurrent +
+      (giCurrent && !giCurrent.endsWith("\n") ? "\n" : "") +
+      ".squad/\n";
+    stageFile(giPath, giBefore, giNext);
+  }
+
+  // 6. Tracked L5 metadata at .claude/squad-install-metadata.json (no version/commit, no C6 sidecar)
+  const metaPath = safePath(opts.target, LINKED_METADATA_REL);
+  const metaBefore = read(metaPath);
+  const keepExistingMin =
+    oldMeta &&
+    oldMeta.link_root === linkRoot &&
+    oldMeta.channel === channel &&
+    oldMeta.layout_version === channelLayout &&
+    (compareSemver(channelVersion, oldMeta.min_version) ?? -1) >= 0;
+  const linkedMeta = {
+    mode: "linked",
+    link_root: linkRoot,
+    channel,
+    layout_version: channelLayout,
+    min_version: keepExistingMin ? oldMeta.min_version : channelVersion,
+  };
+  stageFile(metaPath, metaBefore, json(linkedMeta));
+
+  for (const message of messages) console.log(message);
+  for (const conflict of conflicts) console.log(`preserved: ${conflict}`);
+  for (const refusal of refusals) console.error(`refused: ${refusal}`);
+  for (const item of filesToRemove) console.log(`remove: ${item.abs}`);
+  for (const item of dirsToRemove) console.log(`replace dir: ${item.abs}`);
+  for (const item of linksToWrite)
+    console.log(
+      `${item.before === null ? "link" : "relink"}: ${item.abs} -> ${item.target}`,
+    );
+  for (const [file, entry] of fileChanges)
+    console.log(
+      `${entry.content === null ? "remove" : entry.before === null ? "install" : "update"}: ${file}`,
+    );
+
+  if (opts.dry) {
+    console.log("dry-run: no files changed");
+    process.exitCode = refusals.length || conflicts.length ? 1 : 0;
+    return;
+  }
+  if (refusals.length) {
+    throw new Error(
+      `linked installation refused before writing; resolve the listed files or pins and rerun:\n${refusals.map((r) => `  - ${r}`).join("\n")}`,
+    );
+  }
+  if (conflicts.length) {
+    throw new Error(
+      "linked installation aborted before writing; resolve the listed conflicts and rerun",
+    );
+  }
+
+  // Apply all mutations cleanly: clear copy files/dirs, write symlinks, write merged files.
+  const tempBackups = [];
+  const writtenFiles = [];
+  const writtenLinks = [];
+  try {
+    for (const item of filesToRemove) {
+      fs.unlinkSync(item.abs);
+      tempBackups.push({ kind: "file", ...item });
+    }
+    for (const item of dirsToRemove) {
+      const stash = `${item.abs}.squad-old-${randomUUID()}`;
+      fs.renameSync(item.abs, stash);
+      tempBackups.push({ kind: "dir", abs: item.abs, stash });
+    }
+    for (const item of linksToWrite) {
+      atomicSymlink(item.abs, item.target);
+      writtenLinks.push(item);
+    }
+    for (const [file, entry] of fileChanges) {
+      const oldMode =
+        entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
+      writtenFiles.push({ file, before: entry.before, mode: oldMode });
+      if (entry.content === null) fs.unlinkSync(file);
+      else atomicWrite(file, entry.content, entry.mode ?? oldMode);
+    }
+  } catch (error) {
+    for (const old of writtenFiles.reverse()) {
+      if (old.before === null) fs.rmSync(old.file, { force: true });
+      else atomicWrite(old.file, old.before, old.mode);
+    }
+    for (const item of writtenLinks.reverse()) {
+      if (item.before === null) fs.rmSync(item.abs, { force: true });
+      else atomicSymlink(item.abs, item.before);
+    }
+    for (const item of tempBackups.reverse()) {
+      if (item.kind === "dir") fs.renameSync(item.stash, item.abs);
+      else atomicWrite(item.abs, item.before, item.mode);
+    }
+    throw error;
+  }
+  for (const item of tempBackups) {
+    if (item.kind === "dir") fs.rmSync(item.stash, { recursive: true, force: true });
+  }
+  for (const item of filesToRemove) pruneEmptyParents(opts.target, item.abs);
+  await wakerUnit(opts);
+  console.log(
+    `linked consumer to ${channelRoot} (layout_version ${channelLayout}, ${layoutEntries.length} directory links)`,
+  );
+}
+
+/**
+ * Plan removal of all Squad-owned linked artifacts in `target` without
+ * touching `oldMeta.link_root`. Works even when the channel is absent
+ * (dangling symlinks).
+ */
+function planLinkedUninstall(target, oldMeta) {
+  const oldChannelRoot = join(oldMeta.link_root, "squad", oldMeta.channel);
+  const linksToUnlink = [];
+  const fileChanges = new Map();
+  const conflicts = [];
+  const messages = [];
+  const preserved = {
+    claudePersona: undefined,
+    opencodePersona: undefined,
+    reentry: false,
+    inbox: false,
+  };
+
+  for (const entry of linkedLayoutEntries(oldChannelRoot, true)) {
+    const abs = safeAncestors(target, entry.rel);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      const currentTarget = fs.readlinkSync(abs);
+      if (currentTarget === entry.target) {
+        linksToUnlink.push({ rel: entry.rel, abs, target: currentTarget });
+      } else {
+        conflicts.push(`${abs} points to ${currentTarget}, not ${entry.target}`);
+      }
+    } else {
+      conflicts.push(`${abs} is not a managed Squad symlink`);
+    }
+  }
+
+  // .mcp.json
+  const mcpPath = safePath(target, ".mcp.json");
+  const mcpBefore = read(mcpPath);
+  if (mcpBefore !== null) {
+    const mcpCfg = parseJson(mcpBefore, mcpPath);
+    const squad = mcpCfg.mcpServers?.squad;
+    if (squad !== undefined) {
+      if (isLinkedMcpServer(squad, oldChannelRoot)) {
+        if (typeof squad.env?.SQUAD_PERSONA === "string")
+          preserved.claudePersona = squad.env.SQUAD_PERSONA;
+        delete mcpCfg.mcpServers.squad;
+        if (Object.keys(mcpCfg.mcpServers).length === 0)
+          delete mcpCfg.mcpServers;
+        fileChanges.set(mcpPath, {
+          before: mcpBefore,
+          content: Object.keys(mcpCfg).length === 0 ? null : json(mcpCfg),
+        });
+      } else {
+        conflicts.push(`${mcpPath}:mcpServers/squad was customized`);
+      }
+    }
+  }
+
+  // opencode.json
+  const ocPath = safePath(target, "opencode.json");
+  const ocBefore = read(ocPath);
+  if (ocBefore !== null) {
+    let ocCfg = null;
+    try {
+      ocCfg = parseJson(ocBefore, ocPath);
+    } catch {
+      messages.push(`preserved ${ocPath} untouched (unparseable)`);
+    }
+    if (ocCfg && ocCfg.mcp?.squad !== undefined) {
+      const squad = ocCfg.mcp.squad;
+      if (isLinkedOpencodeServer(squad, oldChannelRoot)) {
+        if (typeof squad.environment?.SQUAD_PERSONA === "string")
+          preserved.opencodePersona = squad.environment.SQUAD_PERSONA;
+        delete ocCfg.mcp.squad;
+        if (Object.keys(ocCfg.mcp).length === 0) delete ocCfg.mcp;
+        const remainingKeys = Object.keys(ocCfg);
+        if (
+          remainingKeys.length === 1 &&
+          remainingKeys[0] === "$schema" &&
+          ocCfg.$schema === "https://opencode.ai/config.json"
+        )
+          delete ocCfg.$schema;
+        fileChanges.set(ocPath, {
+          before: ocBefore,
+          content: Object.keys(ocCfg).length === 0 ? null : json(ocCfg),
+        });
+      } else {
+        conflicts.push(`${ocPath}:mcp/squad was customized`);
+      }
+    }
+  }
+
+  // .claude/settings.json
+  const settingsPath = safePath(target, ".claude/settings.json");
+  const settingsBefore = read(settingsPath);
+  if (settingsBefore !== null) {
+    const settingsCfg = parseJson(settingsBefore, settingsPath);
+    if (object(settingsCfg.hooks)) {
+      let changed = false;
+      for (const [label, script, events] of [
+        ["reentry", "squad-reentry.sh", ["Stop"]],
+        ["inbox", "squad-inbox.sh", ["PostToolUse", "UserPromptSubmit"]],
+      ]) {
+        for (const event of events) {
+          const list = settingsCfg.hooks[event];
+          if (!Array.isArray(list)) continue;
+          const filtered = list.filter(
+            (entry) =>
+              !isLinkedHookEntry(entry, oldMeta.link_root, oldMeta.channel, script),
+          );
+          if (filtered.length !== list.length) {
+            preserved[label] = true;
+            changed = true;
+            if (filtered.length === 0) delete settingsCfg.hooks[event];
+            else settingsCfg.hooks[event] = filtered;
+          }
+        }
+      }
+      if (changed) {
+        if (Object.keys(settingsCfg.hooks).length === 0)
+          delete settingsCfg.hooks;
+        fileChanges.set(settingsPath, {
+          before: settingsBefore,
+          content:
+            Object.keys(settingsCfg).length === 0 ? null : json(settingsCfg),
+        });
+      }
+    }
+  }
+
+  // CLAUDE.md and AGENTS.md
+  const knownBlocks = knownSquadBlocks(oldChannelRoot, null);
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    const res = planMarkerBlock(target, name, null, knownBlocks, true);
+    if (res.conflict) conflicts.push(res.conflict);
+    else if (res.next !== res.before)
+      fileChanges.set(res.path, { before: res.before, content: res.next });
+  }
+
+  // Tracked linked metadata
+  const metaPath = safePath(target, LINKED_METADATA_REL);
+  const metaBefore = read(metaPath);
+  if (metaBefore !== null)
+    fileChanges.set(metaPath, { before: metaBefore, content: null });
+
+  return { linksToUnlink, fileChanges, conflicts, messages, preserved };
+}
+
+async function linkedUninstall(opts, oldMeta) {
+  if (!opts.dry && opts.global) {
+    opts.global = await confirm(
+      opts,
+      "Remove unchanged Squad global Codex wiring for ALL repositories?",
+    );
+  }
+  const removal = planLinkedUninstall(opts.target, oldMeta);
+  for (const msg of removal.messages) console.log(msg);
+  for (const conflict of removal.conflicts)
+    console.log(`preserved: ${conflict}`);
+  for (const item of removal.linksToUnlink) console.log(`unlink: ${item.abs}`);
+  for (const [file, entry] of removal.fileChanges)
+    console.log(`${entry.content === null ? "remove" : "update"}: ${file}`);
+
+  if (opts.dry) {
+    console.log("dry-run: no files changed");
+    process.exitCode = removal.conflicts.length ? 1 : 0;
+    return;
+  }
+
+  const appliedFiles = [];
+  const unlinked = [];
+  try {
+    for (const item of removal.linksToUnlink) {
+      fs.unlinkSync(item.abs);
+      unlinked.push(item);
+    }
+    for (const [file, entry] of removal.fileChanges) {
+      const oldMode =
+        entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
+      appliedFiles.push({ file, before: entry.before, mode: oldMode });
+      if (entry.content === null) fs.unlinkSync(file);
+      else atomicWrite(file, entry.content, oldMode);
+    }
+  } catch (error) {
+    for (const old of appliedFiles.reverse()) {
+      if (old.before === null) fs.rmSync(old.file, { force: true });
+      else atomicWrite(old.file, old.before, old.mode);
+    }
+    for (const item of unlinked.reverse())
+      atomicSymlink(item.abs, item.target);
+    throw error;
+  }
+  for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
+  for (const [file, entry] of removal.fileChanges) {
+    if (entry.content === null) pruneEmptyParents(opts.target, file);
+  }
+  if (opts.global) {
+    opts.codexHome = safeGlobalRoot(opts.codexHome);
+    try {
+      ({ parse: parseToml } = await import("smol-toml"));
+    } catch {
+      throw new Error(
+        `installer dependency missing; run CI=true pnpm install --frozen-lockfile in ${source}, then rerun`,
+      );
+    }
+    const plan = new Plan(opts);
+    const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
+    globalScope(plan, opts, version, "unknown");
+    plan.apply();
+  }
+  await wakerUnit(opts);
+  console.log(
+    "removed linked Squad artifacts; link root, room data and machine-wide CLI links remain",
+  );
+  process.exitCode = removal.conflicts.length ? 1 : 0;
+}
+
+function linkedCheck(opts, meta, overrides = {}) {
+  const linkRoot = overrides.expectedRoot ?? meta.link_root;
+  const channel = overrides.expectedChannel ?? meta.channel;
+  const channelRoot = join(linkRoot, "squad", channel);
+  const problems = [];
+
+  if (!readLinkedMetadata(opts.target))
+    problems.push(`missing linked metadata: ${LINKED_METADATA_REL}`);
+  else if (meta.link_root !== linkRoot || meta.channel !== channel)
+    problems.push(
+      `linked metadata targets ${meta.link_root}/squad/${meta.channel}, expected ${channelRoot}`,
+    );
+
+  const versionFile = join(channelRoot, "VERSION");
+  const layoutFile = join(channelRoot, "layout_version");
+  if (!fs.existsSync(versionFile) || !fs.existsSync(layoutFile)) {
+    problems.push(
+      `linked channel missing at ${channelRoot} (link root ${linkRoot}); restore with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+    );
+  } else {
+    const channelVersion = fs.readFileSync(versionFile, "utf8").trim();
+    const channelLayout = Number(fs.readFileSync(layoutFile, "utf8").trim());
+    if (meta.layout_version !== channelLayout)
+      problems.push(
+        `layout_version mismatch: consumer ${meta.layout_version}, channel ${channelLayout}`,
+      );
+    const cmp = compareSemver(channelVersion, meta.min_version);
+    if (cmp !== null && cmp < 0)
+      problems.push(
+        `channel version ${channelVersion} is older than min_version ${meta.min_version}`,
+      );
+  }
+
+  for (const entry of linkedLayoutEntries(channelRoot, opts.opencode)) {
+    const abs = join(opts.target, entry.rel);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!stat?.isSymbolicLink())
+      problems.push(`missing or non-symlink: ${entry.rel}`);
+    else if (fs.readlinkSync(abs) !== entry.target)
+      problems.push(
+        `symlink target differs at ${entry.rel}: ${fs.readlinkSync(abs)} (expected ${entry.target})`,
+      );
+  }
+
+  const mcpBefore = read(join(opts.target, ".mcp.json"));
+  const mcpSquad = mcpBefore ? parseJson(mcpBefore, ".mcp.json").mcpServers?.squad : null;
+  if (!isLinkedMcpServer(mcpSquad, channelRoot))
+    problems.push(`.mcp.json does not wire linked channel ${channelRoot}`);
+
+  if (problems.length) {
+    for (const p of problems) console.error(p);
+    console.log(
+      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
+    );
+    process.exitCode = 1;
+  } else {
+    console.log(
+      `current: linked consumer matches ${channelRoot} (layout_version ${meta.layout_version})`,
+    );
+  }
+}
+
+/**
+ * Switch an active linked consumer back to copy mode (`linked -> copy`, L7)
+ * leaving zero linked symlinks or linked metadata behind, while preserving
+ * consumer config (persona, opt-in hooks, sibling files) and rolling back if
+ * the copy install fails.
+ */
+async function switchLinkedToCopy(opts, oldMeta) {
+  const removal = planLinkedUninstall(opts.target, oldMeta);
+  if (removal.conflicts.length) {
+    for (const conflict of removal.conflicts)
+      console.log(`preserved: ${conflict}`);
+    if (opts.dry) {
+      console.log("dry-run: no files changed");
+      process.exitCode = 1;
+      return;
+    }
+    throw new Error(
+      "mode switch aborted before writing; resolve the listed conflicts and rerun",
+    );
+  }
+
+  // Preflight copy runtime before touching linked state.
+  const rtCheck = spawnSync(
+    process.execPath,
+    ["-e", "import('./dist/mcp.js')"],
+    { cwd: source, encoding: "utf8" },
+  );
+  if (rtCheck.status !== 0 || !fs.existsSync(join(source, "dist/index.js"))) {
+    const msg =
+      "runtime unavailable: run CI=true pnpm install --frozen-lockfile && pnpm build in the Squad source checkout";
+    console.error(msg);
+    if (opts.dry) {
+      console.log("dry-run: no files changed");
+      process.exitCode = 1;
+      return;
+    }
+    throw new Error(
+      "installation aborted before writing; repair the source runtime first",
+    );
+  }
+
+  if (opts.dry) {
+    for (const item of removal.linksToUnlink) console.log(`unlink: ${item.abs}`);
+    for (const [file, entry] of removal.fileChanges)
+      console.log(`${entry.content === null ? "remove" : "update"}: ${file}`);
+    console.log("dry-run: would switch consumer from linked mode to copy mode");
+    console.log("dry-run: no files changed");
+    return;
+  }
+
+  const savedFiles = [];
+  const unlinked = [];
+  const envBackup = {
+    claude: process.env.SQUAD_CLAUDE_PERSONA,
+    opencode: process.env.SQUAD_OPENCODE_PERSONA,
+  };
+  const restore = () => {
+    for (const old of savedFiles.reverse()) {
+      if (old.before === null) fs.rmSync(old.file, { force: true });
+      else atomicWrite(old.file, old.before, old.mode);
+    }
+    for (const item of unlinked.reverse()) atomicSymlink(item.abs, item.target);
+  };
+  try {
+    for (const item of removal.linksToUnlink) {
+      fs.unlinkSync(item.abs);
+      unlinked.push(item);
+    }
+    for (const [file, entry] of removal.fileChanges) {
+      const oldMode =
+        entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
+      savedFiles.push({ file, before: entry.before, mode: oldMode });
+      if (entry.content === null) fs.unlinkSync(file);
+      else atomicWrite(file, entry.content, oldMode);
+    }
+    for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
+
+    // Carry forward consumer persona and opt-in hook selections across the mode switch.
+    if (!process.env.SQUAD_CLAUDE_PERSONA && removal.preserved.claudePersona)
+      process.env.SQUAD_CLAUDE_PERSONA = removal.preserved.claudePersona;
+    if (!process.env.SQUAD_OPENCODE_PERSONA && removal.preserved.opencodePersona)
+      process.env.SQUAD_OPENCODE_PERSONA = removal.preserved.opencodePersona;
+    const copyOpts = {
+      ...opts,
+      reentry: opts.reentry || removal.preserved.reentry,
+      inbox: opts.inbox || removal.preserved.inbox,
+    };
+    await copyLifecycle(copyOpts);
+  } catch (error) {
+    restore();
+    throw error;
+  } finally {
+    if (envBackup.claude === undefined) delete process.env.SQUAD_CLAUDE_PERSONA;
+    else process.env.SQUAD_CLAUDE_PERSONA = envBackup.claude;
+    if (envBackup.opencode === undefined)
+      delete process.env.SQUAD_OPENCODE_PERSONA;
+    else process.env.SQUAD_OPENCODE_PERSONA = envBackup.opencode;
+  }
 }
 
 /**

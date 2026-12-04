@@ -388,9 +388,10 @@ test("-y alone never implies --host, and host options outside --host are refused
   assert.ok(existsSync(join(consumer, ".claude/skills/squad/SKILL.md")));
   assert.deepEqual(readdirSync(root), ["squad"]);
   for (const [args, message] of [
-    [["--root", root, consumer], /--root requires --host/],
+    [["--root", root, consumer], /--root requires --host or --link/],
     [["--channel", "stable", consumer], /--channel requires --host/],
     [["--host", consumer], /--host takes no consumer argument/],
+    [["--host", "--root", root, "--link"], /--link/],
     [["--host", "--root", root, "--reentry"], /--reentry/],
     [["--host", "--root", root, "--no-link"], /--no-link/],
     [["--host", "--root"], /--root requires a value/],
@@ -398,6 +399,7 @@ test("-y alone never implies --host, and host options outside --host are refused
     assert.match(installErr(args, 1), message);
   assert.match(install(["--host", "--root", root, "--list"]), new RegExp(`^${version}  stable\\n`));
   assert.match(install(["--help"]), /--host +linked install mode, host side/);
+  assert.match(install(["--help"]), /--link\[=<ch>\] +linked install mode, consumer side/);
 });
 
 test("uninstall has no host mode", () => {

@@ -1,0 +1,682 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const repoRoot = resolve(".");
+const installSh = resolve("install.sh");
+const uninstallSh = resolve("uninstall.sh");
+const version = readFileSync("VERSION", "utf8").trim();
+const SESSION = "22222222-3333-4444-5555-666666666666";
+
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "squad-link-install-")));
+const linkRoot = join(scratch, "link-root");
+const toolRoot = join(linkRoot, "squad");
+const stableChannel = join(toolRoot, "stable");
+const versionsRoot = join(toolRoot, "versions");
+const versionTree = join(versionsRoot, version);
+const fakeHome = join(scratch, "home");
+mkdirSync(linkRoot, { recursive: true });
+mkdirSync(fakeHome, { recursive: true });
+
+const baseEnv = {
+  ...process.env,
+  HOME: fakeHome,
+  CODEX_HOME: join(scratch, "codex-home"),
+  SQUAD_HEAL_ROOT: scratch,
+  SQUAD_DEV: "1",
+};
+for (const key of Object.keys(baseEnv)) {
+  if (key.startsWith("SQUAD_") && !["SQUAD_HEAL_ROOT", "SQUAD_DEV"].includes(key))
+    delete baseEnv[key];
+}
+delete baseEnv.CLAUDE_PROJECT_DIR;
+
+function run(cmd, args, opts = {}) {
+  const { cwd = scratch, env = baseEnv, code = 0, input } = opts;
+  const result = spawnSync(cmd, args, {
+    cwd,
+    env,
+    input,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  if (code !== null) {
+    assert.equal(
+      result.status,
+      code,
+      `expected exit ${code}, got ${result.status}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`,
+    );
+  }
+  return result;
+}
+
+function initGitRepo(name) {
+  const dir = join(scratch, name);
+  mkdirSync(dir, { recursive: true });
+  run("git", ["init", "-q"], { cwd: dir });
+  run("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  run("git", ["config", "user.name", "Test"], { cwd: dir });
+  return dir;
+}
+
+function snapshot(dir) {
+  const out = [];
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
+      const p = join(d, entry.name);
+      const st = lstatSync(p);
+      out.push(
+        `${p} ${st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isDirectory() ? "D" : `F:${st.size}`} ${st.mtimeMs}`,
+      );
+      if (entry.isDirectory()) walk(p);
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return out.join("\n");
+}
+
+async function joinViaMcpJson(consumerDir, env = baseEnv) {
+  const server = JSON.parse(
+    readFileSync(join(consumerDir, ".mcp.json"), "utf8"),
+  ).mcpServers.squad;
+  const client = new Client({ name: "link-install-test", version: "1" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: server.command,
+        args: server.args,
+        cwd: consumerDir,
+        env: { ...env, ...server.env },
+        stderr: "pipe",
+      }),
+    );
+    const joined = await client.callTool({ name: "squad_join", arguments: {} });
+    assert.ok(!joined.isError, JSON.stringify(joined));
+    return JSON.parse(joined.content[0].text);
+  } finally {
+    await client.close();
+  }
+}
+
+test.before(() => {
+  run("bash", [
+    installSh,
+    "--host",
+    "--root",
+    linkRoot,
+    "--channel",
+    "stable",
+  ]);
+});
+
+test.after(() => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+test("L3/L5/L8 contract spot-check: only directory symlinks for payload, exact count, L5 metadata, no version or sidecar", () => {
+  const consumer = initGitRepo("spot-check");
+  const res = run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  assert.match(res.stdout, /5 directory links/);
+
+  // Stage and inspect git ls-files -s
+  run("git", ["add", "-A"], { cwd: consumer });
+  const ls = run("git", ["ls-files", "-s"], { cwd: consumer }).stdout
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const [meta, path] = line.split("\t");
+      const [mode] = meta.split(" ");
+      return { mode, path };
+    });
+
+  const symlinks = ls.filter((e) => e.mode === "120000");
+  assert.deepEqual(
+    symlinks.map((e) => e.path).sort(),
+    [
+      ".agents/skills/squad",
+      ".claude/commands/squad",
+      ".claude/hooks/squad",
+      ".claude/skills/squad",
+      ".opencode/commands/squad",
+    ],
+  );
+  assert.equal(symlinks.length, 5, "layout_version 1 commits 5 directory links");
+
+  const expectedTargets = {
+    ".claude/skills/squad": join(stableChannel, "skills/squad"),
+    ".agents/skills/squad": join(stableChannel, "skills/squad"),
+    ".claude/commands/squad": join(stableChannel, "commands/squad"),
+    ".claude/hooks/squad": join(stableChannel, "hooks"),
+    ".opencode/commands/squad": join(stableChannel, "opencode/commands"),
+  };
+  for (const [rel, target] of Object.entries(expectedTargets)) {
+    const abs = join(consumer, rel);
+    assert.ok(lstatSync(abs).isSymbolicLink(), `${rel} must be a symlink`);
+    assert.equal(readlinkSync(abs), target);
+    assert.ok(readlinkSync(abs).startsWith("/"), `${rel} target must be absolute`);
+    assert.equal(readlinkSync(abs).includes(version), false, "link target must go through channel, not version");
+  }
+
+  // OpenCode adapters preserve /squad-* command names through the single subdirectory link
+  for (const wf of ["join", "wait", "goals", "card", "clear", "fanout", "steward"]) {
+    const text = readFileSync(
+      join(consumer, `.opencode/commands/squad/squad-${wf}.md`),
+      "utf8",
+    );
+    assert.match(text, new RegExp(`^name: squad-${wf}$`, "m"));
+  }
+
+  // No copied payload files or C6 sidecar
+  const regularPaths = ls.filter((e) => e.mode !== "120000").map((e) => e.path).sort();
+  assert.deepEqual(regularPaths, [
+    ".claude/squad-install-metadata.json",
+    ".gitignore",
+    ".mcp.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "opencode.json",
+  ]);
+  assert.equal(existsSync(join(consumer, ".claude/skills/squad/.install-local.json")), false);
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad-mcp.mjs")), false);
+
+  // L5 tracked metadata: exact 5 fields, no version/commit
+  const meta = JSON.parse(
+    readFileSync(join(consumer, ".claude/squad-install-metadata.json"), "utf8"),
+  );
+  assert.deepEqual(meta, {
+    mode: "linked",
+    link_root: linkRoot,
+    channel: "stable",
+    layout_version: 1,
+    min_version: version,
+  });
+  assert.equal("version" in meta, false);
+  assert.equal("commit" in meta, false);
+
+  // Merged files name channel path and state no version and no SQUAD_RUNTIME
+  for (const file of [".mcp.json", "opencode.json", "CLAUDE.md", "AGENTS.md"]) {
+    const text = readFileSync(join(consumer, file), "utf8");
+    assert.equal(text.includes(version), false, `${file} must not state version`);
+  }
+  const mcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8"));
+  assert.equal(mcp.mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+  assert.ok(mcp.mcpServers.squad.args.includes(stableChannel));
+  const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8"));
+  assert.equal(oc.mcp.squad.environment.SQUAD_RUNTIME, undefined);
+  assert.ok(oc.mcp.squad.command.includes(stableChannel));
+
+  // .gitignore records .squad/ only (no C6 sidecar line)
+  const gi = readFileSync(join(consumer, ".gitignore"), "utf8").trim().split("\n");
+  assert.deepEqual(gi, [".squad/"]);
+
+  // No global Codex mutations or npm link
+  assert.equal(existsSync(baseEnv.CODEX_HOME), false);
+
+  // Re-running --link is idempotent and --check passes
+  const before = snapshot(consumer);
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  assert.equal(snapshot(consumer), before);
+  run("bash", [installSh, "--check", consumer]);
+  run("bash", [installSh, "--link", "--root", linkRoot, "--check", consumer]);
+
+  // --no-opencode commits 4 directory links and omits opencode.json
+  const noOc = initGitRepo("spot-no-opencode");
+  run("bash", [installSh, "--link", "--root", linkRoot, "--no-opencode", noOc]);
+  run("git", ["add", "-A"], { cwd: noOc });
+  const noOcLinks = run("git", ["ls-files", "-s"], { cwd: noOc }).stdout
+    .trim()
+    .split("\n")
+    .filter((l) => l.startsWith("120000 "));
+  assert.equal(noOcLinks.length, 4);
+  assert.equal(existsSync(join(noOc, "opencode.json")), false);
+  assert.equal(existsSync(join(noOc, ".opencode")), false);
+});
+
+test("L3 preflight refuses unowned files, pins, modified files, unowned symlinks, and missing channel with zero writes", () => {
+  // Unowned file in target directory
+  const unowned = initGitRepo("refuse-unowned");
+  mkdirSync(join(unowned, ".claude/skills/squad"), { recursive: true });
+  writeFileSync(join(unowned, ".claude/skills/squad/custom.md"), "my custom skill\n");
+  const beforeUnowned = snapshot(unowned);
+  const r1 = run("bash", [installSh, "--link", "--root", linkRoot, unowned], { code: 1 });
+  assert.match(r1.stderr, /custom\.md/);
+  assert.equal(snapshot(unowned), beforeUnowned);
+
+  // Pins in resync-ignore
+  const pinned = initGitRepo("refuse-pins");
+  mkdirSync(join(pinned, ".claude/skills/squad"), { recursive: true });
+  writeFileSync(
+    join(pinned, ".claude/skills/squad/resync-ignore"),
+    "# local pin\nSKILL.md\nreferences/join.md\n",
+  );
+  const beforePinned = snapshot(pinned);
+  const r2 = run("bash", [installSh, "--link", "--root", linkRoot, pinned], { code: 1 });
+  assert.match(r2.stderr, /resync-ignore/);
+  assert.match(r2.stderr, /SKILL\.md/);
+  assert.equal(snapshot(pinned), beforePinned);
+
+  // Unowned symlink at target path
+  const badLink = initGitRepo("refuse-symlink");
+  mkdirSync(join(badLink, ".claude/hooks"), { recursive: true });
+  symlinkSync("/tmp/elsewhere", join(badLink, ".claude/hooks/squad"));
+  const beforeLink = snapshot(badLink);
+  const r3 = run("bash", [installSh, "--link", "--root", linkRoot, badLink], { code: 1 });
+  assert.match(r3.stderr, /unowned symlink.*\.claude\/hooks\/squad/);
+  assert.equal(snapshot(badLink), beforeLink);
+
+  // Missing channel names root and --host command
+  const missingChan = initGitRepo("refuse-missing-chan");
+  const r4 = run(
+    "bash",
+    [installSh, "--link=canary", "--root", linkRoot, missingChan],
+    { code: 1 },
+  );
+  assert.match(r4.stderr, new RegExp(linkRoot.replaceAll("/", "\\/")));
+  assert.match(r4.stderr, /install\.sh --host --root .* --channel canary/);
+  assert.equal(existsSync(join(missingChan, ".claude")), false);
+
+  // --dry-run writes nothing on clean repo
+  const dry = initGitRepo("dry-run-clean");
+  const beforeDry = snapshot(dry);
+  const r5 = run("bash", [installSh, "--link", "--root", linkRoot, "--dry-run", dry]);
+  assert.match(r5.stdout, /dry-run: no files changed/);
+  assert.equal(snapshot(dry), beforeDry);
+
+  // Invalid CLI combinations
+  for (const [cmd, args, re] of [
+    [installSh, ["--link=", "--root", linkRoot, dry], /requires a channel name/],
+    [installSh, ["--link=versions", "--root", linkRoot, dry], /invalid channel name/],
+    [installSh, ["--link", "--root", "relative/path", dry], /--root must be an absolute path/],
+    [uninstallSh, ["--link", dry], /--link is an install option/],
+  ]) {
+    const res = run("bash", [cmd, ...args], { code: 1 });
+    assert.match(res.stderr, re);
+  }
+});
+
+test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tree stays untouched, activating a new version changes nothing in consumers", async () => {
+  const alpha = initGitRepo("consumer-alpha");
+  const beta = initGitRepo("consumer-beta");
+  run("bash", [installSh, "--link", "--root", linkRoot, "--reentry", "--inbox", alpha], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "alpha" },
+  });
+  run("bash", [installSh, "--link", "--root", linkRoot, "--reentry", "--inbox", beta], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "beta" },
+  });
+  for (const dir of [alpha, beta]) {
+    run("git", ["add", "-A"], { cwd: dir });
+    run("git", ["commit", "-q", "-m", "link squad"], { cwd: dir });
+  }
+
+  // settings.json names the channel path and states no version
+  const alphaSettings = readFileSync(join(alpha, ".claude/settings.json"), "utf8");
+  assert.ok(alphaSettings.includes(stableChannel));
+  assert.equal(alphaSettings.includes(version), false);
+
+  const hostBefore = snapshot(linkRoot);
+
+  // Open rooms from both linked consumers via their generated .mcp.json
+  const joinedAlpha = await joinViaMcpJson(alpha);
+  const joinedBeta = await joinViaMcpJson(beta);
+  assert.equal(joinedAlpha.db, join(alpha, ".squad/squad.db"));
+  assert.equal(joinedBeta.db, join(beta, ".squad/squad.db"));
+  assert.ok(existsSync(join(alpha, ".squad/squad.db")));
+  assert.ok(existsSync(join(beta, ".squad/squad.db")));
+
+  // Send directed messages and invoke the exact configured hook commands from settings.json
+  for (const [dir, persona, msg] of [
+    [alpha, "alpha", "hello alpha only"],
+    [beta, "beta", "hello beta only"],
+  ]) {
+    run(
+      process.execPath,
+      [join(stableChannel, "dist/index.js"), "send", `@${persona} ${msg}`],
+      {
+        cwd: dir,
+        env: { ...baseEnv, SQUAD_DIR: join(dir, ".squad"), SQUAD_PERSONA: "codex" },
+      },
+    );
+    const settings = JSON.parse(readFileSync(join(dir, ".claude/settings.json"), "utf8"));
+    const inboxCmd = settings.hooks.PostToolUse[0].hooks[0].command;
+    const inboxRes = run("sh", ["-c", inboxCmd], {
+      cwd: dir,
+      env: { ...baseEnv, CLAUDE_PROJECT_DIR: dir },
+      input: JSON.stringify({
+        session_id: SESSION,
+        cwd: dir,
+        hook_event_name: "PostToolUse",
+      }),
+    });
+    assert.match(inboxRes.stdout, new RegExp(msg));
+
+    const stopCmd = settings.hooks.Stop[0].hooks[0].command;
+    const stopRes = run("sh", ["-c", stopCmd], {
+      cwd: dir,
+      env: { ...baseEnv, CLAUDE_PROJECT_DIR: dir },
+      input: JSON.stringify({
+        session_id: SESSION,
+        cwd: dir,
+        transcript_path: join(dir, "transcript.jsonl"),
+        stop_hook_active: false,
+      }),
+    });
+    assert.match(stopRes.stdout, /"decision":"block"/);
+
+    // squad doctor validates the linked channel runtime cleanly
+    const doc = run(process.execPath, [join(stableChannel, "dist/index.js"), "doctor"], {
+      cwd: dir,
+      env: { ...baseEnv, SQUAD_DIR: join(dir, ".squad") },
+    });
+    assert.match(doc.stdout, /\[ok\] mcp-install: 1 configured entry resolve/);
+  }
+
+  assert.deepEqual(readdirSync(join(alpha, ".squad/inbox")), ["alpha.json"]);
+  assert.deepEqual(readdirSync(join(beta, ".squad/inbox")), ["beta.json"]);
+  // Nothing under the link root was written
+  assert.equal(snapshot(linkRoot), hostBefore);
+
+  // Activate a second version tree on stable: consumer indexes and working trees stay unchanged
+  const v2 = "9.9.9";
+  const v2Tree = join(versionsRoot, v2);
+  cpSync(versionTree, v2Tree, { recursive: true, verbatimSymlinks: true });
+  writeFileSync(join(v2Tree, "VERSION"), `${v2}\n`);
+  const alphaLsBefore = run("git", ["ls-files", "-s"], { cwd: alpha }).stdout;
+  const betaLsBefore = run("git", ["ls-files", "-s"], { cwd: beta }).stdout;
+  try {
+    run("bash", [
+      installSh,
+      "--host",
+      "--root",
+      linkRoot,
+      "--activate",
+      v2,
+      "--channel",
+      "stable",
+    ]);
+    assert.equal(readlinkSync(stableChannel), `versions/${v2}`);
+    for (const [dir, lsBefore] of [
+      [alpha, alphaLsBefore],
+      [beta, betaLsBefore],
+    ]) {
+      assert.equal(run("git", ["status", "--porcelain"], { cwd: dir }).stdout, "");
+      assert.equal(run("git", ["ls-files", "-s"], { cwd: dir }).stdout, lsBefore);
+    }
+  } finally {
+    run("bash", [
+      installSh,
+      "--host",
+      "--root",
+      linkRoot,
+      "--activate",
+      version,
+      "--channel",
+      "stable",
+    ]);
+    rmSync(v2Tree, { recursive: true, force: true });
+  }
+});
+
+test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on hooks, older channel VERSION stops at session start, resync 0 vs 2 writes nothing", () => {
+  const edgeRoot = join(scratch, "edge-root");
+  mkdirSync(join(edgeRoot, "squad", "versions"), { recursive: true });
+  const edgeTree = join(edgeRoot, "squad", "versions", version);
+  cpSync(versionTree, edgeTree, { recursive: true, verbatimSymlinks: true });
+  symlinkSync(`versions/${version}`, join(edgeRoot, "squad", "stable"));
+
+  const consumer = initGitRepo("edge-consumer");
+  run("bash", [installSh, "--link", "--root", edgeRoot, "--reentry", "--inbox", consumer], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "edgie" },
+  });
+
+  // L7 resync through the link: matching layout_version -> exit 0, zero writes
+  const consumerBeforeResync = snapshot(consumer);
+  const rootBeforeResync = snapshot(edgeRoot);
+  const resyncOk = run(join(consumer, ".claude/skills/squad/scripts/resync-installed.sh"), [], {
+    cwd: consumer,
+    env: baseEnv,
+  });
+  assert.match(resyncOk.stdout, /^linked: nothing to refresh\n$/);
+  assert.equal(snapshot(consumer), consumerBeforeResync);
+  assert.equal(snapshot(edgeRoot), rootBeforeResync);
+
+  // L7 resync through the link: mismatched layout_version -> exit 2 naming difference, zero writes
+  writeFileSync(join(edgeTree, "layout_version"), "2\n");
+  const rootBeforeMismatch = snapshot(edgeRoot);
+  const resyncDiff = run(
+    join(consumer, ".claude/skills/squad/scripts/resync-installed.sh"),
+    [],
+    { cwd: consumer, env: baseEnv, code: 2 },
+  );
+  assert.match(resyncDiff.stderr, /layout_version differs/);
+  assert.match(resyncDiff.stderr, /consumer has 1/);
+  assert.match(resyncDiff.stderr, /has 2/);
+  assert.match(resyncDiff.stderr, /install\.sh --link=stable/);
+  assert.equal(snapshot(consumer), consumerBeforeResync);
+  assert.equal(snapshot(edgeRoot), rootBeforeMismatch);
+  writeFileSync(join(edgeTree, "layout_version"), "1\n");
+
+  // L6 session start: channel VERSION older than consumer's min_version -> exits 1 with clear message
+  const metaPath = join(consumer, ".claude/squad-install-metadata.json");
+  const savedMeta = readFileSync(metaPath, "utf8");
+  const bumpedMeta = { ...JSON.parse(savedMeta), min_version: "99.0.0" };
+  writeFileSync(metaPath, JSON.stringify(bumpedMeta, null, 2) + "\n");
+  const mcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8")).mcpServers.squad;
+  const olderRes = run(mcp.command, mcp.args, {
+    cwd: consumer,
+    env: { ...baseEnv, ...mcp.env },
+    code: 1,
+  });
+  assert.equal(olderRes.stdout, "");
+  assert.match(olderRes.stderr, new RegExp(version.replaceAll(".", "\\.")));
+  assert.match(olderRes.stderr, /99\.0\.0/);
+  assert.match(olderRes.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
+  assert.match(olderRes.stderr, /install\.sh --host --root .* --channel stable/);
+  writeFileSync(metaPath, savedMeta);
+
+  // Make the channel unavailable after wiring the consumer (dangling links)
+  rmSync(join(edgeRoot, "squad", "stable"));
+
+  // Launcher (.mcp.json) fails closed naming link root and --host recovery command
+  const missingMcp = run(mcp.command, mcp.args, {
+    cwd: consumer,
+    env: { ...baseEnv, ...mcp.env },
+    code: 1,
+  });
+  assert.equal(missingMcp.stdout, "");
+  assert.match(missingMcp.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
+  assert.match(missingMcp.stderr, /install\.sh --host --root .* --channel stable/);
+
+  // Launcher (opencode.json) fails closed with the same recovery message
+  const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")).mcp.squad;
+  const missingOc = run(oc.command[0], oc.command.slice(1), {
+    cwd: consumer,
+    env: { ...baseEnv, ...oc.environment },
+    code: 1,
+  });
+  assert.equal(missingOc.stdout, "");
+  assert.match(missingOc.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
+  assert.match(missingOc.stderr, /install\.sh --host --root .* --channel stable/);
+
+  // Opt-in hooks exit 0 cleanly when channel is absent (no blocking)
+  const settings = JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8"));
+  for (const event of ["Stop", "PostToolUse", "UserPromptSubmit"]) {
+    const cmd = settings.hooks[event][0].hooks[0].command;
+    const hookRes = run("sh", ["-c", cmd], {
+      cwd: consumer,
+      env: { ...baseEnv, CLAUDE_PROJECT_DIR: consumer },
+      input: JSON.stringify({ session_id: SESSION, cwd: consumer, hook_event_name: event }),
+      code: 0,
+    });
+    assert.equal(hookRes.stdout, "");
+  }
+
+  // Uninstall works even with dangling links and never touches edgeRoot
+  const rootBeforeUninstall = snapshot(edgeRoot);
+  run("bash", [uninstallSh, consumer]);
+  assert.equal(snapshot(edgeRoot), rootBeforeUninstall);
+  assert.equal(existsSync(join(consumer, ".claude")), false);
+  assert.equal(existsSync(join(consumer, ".agents")), false);
+  assert.equal(existsSync(join(consumer, ".opencode")), false);
+  assert.equal(existsSync(join(consumer, ".mcp.json")), false);
+  assert.equal(existsSync(join(consumer, "opencode.json")), false);
+  assert.equal(existsSync(join(consumer, "CLAUDE.md")), false);
+  assert.equal(existsSync(join(consumer, "AGENTS.md")), false);
+  assert.ok(existsSync(join(consumer, ".gitignore")));
+});
+
+test("L7 uninstall preserves sibling files and user config and never touches link root", () => {
+  const consumer = initGitRepo("uninstall-preserve");
+  writeFileSync(
+    join(consumer, ".mcp.json"),
+    JSON.stringify({ mcpServers: { other: { command: "other-bin", args: [] } } }, null, 2) + "\n",
+  );
+  writeFileSync(
+    join(consumer, "opencode.json"),
+    JSON.stringify({ model: "custom/model", mcp: { other: { type: "local", command: ["other"] } } }, null, 2) + "\n",
+  );
+  mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
+  writeFileSync(join(consumer, ".claude/hooks/sibling.sh"), "#!/bin/sh\necho hi\n");
+  mkdirSync(join(consumer, ".opencode/commands"), { recursive: true });
+  writeFileSync(join(consumer, ".opencode/commands/sibling.md"), "# sibling\n");
+  writeFileSync(
+    join(consumer, ".claude/settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "echo keep" }] }] } }, null, 2) + "\n",
+  );
+  writeFileSync(join(consumer, "CLAUDE.md"), "# My Repo\n");
+
+  run("bash", [installSh, "--link", "--root", linkRoot, "--reentry", consumer], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "keepme" },
+  });
+  const rootBefore = snapshot(linkRoot);
+  run("bash", [uninstallSh, consumer]);
+  assert.equal(snapshot(linkRoot), rootBefore);
+
+  assert.equal(readFileSync(join(consumer, ".claude/hooks/sibling.sh"), "utf8"), "#!/bin/sh\necho hi\n");
+  assert.equal(readFileSync(join(consumer, ".opencode/commands/sibling.md"), "utf8"), "# sibling\n");
+  assert.equal(readFileSync(join(consumer, "CLAUDE.md"), "utf8"), "# My Repo\n");
+  assert.deepEqual(JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8")), {
+    mcpServers: { other: { command: "other-bin", args: [] } },
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")), {
+    model: "custom/model",
+    mcp: { other: { type: "local", command: ["other"] } },
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8")), {
+    hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "echo keep" }] }] },
+  });
+  assert.equal(existsSync(join(consumer, ".claude/squad-install-metadata.json")), false);
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad")), false);
+  assert.equal(existsSync(join(consumer, ".opencode/commands/squad")), false);
+});
+
+test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, opt-in hooks, and siblings", () => {
+  const consumer = initGitRepo("mode-switch");
+  mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
+  writeFileSync(join(consumer, ".claude/hooks/other.sh"), "#!/bin/sh\n");
+  mkdirSync(join(consumer, ".opencode/commands"), { recursive: true });
+  writeFileSync(join(consumer, ".opencode/commands/other.md"), "# other\n");
+
+  // 1. Copy install with reentry + inbox
+  run("bash", [installSh, "-y", "--no-codex", "--no-link", "--reentry", "--inbox", consumer], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "switcher" },
+  });
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-mcp.mjs")));
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-reentry.sh")));
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-inbox.sh")));
+  assert.ok(existsSync(join(consumer, ".opencode/commands/squad-join.md")));
+  assert.ok(existsSync(join(consumer, ".claude/skills/squad/.install-local.json")));
+
+  // 2. Switch copy -> linked
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  // Zero copy payload left behind
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad-mcp.mjs")), false);
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad-reentry.sh")), false);
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad-inbox.sh")), false);
+  assert.equal(existsSync(join(consumer, ".opencode/commands/squad-join.md")), false);
+  assert.equal(existsSync(join(consumer, ".claude/skills/squad/.install-local.json")), false);
+  assert.equal(existsSync(join(consumer, ".claude/skills/squad/install-metadata.json")), false);
+  // All 5 directory symlinks present
+  for (const rel of [
+    ".claude/skills/squad",
+    ".agents/skills/squad",
+    ".claude/commands/squad",
+    ".claude/hooks/squad",
+    ".opencode/commands/squad",
+  ]) {
+    assert.ok(lstatSync(join(consumer, rel)).isSymbolicLink(), `${rel} should be a symlink`);
+  }
+  // Siblings, persona, and opt-in hooks survived
+  assert.ok(existsSync(join(consumer, ".claude/hooks/other.sh")));
+  assert.ok(existsSync(join(consumer, ".opencode/commands/other.md")));
+  const linkedMcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8"));
+  assert.equal(linkedMcp.mcpServers.squad.env.SQUAD_PERSONA, "switcher");
+  assert.equal(linkedMcp.mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+  const linkedSettings = JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8"));
+  assert.ok(linkedSettings.hooks.Stop[0].hooks[0].command.includes(stableChannel));
+  assert.ok(linkedSettings.hooks.PostToolUse[0].hooks[0].command.includes(stableChannel));
+  assert.ok(linkedSettings.hooks.UserPromptSubmit[0].hooks[0].command.includes(stableChannel));
+
+  // 3. Switch linked -> copy (dry-run first changes nothing)
+  const beforeDrySwitch = snapshot(consumer);
+  const drySwitch = run("bash", [installSh, "--no-codex", "--no-link", "--dry-run", consumer]);
+  assert.match(drySwitch.stdout, /dry-run: no files changed/);
+  assert.equal(snapshot(consumer), beforeDrySwitch);
+
+  const rootBeforeSwitch = snapshot(linkRoot);
+  run("bash", [installSh, "-y", "--no-codex", "--no-link", consumer]);
+  assert.equal(snapshot(linkRoot), rootBeforeSwitch);
+
+  // Zero linked symlinks or linked metadata left behind
+  assert.equal(existsSync(join(consumer, ".claude/squad-install-metadata.json")), false);
+  assert.equal(existsSync(join(consumer, ".claude/hooks/squad")), false);
+  assert.equal(existsSync(join(consumer, ".opencode/commands/squad")), false);
+  for (const rel of [
+    ".claude/skills/squad",
+    ".agents/skills/squad",
+    ".claude/commands/squad",
+  ]) {
+    assert.ok(!lstatSync(join(consumer, rel)).isSymbolicLink(), `${rel} must be a real dir in copy mode`);
+    assert.ok(lstatSync(join(consumer, rel)).isDirectory());
+  }
+  // Copy payload, persona, hooks, and siblings intact, and copy --check passes
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-mcp.mjs")));
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-reentry.sh")));
+  assert.ok(existsSync(join(consumer, ".claude/hooks/squad-inbox.sh")));
+  assert.ok(existsSync(join(consumer, ".opencode/commands/squad-join.md")));
+  assert.ok(existsSync(join(consumer, ".claude/hooks/other.sh")));
+  assert.ok(existsSync(join(consumer, ".opencode/commands/other.md")));
+  const copyMcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8"));
+  assert.equal(copyMcp.mcpServers.squad.command, "node");
+  assert.deepEqual(copyMcp.mcpServers.squad.args, [".claude/hooks/squad-mcp.mjs"]);
+  assert.equal(copyMcp.mcpServers.squad.env.SQUAD_PERSONA, "switcher");
+  const copySettings = JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8"));
+  assert.equal(
+    copySettings.hooks.Stop[0].hooks[0].command,
+    "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-reentry.sh",
+  );
+  assert.equal(
+    copySettings.hooks.PostToolUse[0].hooks[0].command,
+    "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-inbox.sh",
+  );
+  run("bash", [installSh, "--check", "--no-codex", consumer]);
+});

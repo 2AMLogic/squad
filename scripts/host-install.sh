@@ -222,6 +222,7 @@ rm -f "$stage/node_modules/.modules.yaml" "$stage"/node_modules/.pnpm-workspace-
 find "$stage/node_modules" -type d -name .bin -prune -exec rm -rf -- {} +
 # The pack drops the exec bits the per-user install restores the same way.
 chmod +x "$stage/dist/index.js" "$stage/install.sh" "$stage/uninstall.sh"
+[ -f "$stage/skills/squad/scripts/resync-installed.sh" ] && chmod +x "$stage/skills/squad/scripts/resync-installed.sh"
 printf '%s\n' "$LAYOUT_VERSION" >"$stage/layout_version"
 
 # A prune must wait from the first destination check through channel publication.

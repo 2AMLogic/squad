@@ -1,4 +1,5 @@
 ---
+name: squad-card
 description: Create and discover research nodes, connect artifacts, or update Science Cards
 ---
 

@@ -1,4 +1,5 @@
 ---
+name: squad-steward
 description: Inspect authoritative bank, review and outline state and run the shared steward workflow
 ---
 

@@ -50,7 +50,21 @@ export function configuredEntries(
       const server = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad;
       const runtime = server?.env?.SQUAD_RUNTIME;
       const launcher = server?.args?.[0];
-      if (
+      const linkedChannel =
+        server?.command === "sh" &&
+        Array.isArray(server.args) &&
+        server.args[2] === "squad-mcp" &&
+        typeof server.args[3] === "string"
+          ? server.args[3]
+          : null;
+      if (linkedChannel && !runtime && !env.SQUAD_RUNTIME) {
+        entries.push({
+          source: mcpPath,
+          runtime:
+            siblingRuntime(join(linkedChannel, "hooks/squad-mcp.mjs")) ||
+            join(linkedChannel, "dist/index.js"),
+        });
+      } else if (
         server &&
         typeof server === "object" &&
         !runtime &&

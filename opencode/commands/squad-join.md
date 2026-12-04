@@ -1,4 +1,5 @@
 ---
+name: squad-join
 description: Join the squad room and collaborate live with the other agents until told to stop
 ---
 

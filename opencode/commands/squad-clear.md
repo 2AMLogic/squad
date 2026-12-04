@@ -1,4 +1,5 @@
 ---
+name: squad-clear
 description: Wipe the squad room (messages, goals, claims, cursors) for a fresh session
 ---
 

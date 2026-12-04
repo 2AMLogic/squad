@@ -51,6 +51,11 @@ const siblingRuntime = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../dist/index.js",
 );
+/** The top-level VERSION file beside this file in a host version tree. */
+const siblingVersion = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../VERSION",
+);
 
 /**
  * The primary clone's working tree for the linked worktree at `dir`, or null
@@ -127,6 +132,98 @@ function mcpJsonEnv() {
   }
   return {};
 }
+
+function compareSemver(a, b) {
+  const parse = (value) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(
+      String(value).trim(),
+    );
+    if (!match) return null;
+    return {
+      major: Number(match[1]),
+      minor: Number(match[2]),
+      patch: Number(match[3]),
+      pre: match[4] ? match[4].split(".") : [],
+    };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return null;
+  for (const key of ["major", "minor", "patch"]) {
+    if (pa[key] !== pb[key]) return pa[key] - pb[key];
+  }
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const an = /^\d+$/.test(ai);
+    const bn = /^\d+$/.test(bi);
+    if (an && bn) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (an !== bn) {
+      return an ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * In linked mode (L6), compare the running channel's top-level VERSION against
+ * the consumer's tracked `min_version` at session start and stop clearly when
+ * the host channel is older than the repository requires.
+ */
+function checkLinkedMinVersion() {
+  let meta = null;
+  for (const root of [consumer, primaryRoot]) {
+    try {
+      const parsed = JSON.parse(
+        readFileSync(join(root, ".claude/squad-install-metadata.json"), "utf8"),
+      );
+      if (parsed && typeof parsed === "object" && parsed.mode === "linked") {
+        meta = parsed;
+        break;
+      }
+    } catch {
+      // copy-mode consumer or unreadable metadata
+    }
+  }
+  if (!meta || typeof meta.min_version !== "string" || !meta.min_version.trim())
+    return;
+  const linkRoot =
+    typeof meta.link_root === "string" && meta.link_root
+      ? meta.link_root
+      : "/opt/2amlogic";
+  const channel =
+    typeof meta.channel === "string" && meta.channel ? meta.channel : "stable";
+  const channelRoot = join(linkRoot, "squad", channel);
+  const versionFile = existsSync(siblingVersion)
+    ? siblingVersion
+    : join(channelRoot, "VERSION");
+  if (!existsSync(versionFile)) return;
+  let channelVersion;
+  try {
+    channelVersion = readFileSync(versionFile, "utf8").trim();
+  } catch {
+    return;
+  }
+  const cmp = compareSemver(channelVersion, meta.min_version);
+  if (cmp !== null && cmp < 0) {
+    console.error(
+      `squad: linked channel "${channel}" at ${channelRoot} is version ${channelVersion}, older than this repository's min_version ${meta.min_version}; update it with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+    );
+    process.exit(1);
+  }
+}
+
+checkLinkedMinVersion();
 
 // A real environment value always wins; .mcp.json only fills what is unset.
 if (!process.env.SQUAD_RUNTIME || !process.env.SQUAD_DIR) {
