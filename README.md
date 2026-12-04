@@ -422,9 +422,10 @@ channel is absent:
   (`install.sh --host --root <root> --channel <channel>`).
 - Optional notification hooks (`--reentry`, `--inbox`) exit `0` when the
   channel is missing (Squad ships no safety guards).
-- At session start, `squad-mcp.mjs` compares `<root>/squad/<channel>/VERSION`
-  with the consumer's `min_version` and stops with an upgrade message when the
-  host channel is older.
+- Before starting the channel launcher, both MCP configurations compare the
+  channel’s `VERSION` with the consumer’s `min_version`. An older channel stops
+  startup with a recovery command. Re-linking the same channel preserves the
+  recorded minimum.
 
 **Resync, uninstall and mode switching (`L7`):**
 - Reached through the skill link, `.claude/skills/squad/scripts/resync-installed.sh`
@@ -437,7 +438,8 @@ channel is absent:
   config, and never touches `<root>`.
 - Running `install.sh --link <consumer>` on a copy-mode repo or `install.sh <consumer>`
   on a linked repo switches modes cleanly and leaves no mix of copied and linked
-  payload behind.
+  payload behind. If an existing install manages OpenCode, omit `--no-opencode`
+  when switching to linked mode so Squad can migrate its commands and server.
 
 **What stays in the consumer (`L8`):**
 - **Merged files** (`.mcp.json`, `opencode.json`, `.claude/settings.json` when

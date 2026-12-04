@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   cpSync,
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -33,6 +34,9 @@ const stableChannel = join(toolRoot, "stable");
 const versionsRoot = join(toolRoot, "versions");
 const versionTree = join(versionsRoot, version);
 const fakeHome = join(scratch, "home");
+const hookBody = '[ -f "$h" ] && exec bash "$h"; exit 0';
+const hookRunner = join(scratch, "run-linked-hook.sh");
+writeFileSync(hookRunner, 'h="$1"; ' + hookBody + "\n");
 mkdirSync(linkRoot, { recursive: true });
 mkdirSync(fakeHome, { recursive: true });
 
@@ -66,6 +70,15 @@ function run(cmd, args, opts = {}) {
     );
   }
   return result;
+}
+
+// Verify the installed hook command and run its shell body with the fixture
+// path as an argument. No path from TMPDIR is evaluated as shell source.
+function runLinkedHook(command, channelRoot, name, opts) {
+  const path = join(channelRoot, "hooks", name);
+  const quoted = "'" + path.replaceAll("'", "'\"'\"'") + "'";
+  assert.equal(command, `h=${quoted}; ${hookBody}`);
+  return run("sh", [hookRunner, path], opts);
 }
 
 function initGitRepo(name) {
@@ -343,7 +356,7 @@ test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tr
   assert.ok(existsSync(join(alpha, ".squad/squad.db")));
   assert.ok(existsSync(join(beta, ".squad/squad.db")));
 
-  // Send directed messages and invoke the exact configured hook commands from settings.json
+  // Verify each configured hook and run it in its consumer.
   for (const [dir, persona, msg] of [
     [alpha, "alpha", "hello alpha only"],
     [beta, "beta", "hello beta only"],
@@ -358,7 +371,7 @@ test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tr
     );
     const settings = JSON.parse(readFileSync(join(dir, ".claude/settings.json"), "utf8"));
     const inboxCmd = settings.hooks.PostToolUse[0].hooks[0].command;
-    const inboxRes = run("sh", ["-c", inboxCmd], {
+    const inboxRes = runLinkedHook(inboxCmd, stableChannel, "squad-inbox.sh", {
       cwd: dir,
       env: { ...baseEnv, CLAUDE_PROJECT_DIR: dir },
       input: JSON.stringify({
@@ -370,7 +383,7 @@ test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tr
     assert.match(inboxRes.stdout, new RegExp(msg));
 
     const stopCmd = settings.hooks.Stop[0].hooks[0].command;
-    const stopRes = run("sh", ["-c", stopCmd], {
+    const stopRes = runLinkedHook(stopCmd, stableChannel, "squad-reentry.sh", {
       cwd: dir,
       env: { ...baseEnv, CLAUDE_PROJECT_DIR: dir },
       input: JSON.stringify({
@@ -437,7 +450,7 @@ test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tr
 });
 
 test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on hooks, older channel VERSION stops at session start, resync 0 vs 2 writes nothing", () => {
-  const edgeRoot = join(scratch, "edge-root");
+  const edgeRoot = join(scratch, "team's edge root");
   mkdirSync(join(edgeRoot, "squad", "versions"), { recursive: true });
   const edgeTree = join(edgeRoot, "squad", "versions", version);
   cpSync(versionTree, edgeTree, { recursive: true, verbatimSymlinks: true });
@@ -481,16 +494,20 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   const bumpedMeta = { ...JSON.parse(savedMeta), min_version: "99.0.0" };
   writeFileSync(metaPath, JSON.stringify(bumpedMeta, null, 2) + "\n");
   const mcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8")).mcpServers.squad;
-  const olderRes = run(mcp.command, mcp.args, {
-    cwd: consumer,
-    env: { ...baseEnv, ...mcp.env },
-    code: 1,
-  });
-  assert.equal(olderRes.stdout, "");
-  assert.match(olderRes.stderr, new RegExp(version.replaceAll(".", "\\.")));
-  assert.match(olderRes.stderr, /99\.0\.0/);
-  assert.match(olderRes.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
-  assert.match(olderRes.stderr, /install\.sh --host --root .* --channel stable/);
+  // An older host launcher has no minimum-version check of its own.
+  const legacyLauncher = join(edgeTree, "hooks/squad-mcp.mjs");
+  writeFileSync(legacyLauncher, 'console.log("ran old launcher");');
+  const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")).mcp.squad;
+  for (const argv of [[mcp.command, ...mcp.args], oc.command]) {
+    const olderRes = run(argv[0], argv.slice(1), { cwd: consumer, code: 1 });
+    assert.equal(olderRes.stdout, "");
+    assert.ok(olderRes.stderr.includes(version));
+    assert.match(olderRes.stderr, /99\.0\.0/);
+    assert.ok(olderRes.stderr.includes(edgeRoot));
+    assert.match(olderRes.stderr, /install\.sh --host --root .* --channel stable/);
+  }
+  run("bash", [installSh, "--link", "--root", edgeRoot, consumer], { code: 1 });
+  assert.deepEqual(JSON.parse(readFileSync(metaPath, "utf8")), bumpedMeta);
   writeFileSync(metaPath, savedMeta);
 
   // Make the channel unavailable after wiring the consumer (dangling links)
@@ -507,7 +524,6 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   assert.match(missingMcp.stderr, /install\.sh --host --root .* --channel stable/);
 
   // Launcher (opencode.json) fails closed with the same recovery message
-  const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")).mcp.squad;
   const missingOc = run(oc.command[0], oc.command.slice(1), {
     cwd: consumer,
     env: { ...baseEnv, ...oc.environment },
@@ -521,7 +537,8 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   const settings = JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8"));
   for (const event of ["Stop", "PostToolUse", "UserPromptSubmit"]) {
     const cmd = settings.hooks[event][0].hooks[0].command;
-    const hookRes = run("sh", ["-c", cmd], {
+    const name = event === "Stop" ? "squad-reentry.sh" : "squad-inbox.sh";
+    const hookRes = runLinkedHook(cmd, join(edgeRoot, "squad", "stable"), name, {
       cwd: consumer,
       env: { ...baseEnv, CLAUDE_PROJECT_DIR: consumer },
       input: JSON.stringify({ session_id: SESSION, cwd: consumer, hook_event_name: event }),
@@ -679,4 +696,109 @@ test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, o
     "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-inbox.sh",
   );
   run("bash", [installSh, "--check", "--no-codex", consumer]);
+});
+
+test("linked refresh, switches and uninstall preserve custom MCP server fields", () => {
+  const consumer = initGitRepo("custom-server");
+  const linkArgs = [installSh, "--link", "--root", linkRoot, consumer];
+  const copyArgs = [installSh, "-y", "--no-codex", "--no-link", consumer];
+  const schema = "https://opencode.ai/config.json";
+  writeFileSync(join(consumer, "opencode.json"), JSON.stringify({ $schema: schema }));
+  run("bash", copyArgs);
+  const configs = [
+    [".mcp.json", "mcpServers", "env"],
+    ["opencode.json", "mcp", "environment"],
+  ];
+  for (const [file, table, env] of configs) {
+    const path = join(consumer, file);
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    cfg[table].squad.timeout = 321;
+    cfg[table].squad[env].MY_SETTING = "keep";
+    writeFileSync(path, JSON.stringify(cfg));
+  }
+  for (const args of [linkArgs, linkArgs, copyArgs, linkArgs, [uninstallSh, consumer]]) {
+    run("bash", args);
+    for (const [file, table, env] of configs) {
+      const cfg = JSON.parse(readFileSync(join(consumer, file), "utf8"));
+      if (file === "opencode.json") assert.equal(cfg.$schema, schema);
+      const server = cfg[table].squad;
+      assert.equal(server.timeout, 321);
+      assert.equal(server[env].MY_SETTING, "keep");
+      if (args[0] === uninstallSh)
+        assert.deepEqual(server, { timeout: 321, [env]: { MY_SETTING: "keep" } });
+    }
+  }
+});
+
+test("external launchers survive linked install even with a stale copy receipt", () => {
+  for (const copied of [false, true]) {
+    const consumer = initGitRepo("external-" + copied);
+    if (copied) run("bash", [installSh, "-y", "--no-codex", consumer]);
+    const args = ["/opt/consumer-wrapper/dist/index.js"];
+    const configs = {
+      ".mcp.json": { mcpServers: { squad: { command: "node", args } } },
+      "opencode.json": { mcp: { squad: { type: "local", command: ["node", ...args] } } },
+    };
+    for (const [file, cfg] of Object.entries(configs))
+      writeFileSync(join(consumer, file), JSON.stringify(cfg));
+    run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+    for (const [file, cfg] of Object.entries(configs))
+      assert.deepEqual(JSON.parse(readFileSync(join(consumer, file), "utf8")), cfg);
+  }
+});
+
+test("a failed waker installation restores the previous consumer mode", {
+  skip: !["linux", "darwin"].includes(process.platform),
+}, () => {
+  const home = join(scratch, "broken-waker-home");
+  mkdirSync(home);
+  writeFileSync(join(home, process.platform === "darwin" ? "Library" : ".config"), "blocked");
+  const env = { ...baseEnv, HOME: home, SQUAD_WAKER_NO_SERVICE: "1" };
+  for (const from of ["fresh", "linked", "copy"]) {
+    const consumer = initGitRepo("rollback-" + from);
+    const linked = [installSh, "--link", "--root", linkRoot, consumer];
+    const copied = [installSh, "-y", "--no-codex", consumer];
+    if (from !== "fresh") run("bash", from === "linked" ? linked : copied);
+    // Include ignored copy receipts in the baseline as well.
+    run("git", ["add", "-f", "."], { cwd: consumer });
+    const result = run("bash", [...(from === "linked" ? copied : linked), "--waker"], { env, code: 1 });
+    assert.match(result.stderr, /ENOTDIR|EEXIST/);
+    run("git", ["diff", "--exit-code"], { cwd: consumer });
+    assert.equal(run("git", ["ls-files", "--others"], { cwd: consumer }).stdout, "");
+    if (from === "fresh") assert.deepEqual(readdirSync(consumer), [".git"]);
+  }
+});
+
+test("switching a copy with owned OpenCode wiring refuses --no-opencode before writing", () => {
+  const consumer = initGitRepo("copy-no-oc");
+  run("bash", [installSh, "-y", "--no-codex", consumer]);
+  const before = snapshot(consumer);
+  const result = run("bash", [installSh, "--link", "--no-opencode", "--root", linkRoot, consumer], { code: 1 });
+  assert.match(result.stderr, /--no-opencode/);
+  assert.equal(snapshot(consumer), before);
+});
+
+test("install and check require runnable host entry points and enabled OpenCode wiring", () => {
+  const consumer = initGitRepo("incomplete");
+  const args = [installSh, "--link", "--root", linkRoot, consumer];
+  run("bash", args);
+  const ocPath = join(consumer, "opencode.json");
+  const saved = readFileSync(ocPath);
+  writeFileSync(ocPath, '{"mcp":{}}');
+  const broken = run("bash", [installSh, "--check", consumer], { code: 1 });
+  assert.match(broken.stderr, /opencode\.json/);
+  writeFileSync(ocPath, saved);
+  const resync = "skills/squad/scripts/resync-installed.sh";
+  const entry = join(versionTree, resync);
+  const mode = lstatSync(entry).mode;
+  try {
+    chmodSync(entry, 0o644);
+    assert.ok(run("bash", [...args, "--check"], { code: 1 }).stderr.includes(resync));
+    const fresh = initGitRepo("incomplete-fresh");
+    const before = snapshot(fresh);
+    assert.ok(run("bash", [installSh, "--link", "--root", linkRoot, fresh], { code: 1 }).stderr.includes(resync));
+    assert.equal(snapshot(fresh), before);
+  } finally {
+    chmodSync(entry, mode);
+  }
 });

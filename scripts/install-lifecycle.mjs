@@ -332,19 +332,24 @@ class Plan {
       safePath(root, relative(root, file));
     }
     const applied = [];
+    const createdDirs = [];
+    const undo = () => {
+      for (const old of applied.reverse()) {
+        if (old.before === null) fs.rmSync(old.file, { force: true });
+        else atomicWrite(old.file, old.before, old.mode);
+      }
+      removeCreatedDirs(createdDirs);
+    };
     try {
       for (const [file, entry] of this.changes) {
         const oldMode =
           entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
         applied.push({ file, before: entry.before, mode: oldMode });
         if (entry.content === null) fs.unlinkSync(file);
-        else atomicWrite(file, entry.content, entry.mode ?? oldMode);
+        else atomicWrite(file, entry.content, entry.mode ?? oldMode, createdDirs);
       }
     } catch (error) {
-      for (const old of applied.reverse()) {
-        if (old.before === null) fs.rmSync(old.file, { force: true });
-        else atomicWrite(old.file, old.before, old.mode);
-      }
+      undo();
       throw error;
     }
     if (this.opts.action === "uninstall") {
@@ -371,10 +376,31 @@ class Plan {
         }
       }
     }
+    return undo;
   }
 }
-function atomicWrite(file, content, mode) {
-  fs.mkdirSync(dirname(file), { recursive: true });
+
+function ensureParent(file, createdDirs) {
+  const parent = dirname(file);
+  const first = fs.mkdirSync(parent, { recursive: true });
+  if (!first || !createdDirs) return;
+  const added = [];
+  for (let dir = parent; dir !== dirname(first); dir = dirname(dir)) added.push(dir);
+  createdDirs.push(...added.reverse());
+}
+
+function removeCreatedDirs(createdDirs) {
+  for (const dir of createdDirs.reverse()) {
+    try {
+      fs.rmdirSync(dir);
+    } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error;
+    }
+  }
+}
+
+function atomicWrite(file, content, mode, createdDirs) {
+  ensureParent(file, createdDirs);
   const temp = `${file}.squad-${randomUUID()}`;
   try {
     fs.writeFileSync(temp, content, { flag: "wx", mode });
@@ -695,7 +721,7 @@ async function main() {
   return copyLifecycle(opts);
 }
 
-async function copyLifecycle(opts) {
+async function copyLifecycle(opts, switching = false) {
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   // Same reason as --reentry: a separate hook process cannot discover an
@@ -1186,7 +1212,15 @@ async function copyLifecycle(opts) {
     throw new Error(
       "installation aborted before writing; repair the source runtime first",
     );
-  plan.apply();
+  const undoCopy = plan.apply();
+  if (switching) {
+    try {
+      await wakerUnit(opts, true);
+    } catch (error) {
+      undoCopy();
+      throw error;
+    }
+  }
   if (opts.action === "install" && opts.link) {
     const link = spawnSync("npm", ["link", "--silent"], {
       cwd: source,
@@ -1198,7 +1232,7 @@ async function copyLifecycle(opts) {
       );
   }
   if (opts.action === "install") healDormantRooms();
-  await wakerUnit(opts);
+  if (!switching) await wakerUnit(opts);
   console.log(
     opts.action === "install"
       ? "installed runtime workflows; start Claude, Codex or opencode inside the target repository"
@@ -1231,7 +1265,7 @@ function hostInstall(opts) {
 
 function compareSemver(a, b) {
   const parse = (value) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
       String(value).trim(),
     );
     if (!match) return null;
@@ -1294,18 +1328,49 @@ function linkedLayoutEntries(channelRoot, includeOpencode = true) {
   }));
 }
 
-/**
- * Version-independent MCP launcher wiring for linked mode (L6; #360).
- * Runs inside the consumer's merged config so a missing channel still fails
- * closed with a clear message naming the link root and host-install command.
- */
+// Embedded in both MCP configs so the floor is enforced even on hosts whose
+// launcher predates it. Paths stay in argv. Keep harness variable expansion
+// out of the embedded JavaScript, and pin one tree across a channel activation.
+async function startLinkedMcp(channelRoot, linkRoot, channel) {
+  const fs = require("node:fs");
+  const { dirname, join, resolve } = require("node:path");
+  const { pathToFileURL } = require("node:url");
+  const recovery = "install.sh --host --root " + linkRoot + " --channel " + channel;
+  let launcher;
+  let version;
+  try {
+    const tree = fs.realpathSync(channelRoot);
+    launcher = join(tree, "hooks/squad-mcp.mjs");
+    fs.accessSync(launcher, fs.constants.R_OK);
+    version = fs.readFileSync(join(tree, "VERSION"), "utf8").trim();
+  } catch {
+    throw new Error("linked channel missing at " + channelRoot + "; restore it with: " + recovery);
+  }
+  let dir = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
+  while (!fs.existsSync(join(dir, ".mcp.json")) && !fs.existsSync(join(dir, ".git"))) {
+    if (dirname(dir) === dir) throw new Error("cannot locate linked consumer metadata");
+    dir = dirname(dir);
+  }
+  const meta = JSON.parse(fs.readFileSync(join(dir, ".claude/squad-install-metadata.json"), "utf8"));
+  const cmp = compareSemver(version, meta.min_version);
+  if (meta.mode !== "linked" || meta.link_root !== linkRoot || meta.channel !== channel || cmp === null)
+    throw new Error("cannot verify linked channel " + channelRoot + " against consumer metadata in " + dir);
+  if (cmp < 0)
+    throw new Error("channel version " + version + " is older than min_version " + meta.min_version + "; update it with: " + recovery);
+  process.argv = [process.execPath, launcher];
+  await import(pathToFileURL(launcher).href);
+}
+
 function linkedMcpArgs(linkRoot, channel) {
-  const channelRoot = join(linkRoot, "squad", channel);
   return [
-    "-c",
-    'f="$1/hooks/squad-mcp.mjs"; [ -f "$f" ] && exec node "$f"; printf \'squad: linked channel missing at %s (link root %s); restore it with: install.sh --host --root %s --channel %s\\n\' "$1" "$2" "$2" "$3" >&2; exit 1',
+    "-e",
+    [
+      compareSemver.toString(),
+      startLinkedMcp.toString(),
+      'startLinkedMcp(...process.argv.slice(2)).catch(error => { console.error("squad:", error.message); process.exitCode = 1; });',
+    ].join("\n"),
     "squad-mcp",
-    channelRoot,
+    join(linkRoot, "squad", channel),
     linkRoot,
     channel,
   ];
@@ -1320,25 +1385,14 @@ function linkedHookCommand(linkRoot, channel, scriptName) {
   return `h=${shellQuote(scriptPath)}; [ -f "$h" ] && exec bash "$h"; exit 0`;
 }
 
-function isLinkedMcpServer(server, channelRoot) {
-  return (
-    object(server) &&
-    server.command === "sh" &&
-    Array.isArray(server.args) &&
-    server.args[2] === "squad-mcp" &&
-    (channelRoot === undefined || server.args[3] === channelRoot)
-  );
-}
-
-function isLinkedOpencodeServer(server, channelRoot) {
-  return (
-    object(server) &&
-    server.type === "local" &&
-    Array.isArray(server.command) &&
-    server.command[0] === "sh" &&
-    server.command[3] === "squad-mcp" &&
-    (channelRoot === undefined || server.command[4] === channelRoot)
-  );
+// Recognize the complete launcher we wrote, including the pre-floor shell
+// launcher, and only for the channel the consumer metadata identifies.
+function ownsLinkedLauncher(command, meta) {
+  if (!meta || !Array.isArray(command)) return false;
+  const args = linkedMcpArgs(meta.link_root, meta.channel);
+  if (equal(command, ["node", ...args])) return true;
+  const oldScript = 'f="$1/hooks/squad-mcp.mjs"; [ -f "$f" ] && exec node "$f"; printf \'squad: linked channel missing at %s (link root %s); restore it with: install.sh --host --root %s --channel %s\\n\' "$1" "$2" "$2" "$3" >&2; exit 1';
+  return equal(command, ["sh", "-c", oldScript, ...args.slice(2)]);
 }
 
 function isLinkedHookEntry(entry, linkRoot, channel, scriptName) {
@@ -1362,7 +1416,23 @@ function isLinkedHookEntry(entry, linkRoot, channel, scriptName) {
   );
 }
 
-function isCopyMcpServer(server) {
+function linkedServerEnv(existing = {}, persona, target, runtimeReceipt) {
+  if (!object(existing)) throw new Error("expected MCP server environment to be an object");
+  const env = { ...existing };
+  if (own(env, "SQUAD_RUNTIME")) {
+    const runtime = env.SQUAD_RUNTIME;
+    if (!equal(runtime, runtimeReceipt?.installed) &&
+        !(typeof runtime === "string" && resolve(target, runtime) === join(source, "dist/index.js"))) {
+      throw new Error("custom SQUAD_RUNTIME conflicts with the linked channel; resolve it before linking");
+    }
+    delete env.SQUAD_RUNTIME;
+  }
+  env.SQUAD_DIR ??= ".squad";
+  if (persona) env.SQUAD_PERSONA = persona;
+  return env;
+}
+
+function isCopyMcpServer(server, target) {
   return (
     object(server) &&
     server.command === "node" &&
@@ -1370,7 +1440,7 @@ function isCopyMcpServer(server) {
     server.args.length === 1 &&
     typeof server.args[0] === "string" &&
     (server.args[0] === ".claude/hooks/squad-mcp.mjs" ||
-      server.args[0].endsWith("/dist/index.js"))
+      resolve(target, server.args[0]) === join(source, "dist/index.js"))
   );
 }
 
@@ -1427,8 +1497,8 @@ function safeAncestors(root, rel) {
   return file;
 }
 
-function atomicSymlink(dst, target) {
-  fs.mkdirSync(dirname(dst), { recursive: true });
+function atomicSymlink(dst, target, createdDirs) {
+  ensureParent(dst, createdDirs);
   const temp = `${dst}.squad-${randomUUID()}`;
   try {
     fs.symlinkSync(target, temp, "dir");
@@ -1682,6 +1752,29 @@ function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
   return { path, before: original, next: content };
 }
 
+// Layout 1 promises these entry points in every linked directory. In
+// particular, older hosts also report layout 1 but lack the resync script.
+function missingLinkedPayload(channelRoot, opencode) {
+  const resync = "skills/squad/scripts/resync-installed.sh";
+  const required = [
+    "VERSION", "layout_version", "dist/index.js", "hooks/squad-mcp.mjs",
+    "hooks/squad-inbox.sh", "hooks/squad-reentry.sh", resync,
+    "skills/squad/SKILL.md", "skills/squad/instructions.md", "skills/squad/references/conventions.md",
+    ...workflows.map(name => `skills/squad/references/${name}.md`),
+    ...workflows.map(name => `commands/squad/${name}.md`),
+    ...(opencode ? workflows.map(name => `opencode/commands/squad-${name}.md`) : []),
+  ];
+  return required.filter(rel => {
+    const path = join(channelRoot, rel);
+    try {
+      fs.accessSync(path, rel === resync ? fs.constants.R_OK | fs.constants.X_OK : fs.constants.R_OK);
+      return !fs.statSync(path).isFile();
+    } catch {
+      return true;
+    }
+  });
+}
+
 /**
  * Linked install mode, consumer side (L3, L5-L8; #360): commit directory
  * symlinks into `<root>/squad/<channel>/`, write tracked L5 metadata at
@@ -1712,17 +1805,11 @@ async function linkedInstall(opts) {
   if (opts.inbox && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--inbox requires SQUAD_CLAUDE_PERSONA=<unique-name>");
 
-  // Verify the target channel exists and has top-level VERSION, layout_version,
-  // and every payload directory before touching the consumer.
+  // Check the entry points promised by this layout before touching the consumer.
   const layoutEntries = linkedLayoutEntries(channelRoot, opts.opencode);
   const versionFile = join(channelRoot, "VERSION");
   const layoutFile = join(channelRoot, "layout_version");
-  const missingHostParts = [];
-  if (!fs.existsSync(versionFile)) missingHostParts.push("VERSION");
-  if (!fs.existsSync(layoutFile)) missingHostParts.push("layout_version");
-  for (const entry of layoutEntries) {
-    if (!fs.existsSync(entry.target)) missingHostParts.push(entry.subdir);
-  }
+  const missingHostParts = missingLinkedPayload(channelRoot, opts.opencode);
   if (missingHostParts.length) {
     throw new Error(
       `linked channel "${channel}" is not installed at ${channelRoot} (link root ${linkRoot}, missing: ${missingHostParts.join(", ")}); install it with: install.sh --host --root ${linkRoot} --channel ${channel}`,
@@ -1731,8 +1818,8 @@ async function linkedInstall(opts) {
   const channelVersion = fs.readFileSync(versionFile, "utf8").trim();
   const channelLayoutText = fs.readFileSync(layoutFile, "utf8").trim();
   const channelLayout = Number(channelLayoutText);
-  if (!channelVersion)
-    throw new Error(`channel VERSION is empty: ${versionFile}`);
+  if (compareSemver(channelVersion, channelVersion) === null)
+    throw new Error(`invalid channel VERSION in ${versionFile}: ${channelVersion}`);
   if (
     !/^\d+$/.test(channelLayoutText) ||
     !Number.isInteger(channelLayout) ||
@@ -1742,6 +1829,10 @@ async function linkedInstall(opts) {
       `unsupported channel layout_version ${channelLayoutText} at ${layoutFile} (this installer supports layout_version ${LINKED_LAYOUT_VERSION})`,
     );
   }
+
+  const keepExistingMin = oldMeta?.link_root === linkRoot && oldMeta.channel === channel;
+  if (keepExistingMin && (compareSemver(channelVersion, oldMeta.min_version) ?? -1) < 0)
+    throw new Error(`channel version ${channelVersion} does not satisfy min_version ${oldMeta.min_version}`);
 
   // Preflight: pins, destination ancestry, target directory contents, and
   // any copy-mode flat files that must be removed so no mix remains.
@@ -1773,6 +1864,28 @@ async function linkedInstall(opts) {
   const oldChannelRoot = oldMeta
     ? join(oldMeta.link_root, "squad", oldMeta.channel)
     : null;
+
+  if (!opts.opencode && (copyInfo.hasCopy || oldMeta)) {
+    const ocFiles = workflows.map(name => `.opencode/commands/squad-${name}.md`);
+    const ownedFlat = ocFiles.find(rel =>
+      copyInfo.ownedHashes.has(rel) && fs.existsSync(safeAncestors(opts.target, rel)),
+    );
+    const ocLink = safeAncestors(opts.target, ".opencode/commands/squad");
+    const ocText = read(safePath(opts.target, "opencode.json"));
+    let ocServer;
+    try {
+      ocServer = JSON.parse(ocText)?.mcp?.squad;
+    } catch {
+      // A prior receipt can identify managed entries even in user-edited JSONC.
+    }
+    const ownedLink = oldMeta && fs.lstatSync(ocLink, { throwIfNoEntry: false })?.isSymbolicLink()
+      && fs.readlinkSync(ocLink) === join(oldChannelRoot, "opencode/commands");
+    if (ownedFlat || ownedLink || isCopyOpencodeServer(ocServer) ||
+        ownsLinkedLauncher(ocServer?.command, oldMeta) ||
+        copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/command"]) {
+      refusals.push("existing OpenCode installation conflicts with --no-opencode; rerun without --no-opencode to migrate it");
+    }
+  }
 
   for (const entry of layoutEntries) {
     const abs = safeAncestors(opts.target, entry.rel);
@@ -1884,24 +1997,20 @@ async function linkedInstall(opts) {
   const existingMcpSquad = mcpCfg.mcpServers?.squad;
   const mcpOwnedBySquad =
     existingMcpSquad === undefined ||
-    isLinkedMcpServer(existingMcpSquad, oldChannelRoot ?? undefined) ||
-    isLinkedMcpServer(existingMcpSquad) ||
-    isCopyMcpServer(existingMcpSquad) ||
-    Boolean(copyInfo.copyFragments?.[".mcp.json"]?.values?.["mcpServers/squad/command"]);
+    (Array.isArray(existingMcpSquad?.args) &&
+      ownsLinkedLauncher([existingMcpSquad.command, ...existingMcpSquad.args], oldMeta)) ||
+    isCopyMcpServer(existingMcpSquad, opts.target);
   let effectiveClaudePersona =
     process.env.SQUAD_CLAUDE_PERSONA ||
     existingMcpSquad?.env?.SQUAD_PERSONA ||
     undefined;
   if (mcpOwnedBySquad) {
     const desiredMcp = {
-      command: "sh",
+      ...existingMcpSquad,
+      command: "node",
       args: linkedMcpArgs(linkRoot, channel),
-      env: {
-        SQUAD_DIR: ".squad",
-        ...(effectiveClaudePersona
-          ? { SQUAD_PERSONA: effectiveClaudePersona }
-          : {}),
-      },
+      env: linkedServerEnv(existingMcpSquad?.env, effectiveClaudePersona, opts.target,
+        copyInfo.copyFragments[".mcp.json"]?.values?.["mcpServers/squad/env/SQUAD_RUNTIME"]),
     };
     if (mcpCfg.mcpServers !== undefined && !object(mcpCfg.mcpServers))
       throw new Error("expected config object at .mcp.json:mcpServers");
@@ -1954,10 +2063,8 @@ async function linkedInstall(opts) {
       const existingOcSquad = ocCfg.mcp?.squad;
       const ocOwned =
         existingOcSquad === undefined ||
-        isLinkedOpencodeServer(existingOcSquad, oldChannelRoot ?? undefined) ||
-        isLinkedOpencodeServer(existingOcSquad) ||
-        isCopyOpencodeServer(existingOcSquad) ||
-        Boolean(copyInfo.copyFragments?.["opencode.json"]?.values?.["mcp/squad/command"]);
+        (existingOcSquad?.type === "local" && ownsLinkedLauncher(existingOcSquad.command, oldMeta)) ||
+        isCopyOpencodeServer(existingOcSquad);
       if (ocOwned) {
         if (ocCfg.mcp !== undefined && !object(ocCfg.mcp))
           throw new Error("expected config object at opencode.json:mcp");
@@ -1966,16 +2073,16 @@ async function linkedInstall(opts) {
           existingOcSquad?.environment?.SQUAD_PERSONA ||
           undefined;
         const desiredOc = {
+          ...existingOcSquad,
           type: "local",
-          command: ["sh", ...linkedMcpArgs(linkRoot, channel)],
-          environment: {
-            SQUAD_DIR: ".squad",
-            ...(ocPersona ? { SQUAD_PERSONA: ocPersona } : {}),
-          },
+          command: ["node", ...linkedMcpArgs(linkRoot, channel)],
+          environment: linkedServerEnv(existingOcSquad?.environment, ocPersona, opts.target,
+            copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/environment/SQUAD_RUNTIME"]),
         };
         const nextOc = { ...ocCfg };
-        if (ocBefore === null && nextOc.$schema === undefined)
-          nextOc.$schema = "https://opencode.ai/config.json";
+        const schemaReceipt = copyInfo.copyFragments["opencode.json"]?.values?.$schema;
+        if (schemaReceipt && equal(nextOc.$schema, schemaReceipt.installed))
+          delete nextOc.$schema;
         nextOc.mcp = { ...(ocCfg.mcp ?? {}), squad: desiredOc };
         if (!equal(ocCfg, nextOc)) stageFile(ocPath, ocBefore, json(nextOc));
       } else {
@@ -2089,12 +2196,6 @@ async function linkedInstall(opts) {
   // 6. Tracked L5 metadata at .claude/squad-install-metadata.json (no version/commit, no C6 sidecar)
   const metaPath = safePath(opts.target, LINKED_METADATA_REL);
   const metaBefore = read(metaPath);
-  const keepExistingMin =
-    oldMeta &&
-    oldMeta.link_root === linkRoot &&
-    oldMeta.channel === channel &&
-    oldMeta.layout_version === channelLayout &&
-    (compareSemver(channelVersion, oldMeta.min_version) ?? -1) >= 0;
   const linkedMeta = {
     mode: "linked",
     link_root: linkRoot,
@@ -2138,6 +2239,7 @@ async function linkedInstall(opts) {
   const tempBackups = [];
   const writtenFiles = [];
   const writtenLinks = [];
+  const createdDirs = [];
   try {
     for (const item of filesToRemove) {
       fs.unlinkSync(item.abs);
@@ -2149,7 +2251,7 @@ async function linkedInstall(opts) {
       tempBackups.push({ kind: "dir", abs: item.abs, stash });
     }
     for (const item of linksToWrite) {
-      atomicSymlink(item.abs, item.target);
+      atomicSymlink(item.abs, item.target, createdDirs);
       writtenLinks.push(item);
     }
     for (const [file, entry] of fileChanges) {
@@ -2157,8 +2259,9 @@ async function linkedInstall(opts) {
         entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
       writtenFiles.push({ file, before: entry.before, mode: oldMode });
       if (entry.content === null) fs.unlinkSync(file);
-      else atomicWrite(file, entry.content, entry.mode ?? oldMode);
+      else atomicWrite(file, entry.content, entry.mode ?? oldMode, createdDirs);
     }
+    await wakerUnit(opts, true);
   } catch (error) {
     for (const old of writtenFiles.reverse()) {
       if (old.before === null) fs.rmSync(old.file, { force: true });
@@ -2168,6 +2271,7 @@ async function linkedInstall(opts) {
       if (item.before === null) fs.rmSync(item.abs, { force: true });
       else atomicSymlink(item.abs, item.before);
     }
+    removeCreatedDirs(createdDirs);
     for (const item of tempBackups.reverse()) {
       if (item.kind === "dir") fs.renameSync(item.stash, item.abs);
       else atomicWrite(item.abs, item.before, item.mode);
@@ -2178,10 +2282,23 @@ async function linkedInstall(opts) {
     if (item.kind === "dir") fs.rmSync(item.stash, { recursive: true, force: true });
   }
   for (const item of filesToRemove) pruneEmptyParents(opts.target, item.abs);
-  await wakerUnit(opts);
   console.log(
     `linked consumer to ${channelRoot} (layout_version ${channelLayout}, ${layoutEntries.length} directory links)`,
   );
+}
+
+// The linked receipt identifies the launcher. Only its managed fields may
+// be removed; the user can extend either server and its environment.
+function removeLinkedServer(servers, envKey, launcherKeys) {
+  const server = servers.squad;
+  for (const key of launcherKeys) delete server[key];
+  const env = server[envKey];
+  if (object(env)) {
+    if (env.SQUAD_DIR === ".squad") delete env.SQUAD_DIR;
+    delete env.SQUAD_PERSONA;
+    if (Object.keys(env).length === 0) delete server[envKey];
+  }
+  if (Object.keys(server).length === 0) delete servers.squad;
 }
 
 /**
@@ -2225,10 +2342,10 @@ function planLinkedUninstall(target, oldMeta) {
     const mcpCfg = parseJson(mcpBefore, mcpPath);
     const squad = mcpCfg.mcpServers?.squad;
     if (squad !== undefined) {
-      if (isLinkedMcpServer(squad, oldChannelRoot)) {
+      if (Array.isArray(squad?.args) && ownsLinkedLauncher([squad.command, ...squad.args], oldMeta)) {
         if (typeof squad.env?.SQUAD_PERSONA === "string")
           preserved.claudePersona = squad.env.SQUAD_PERSONA;
-        delete mcpCfg.mcpServers.squad;
+        removeLinkedServer(mcpCfg.mcpServers, "env", ["command", "args"]);
         if (Object.keys(mcpCfg.mcpServers).length === 0)
           delete mcpCfg.mcpServers;
         fileChanges.set(mcpPath, {
@@ -2253,18 +2370,11 @@ function planLinkedUninstall(target, oldMeta) {
     }
     if (ocCfg && ocCfg.mcp?.squad !== undefined) {
       const squad = ocCfg.mcp.squad;
-      if (isLinkedOpencodeServer(squad, oldChannelRoot)) {
+      if (squad?.type === "local" && ownsLinkedLauncher(squad.command, oldMeta)) {
         if (typeof squad.environment?.SQUAD_PERSONA === "string")
           preserved.opencodePersona = squad.environment.SQUAD_PERSONA;
-        delete ocCfg.mcp.squad;
+        removeLinkedServer(ocCfg.mcp, "environment", ["type", "command"]);
         if (Object.keys(ocCfg.mcp).length === 0) delete ocCfg.mcp;
-        const remainingKeys = Object.keys(ocCfg);
-        if (
-          remainingKeys.length === 1 &&
-          remainingKeys[0] === "$schema" &&
-          ocCfg.$schema === "https://opencode.ai/config.json"
-        )
-          delete ocCfg.$schema;
         fileChanges.set(ocPath, {
           before: ocBefore,
           content: Object.keys(ocCfg).length === 0 ? null : json(ocCfg),
@@ -2415,9 +2525,10 @@ function linkedCheck(opts, meta, overrides = {}) {
 
   const versionFile = join(channelRoot, "VERSION");
   const layoutFile = join(channelRoot, "layout_version");
-  if (!fs.existsSync(versionFile) || !fs.existsSync(layoutFile)) {
+  const missing = missingLinkedPayload(channelRoot, opts.opencode);
+  if (missing.length) {
     problems.push(
-      `linked channel missing at ${channelRoot} (link root ${linkRoot}); restore with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+      `linked channel incomplete at ${channelRoot} (missing or unusable: ${missing.join(", ")}); restore with: install.sh --host --root ${linkRoot} --channel ${channel}`,
     );
   } else {
     const channelVersion = fs.readFileSync(versionFile, "utf8").trim();
@@ -2427,7 +2538,8 @@ function linkedCheck(opts, meta, overrides = {}) {
         `layout_version mismatch: consumer ${meta.layout_version}, channel ${channelLayout}`,
       );
     const cmp = compareSemver(channelVersion, meta.min_version);
-    if (cmp !== null && cmp < 0)
+    if (cmp === null) problems.push(`invalid version: channel ${channelVersion}, min_version ${meta.min_version}`);
+    else if (cmp < 0)
       problems.push(
         `channel version ${channelVersion} is older than min_version ${meta.min_version}`,
       );
@@ -2446,8 +2558,16 @@ function linkedCheck(opts, meta, overrides = {}) {
 
   const mcpBefore = read(join(opts.target, ".mcp.json"));
   const mcpSquad = mcpBefore ? parseJson(mcpBefore, ".mcp.json").mcpServers?.squad : null;
-  if (!isLinkedMcpServer(mcpSquad, channelRoot))
+  const args = linkedMcpArgs(linkRoot, channel);
+  if (mcpSquad?.command !== "node" || !equal(mcpSquad.args, args) || mcpSquad.env?.SQUAD_RUNTIME)
     problems.push(`.mcp.json does not wire linked channel ${channelRoot}`);
+
+  if (opts.opencode) {
+    const ocText = read(safePath(opts.target, "opencode.json"));
+    const server = parseJson(ocText, "opencode.json").mcp?.squad;
+    if (server?.type !== "local" || !equal(server.command, ["node", ...args]) || server.environment?.SQUAD_RUNTIME)
+      problems.push(`opencode.json does not wire linked channel ${channelRoot}`);
+  }
 
   if (problems.length) {
     for (const p of problems) console.error(p);
@@ -2537,8 +2657,6 @@ async function switchLinkedToCopy(opts, oldMeta) {
       if (entry.content === null) fs.unlinkSync(file);
       else atomicWrite(file, entry.content, oldMode);
     }
-    for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
-
     // Carry forward consumer persona and opt-in hook selections across the mode switch.
     if (!process.env.SQUAD_CLAUDE_PERSONA && removal.preserved.claudePersona)
       process.env.SQUAD_CLAUDE_PERSONA = removal.preserved.claudePersona;
@@ -2549,7 +2667,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
       reentry: opts.reentry || removal.preserved.reentry,
       inbox: opts.inbox || removal.preserved.inbox,
     };
-    await copyLifecycle(copyOpts);
+    await copyLifecycle(copyOpts, true);
   } catch (error) {
     restore();
     throw error;
@@ -2569,7 +2687,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
  * launcher -- and follows the target repo's room. SQUAD_WAKER_NO_SERVICE=1
  * writes/removes the unit file but skips launchctl/systemctl (tests).
  */
-async function wakerUnit(opts) {
+async function wakerUnit(opts, transactional = false) {
   const removing = opts.action === "uninstall" || opts.waker === false;
   if (!removing && opts.waker !== true) return;
   const unit = await import(join(source, "dist/waker-unit.js"));
@@ -2586,16 +2704,36 @@ async function wakerUnit(opts) {
     return;
   }
   const squadDir = join(opts.target, ".squad");
-  const r = unit.installWakerUnit(
-    {
-      node: process.execPath,
-      entry: join(source, "dist/index.js"),
-      squadDir,
-      intervalSeconds: unit.DEFAULT_UNIT_INTERVAL_SECONDS,
-      logPath: join(squadDir, "waker", "waker.log"),
-    },
-    deps,
-  );
+  const spec = {
+    node: process.execPath,
+    entry: join(source, "dist/index.js"),
+    squadDir,
+    intervalSeconds: unit.DEFAULT_UNIT_INTERVAL_SECONDS,
+    logPath: join(squadDir, "waker", "waker.log"),
+  };
+  const dirs = [];
+  const path = unit.wakerUnitPath(platform, deps.home);
+  let previous;
+  let r;
+  try {
+    if (transactional) {
+      previous = read(path);
+      ensureParent(path, dirs);
+      ensureParent(spec.logPath, dirs);
+    }
+    r = unit.installWakerUnit(spec, deps);
+    if (transactional && r.error) throw new Error(`waker: ${r.error}`);
+  } catch (error) {
+    if (transactional) {
+      // A service manager can reject the unit after the file was written.
+      if (previous !== undefined && read(path) !== previous) {
+        if (previous === null) unit.uninstallWakerUnit(deps);
+        else atomicWrite(path, previous, fs.statSync(path).mode & 0o777);
+      }
+      removeCreatedDirs(dirs);
+    }
+    throw error;
+  }
   console.log(`waker unit ${r.action}: ${r.path}`);
   if (r.error) {
     console.error(`waker: ${r.error}`);

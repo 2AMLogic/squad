@@ -51,7 +51,7 @@ export function configuredEntries(
       const runtime = server?.env?.SQUAD_RUNTIME;
       const launcher = server?.args?.[0];
       const linkedChannel =
-        server?.command === "sh" &&
+        (server?.command === "node" || server?.command === "sh") &&
         Array.isArray(server.args) &&
         server.args[2] === "squad-mcp" &&
         typeof server.args[3] === "string"
