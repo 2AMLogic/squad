@@ -26,6 +26,7 @@ const versions = join(tool, "versions");
 const tree = join(versions, version);
 const other = "9.9.9"; // a second "release" to switch channels to
 const env = { ...process.env, HOME: join(scratch, "home") };
+delete env.CODEX_HOME;
 delete env.SQUAD_SOURCE;
 mkdirSync(env.HOME, { recursive: true });
 mkdirSync(root);
@@ -120,6 +121,47 @@ test("re-running the same version reports unchanged and touches nothing under th
   assert.equal(spawnSync("find", [root, "-newer", marker], { encoding: "utf8" }).stdout, "");
   assert.equal(snapshot(root), before);
 });
+
+for (const different of [false, true]) {
+  test(`competing host installs verify the ${different ? "different" : "identical"} published tree`, () => {
+    const raceRoot = mkdtempSync(join(scratch, "race-"));
+    const raceTool = join(raceRoot, "squad");
+    const bin = mkdtempSync(join(scratch, "bin-"));
+    const winnerLog = join(bin, "winner.log");
+    // Run the other installer after the first has seen an absent destination
+    // and before it publishes. This forces the race without a timing window.
+    writeFileSync(join(bin, "mv"), `#!/usr/bin/env bash
+set -eu
+export PATH="$ORIGINAL_PATH"
+if [[ "$1" == */stage ]]; then
+  bash "$INSTALL" -y --host --root "$RACE_ROOT" > "$WINNER_LOG"
+  if [[ "$DIFFERENT" == true ]]; then echo other-build > "$1/COMMIT"; fi
+fi
+exec mv "$@"
+`, { mode: 0o755 });
+    const result = spawnSync("bash", [resolve("install.sh"), "-y", "--host", "--root", raceRoot], {
+      cwd: scratch,
+      encoding: "utf8",
+      env: {
+        ...env,
+        PATH: `${bin}:${env.PATH}`,
+        ORIGINAL_PATH: env.PATH,
+        INSTALL: resolve("install.sh"),
+        RACE_ROOT: raceRoot,
+        WINNER_LOG: winnerLog,
+        DIFFERENT: String(different),
+      },
+    });
+    assert.equal(result.status, different ? 1 : 0, result.stderr + result.stdout);
+    assert.match(readFileSync(winnerLog, "utf8"), / installed at /);
+    if (different) assert.match(result.stderr, /different content[\s\S]*COMMIT/);
+    else assert.match(result.stdout, / unchanged at /);
+    assert.deepEqual(readdirSync(raceTool), ["versions"]);
+    assert.deepEqual(readdirSync(join(raceTool, "versions")), [version]);
+    assert.deepEqual(readdirSync(join(raceTool, "versions", version)).sort(), readdirSync(tree).sort());
+    assert.match(install(["--host", "--root", raceRoot]), / unchanged at /);
+  });
+}
 
 test("a tree that differs is refused and never rewritten in place", () => {
   const file = join(tree, "VERSION");

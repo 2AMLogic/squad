@@ -204,7 +204,24 @@ find "$stage/node_modules" -type d -name .bin -prune -exec rm -rf -- {} +
 chmod +x "$stage/dist/index.js" "$stage/install.sh" "$stage/uninstall.sh"
 printf '%s\n' "$LAYOUT_VERSION" >"$stage/layout_version"
 
-if [ -e "$TREE" ]; then
+if [ ! -e "$TREE" ]; then
+  # Bring the complete stage onto the destination filesystem before publishing.
+  placed="$(mktemp -d "$TOOL/.stage-$VERSION-XXXXXXXX")"
+  mv "$stage" "$placed/"
+  stage="$placed/stage"
+  # rename(2) never descends into its destination. If another installer has
+  # already published its nonempty tree, our stage survives for verification.
+  node -e '
+    const { renameSync } = require("node:fs");
+    try {
+      renameSync(process.argv[1], process.argv[2]);
+    } catch (error) {
+      if (error.code !== "EEXIST" && error.code !== "ENOTEMPTY") throw error;
+    }
+  ' "$stage" "$TREE"
+fi
+
+if [ -d "$stage" ]; then
   # A version tree is immutable: a session may be executing from it.
   if ! differences="$(diff -rq "$stage" "$TREE")"; then
     fail "$TREE already exists with different content; a version tree is immutable, so bump VERSION to install a changed build
@@ -212,12 +229,6 @@ $differences"
   fi
   echo "squad $VERSION unchanged at $TREE"
 else
-  # Built in scratch so an unchanged tree is never touched; renamed into place
-  # on the link root's own filesystem so it appears whole or not at all.
-  placed="$TOOL/.stage-$VERSION-$$"
-  mv "$stage" "$placed"
-  mv "$placed" "$TREE"
-  placed=""
   echo "squad $VERSION installed at $TREE"
 fi
 if [ -n "$CHANNEL" ]; then
