@@ -1117,3 +1117,165 @@ test("a consumer destination inside the shared host tree is rejected before writ
   assert.match(fromChannel.stderr, /shared Squad host tree/);
   assert.equal(layout(linkRoot), before);
 });
+
+test("a channel template upgrade recognizes installed instruction blocks and preserves edits", () => {
+  const next = "9.8.7";
+  const tree = join(versionsRoot, next);
+  cpSync(versionTree, tree, { recursive: true, verbatimSymlinks: true });
+  writeFileSync(join(tree, "VERSION"), next + "\n");
+  const instructions = join(tree, "skills/squad/instructions.md");
+  const original = readFileSync(instructions, "utf8");
+  writeFileSync(instructions, original + "\nUpdated channel instructions.\n");
+  const operations = ["refresh", "switch", "uninstall", "legacy", "edited"];
+  const consumers = new Map();
+  for (const operation of operations) {
+    const target = initGitRepo("upgraded-template-" + operation);
+    for (const file of ["AGENTS.md", "CLAUDE.md"]) writeFileSync(join(target, file), "Project rules.\n");
+    run("bash", [installSh, "--link", "--root", linkRoot, target]);
+    consumers.set(operation, target);
+  }
+  // Reproduce a consumer written by the installer before block digests.
+  for (const file of ["AGENTS.md", "CLAUDE.md"]) {
+    writeFileSync(join(consumers.get("legacy"), file), "Project rules.\n<!-- BEGIN SQUAD -->\n" + original.trimEnd() + "\n<!-- END SQUAD -->\n");
+    const path = join(consumers.get("edited"), file);
+    writeFileSync(path, readFileSync(path, "utf8").replace("## Squad", "## Local Squad"));
+  }
+  try {
+    run("bash", [installSh, "--host", "--root", linkRoot, "--channel", "stable", "--activate", next]);
+    const install = join(stableChannel, "install.sh");
+    const uninstall = join(stableChannel, "uninstall.sh");
+    for (const [operation, target] of consumers) {
+      const link = [install, "--link", "--root", linkRoot, target];
+      const copy = [install, "--no-codex", target];
+      const remove = [uninstall, target];
+      if (operation === "edited") {
+        const before = snapshot(target);
+        for (const args of [link, copy, remove]) {
+          const result = run("bash", args, { code: 1 });
+          assert.match(result.stdout + result.stderr, /modified.*block/);
+          assert.equal(snapshot(target), before);
+        }
+        continue;
+      }
+      if (operation === "refresh") {
+        const stale = run("bash", [...link, "--check"], { code: 1 });
+        assert.match(stale.stderr, /AGENTS\.md/);
+      }
+      run("bash", operation === "switch" ? copy : operation === "uninstall" ? remove : link);
+      for (const file of ["AGENTS.md", "CLAUDE.md"]) {
+        const text = readFileSync(join(target, file), "utf8");
+        if (operation === "uninstall") assert.equal(text, "Project rules.\n");
+        else {
+          assert.ok(text.startsWith("Project rules.\n"));
+          assert.match(text, /Updated channel instructions/);
+        }
+      }
+      if (operation === "refresh") run("bash", [...link, "--check"]);
+    }
+  } finally {
+    run("bash", [installSh, "--host", "--root", linkRoot, "--channel", "stable", "--activate", version]);
+    rmSync(tree, { recursive: true });
+  }
+});
+
+test("a four-link lifecycle leaves consumer-owned OpenCode files in place and checks their dependencies", () => {
+  for (const [operation, fixture] of [
+    ["switch", "ancestor"], ["uninstall", "directory"], ["uninstall", "matching-link"],
+  ]) {
+    const target = initGitRepo(`optional-opencode-${operation}-${fixture}`);
+    const external = join(scratch, "opencode-files-" + fixture);
+    mkdirSync(join(external, "commands/squad"), { recursive: true });
+    const leaf = join(target, ".opencode/commands/squad");
+    if (fixture === "ancestor") symlinkSync(external, join(target, ".opencode"), "dir");
+    else if (fixture === "directory") {
+      mkdirSync(leaf, { recursive: true });
+      writeFileSync(join(leaf, "mine.md"), "My command.\n");
+    } else {
+      mkdirSync(join(target, ".opencode/commands"), { recursive: true });
+      symlinkSync(join(stableChannel, "opencode/commands"), leaf);
+    }
+    const configs = ["opencode.json", "opencode.jsonc"];
+    for (const file of configs) {
+      writeFileSync(join(external, file), "{}\n");
+      symlinkSync(join(external, file), join(target, file));
+    }
+    const link = [installSh, "--link", "--no-opencode", "--root", linkRoot, target];
+    run("bash", link);
+    const receipt = join(target, ".claude/squad-install-metadata.json");
+    // Older four-link installs recorded only the five common metadata fields.
+    if (fixture !== "matching-link") {
+      const legacy = JSON.parse(readFileSync(receipt, "utf8"));
+      delete legacy.opencode;
+      writeFileSync(receipt, JSON.stringify(legacy));
+      run("bash", link);
+    }
+    assert.equal(JSON.parse(readFileSync(receipt, "utf8")).opencode, false);
+    const before = snapshot(target);
+    run("bash", link);
+    run("bash", [installSh, "--check", target]);
+    assert.equal(snapshot(target), before);
+    const args = operation === "switch" ? [installSh, "--no-codex", "--no-opencode", target] : [uninstallSh, target];
+    for (const file of configs) {
+      writeFileSync(join(external, file), JSON.stringify({
+        mcp: { demo: { type: "local", command: ["node", ".claude/hooks/squad/squad-mcp.mjs"] } },
+      }));
+      const result = run("bash", args, { code: 1 });
+      assert.ok(result.stderr.includes(file + ":mcp/demo still uses"), result.stderr);
+      assert.equal(snapshot(target), before);
+      writeFileSync(join(external, file), "");
+    }
+    const kept = snapshot(external);
+    run("bash", args);
+    assert.equal(snapshot(external), kept);
+    for (const file of configs) assert.equal(readlinkSync(join(target, file)), join(external, file));
+    if (fixture === "ancestor") assert.equal(readlinkSync(join(target, ".opencode")), external);
+    if (fixture === "directory") assert.equal(readFileSync(join(leaf, "mine.md"), "utf8"), "My command.\n");
+    if (fixture === "matching-link") assert.equal(readlinkSync(leaf), join(stableChannel, "opencode/commands"));
+    assert.equal(existsSync(join(target, ".claude/squad-install-metadata.json")), false);
+  }
+});
+
+test("independent channel readers survive linked removal and switching to copy", () => {
+  for (const operation of ["switch", "uninstall"]) {
+    const target = initGitRepo("shared-channel-reader-" + operation);
+    run("bash", [installSh, "--link", "--root", linkRoot, target]);
+    const command = ["sh", "-c", 'cat "$TOOL_HOME/VERSION"'];
+    const env = { TOOL_HOME: stableChannel };
+    for (const [file, table, server] of [
+      [".mcp.json", "mcpServers", { command: command[0], args: command.slice(1), env }],
+      ["opencode.json", "mcp", { type: "local", command, environment: env }],
+    ]) {
+      const path = join(target, file);
+      const cfg = JSON.parse(readFileSync(path, "utf8"));
+      cfg[table].reader = server;
+      writeFileSync(path, JSON.stringify(cfg));
+    }
+    const settingsPath = join(target, ".claude/settings.local.json");
+    const settings = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command",
+      command: "cd " + quotedPath(stableChannel) + " && cat VERSION",
+    }] }] } });
+    writeFileSync(settingsPath, settings);
+    run("bash", operation === "switch" ? [installSh, "--no-codex", target] : [uninstallSh, target]);
+    for (const [file, table] of [[".mcp.json", "mcpServers"], ["opencode.json", "mcp"]]) {
+      const reader = JSON.parse(readFileSync(join(target, file), "utf8"))[table].reader;
+      const argv = Array.isArray(reader.command) ? reader.command : [reader.command, ...reader.args];
+      assert.deepEqual(argv, command);
+      const output = run(argv[0], argv.slice(1), { env: { ...baseEnv, ...(reader.env ?? reader.environment) } });
+      assert.equal(output.stdout.trim(), version);
+    }
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
+  }
+});
+
+test("linked-to-copy preview reports the same copy payload conflict without touching the consumer", () => {
+  const target = initGitRepo("preview-copy-conflict");
+  run("bash", [installSh, "--link", "--root", linkRoot, target]);
+  const file = join(target, ".claude/hooks/squad-mcp.mjs");
+  writeFileSync(file, "// consumer owned\n");
+  const before = layout(target);
+  for (const extra of [["--dry-run"], []]) {
+    const result = run("bash", [installSh, "--no-codex", ...extra, target], { code: 1 });
+    assert.ok(result.stdout.includes(file + " differs"), result.stdout);
+    assert.equal(layout(target), before);
+  }
+});

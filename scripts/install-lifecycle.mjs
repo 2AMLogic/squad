@@ -230,7 +230,7 @@ uninstall never heal.`);
 
 // Do not follow destination symlinks, including ancestor directories. Resolve
 // macOS's /var -> /private/var through the caller's canonical target root only.
-function safePath(root, rel) {
+function safePath(root, rel, removedLinks) {
   if (
     typeof rel !== "string" ||
     !rel ||
@@ -244,6 +244,7 @@ function safePath(root, rel) {
   let current = root;
   for (const part of rel.split("/")) {
     current = join(current, part);
+    if (removedLinks?.has(current)) break;
     let stat;
     try {
       stat = fs.lstatSync(current);
@@ -297,12 +298,25 @@ function parseJson(text, file) {
 }
 
 class Plan {
-  constructor(opts) {
+  constructor(opts, removal) {
+    this.removal = removal;
+    this.removedLinks = removal && new Set(removal.linksToUnlink.map(link => link.abs));
     this.opts = opts;
     this.changes = new Map();
     this.messages = [];
     this.conflicts = [];
     this.attention = [];
+  }
+  // Plan the copy against the consumer as it will look after linked removal.
+  // apply() still validates each real destination before making any copy writes.
+  path(root, rel) {
+    return safePath(root, rel, this.removedLinks);
+  }
+  read(file) {
+    if (this.removal?.fileChanges.has(file)) return this.removal.fileChanges.get(file).content;
+    if (this.removal?.linksToUnlink.some(link => file === link.abs || file.startsWith(link.abs + sep)))
+      return null;
+    return read(file);
   }
   note(message) {
     this.messages.push(message);
@@ -312,7 +326,7 @@ class Plan {
     this.note(`preserved: ${message}`);
   }
   change(file, content, mode) {
-    const before = read(file);
+    const before = this.read(file);
     const modeChanged =
       before !== null &&
       content !== null &&
@@ -437,8 +451,8 @@ class Scope {
     this.root = root;
     this.receiptRel = receiptRel;
     this.allowed = allowed;
-    const file = safePath(root, receiptRel),
-      text = read(file);
+    const file = plan.path(root, receiptRel),
+      text = plan.read(file);
     this.old = parseJson(text, file);
     if (text !== null && this.old.layout_version !== 2) {
       if (
@@ -466,7 +480,7 @@ class Scope {
         if (!allowed.has(rel) || !validDigest(value))
           throw new Error(`invalid artifact in receipt: ${rel}`);
         if (skipped.has(rel)) delete this.old.files[rel];
-        else safePath(root, rel);
+        else plan.path(root, rel);
       }
     }
     this.next = {
@@ -480,8 +494,8 @@ class Scope {
   file(rel, desired, mode) {
     if (!this.allowed.has(rel))
       throw new Error(`unrecognized artifact: ${rel}`);
-    const path = safePath(this.root, rel),
-      current = read(path),
+    const path = this.plan.path(this.root, rel),
+      current = this.plan.read(path),
       prior = this.old.files?.[rel];
     const removing = this.plan.opts.action === "uninstall";
     if (removing) desired = null;
@@ -502,8 +516,8 @@ class Scope {
     if (!removing) this.next.files[rel] = hash(desired);
   }
   block(rel, begin, end, body, alternateBodies = []) {
-    const path = safePath(this.root, rel),
-      original = read(path),
+    const path = this.plan.path(this.root, rel),
+      original = this.plan.read(path),
       current = original ?? "";
     const starts = [...current.matchAll(new RegExp(escapeRe(begin), "g"))],
       ends = [...current.matchAll(new RegExp(escapeRe(end), "g"))];
@@ -574,8 +588,8 @@ class Scope {
     equivalent = [],
     adopt = [],
   ) {
-    const path = safePath(this.root, rel),
-      text = read(path),
+    const path = this.plan.path(this.root, rel),
+      text = this.plan.read(path),
       cfg = parseJson(text, path),
       prior = this.old.fragments?.[rel];
     if (
@@ -703,7 +717,7 @@ class Scope {
   }
   finish(version, commit) {
     const removing = this.plan.opts.action === "uninstall";
-    const path = safePath(this.root, this.receiptRel);
+    const path = this.plan.path(this.root, this.receiptRel);
     if (removing) {
       if (this.old.layout_version === 2)
         this.plan.change(
@@ -742,7 +756,7 @@ async function main() {
   return copyLifecycle(opts);
 }
 
-async function copyLifecycle(opts, linkedMeta = null) {
+async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   // Same reason as --reentry: a separate hook process cannot discover an
@@ -776,7 +790,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
       );
     }
   }
-  const plan = new Plan(opts);
+  const plan = new Plan(opts, removal);
   const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
   if (!version) throw new Error("VERSION is empty");
   // A release dir has no .git; release-install.sh records the commit in COMMIT.
@@ -874,7 +888,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
   // A cloned consumer has tracked artifact hashes but no machine-local config
   // receipt. Recover only file ownership; never infer config ownership.
   if (!scope.old.layout_version && opts.action === "install") {
-    const tracked = read(safePath(opts.target, metaPaths[0]));
+    const tracked = plan.read(plan.path(opts.target, metaPaths[0]));
     if (tracked) {
       const metadata = parseJson(tracked, metaPaths[0]);
       if (
@@ -889,7 +903,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
           if (!skipped.has(rel)) scope.old.files[rel] = digest;
         }
         for (const rel of selectedMetaPaths) {
-          const copy = read(safePath(opts.target, rel));
+          const copy = plan.read(plan.path(opts.target, rel));
           if (copy === tracked) scope.old.files[rel] = hash(copy);
         }
         plan.note(
@@ -943,7 +957,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
     fields["mcpServers/squad/env/SQUAD_PERSONA"] =
       process.env.SQUAD_CLAUDE_PERSONA || oldPin;
   const beforeMcp = parseJson(
-    read(safePath(opts.target, ".mcp.json")),
+    plan.read(plan.path(opts.target, ".mcp.json")),
     ".mcp.json",
   );
   const previousLauncher = scope.old.fragments?.[".mcp.json"]?.values;
@@ -1167,8 +1181,8 @@ async function copyLifecycle(opts, linkedMeta = null) {
   };
   for (const rel of selectedMetaPaths) {
     // v1 metadata is recognized, but does not confer ownership on payloads.
-    const file = safePath(opts.target, rel),
-      existing = read(file);
+    const file = plan.path(opts.target, rel),
+      existing = plan.read(file);
     if (!scope.old.files?.[rel] && existing && opts.action === "install") {
       const old = parseJson(existing, file);
       if (
@@ -1223,6 +1237,8 @@ async function copyLifecycle(opts, linkedMeta = null) {
     return;
   }
   if (opts.dry) {
+    if (removal && !plan.conflicts.length && !plan.attention.length)
+      console.log("dry-run: would switch consumer from linked mode to copy mode");
     console.log("dry-run: no files changed");
     process.exitCode = plan.conflicts.length || plan.attention.length ? 1 : 0;
     return;
@@ -1235,6 +1251,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
     throw new Error(
       "installation aborted before writing; repair the source runtime first",
     );
+  applyRemoval?.();
   const undoCopy = plan.apply();
   if (linkedMeta) {
     try {
@@ -1348,6 +1365,17 @@ function linkedLayoutEntries(channelRoot, includeOpencode = true) {
     ...entry,
     target: join(channelRoot, entry.subdir),
   }));
+}
+
+// The four-link layout grants no ownership under .opencode. An optional
+// link belongs to this install only if its parents are local directories.
+function ownsOpenCodeLink(root, channelRoot) {
+  const commands = join(root, ".opencode/commands");
+  if (!fs.lstatSync(dirname(commands), { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(commands, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const link = join(commands, "squad");
+  return fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() &&
+    fs.readlinkSync(link) === join(channelRoot, "opencode/commands");
 }
 
 // Embedded in both MCP configs so the floor is enforced even on hosts whose
@@ -1498,11 +1526,18 @@ function parseOpencodeConfig(text, file) {
   }
 }
 
+function readOpenCodeFile(file) {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`cannot verify OpenCode config: ${file} is not a regular file`);
+  return read(file);
+}
+
 // Check the configuration that will survive the plan. This includes local
 // hooks and JSONC, which neither writer edits. A migrated command is already
 // gone from its specific file and event, so it needs no ownership exemption.
-function referenceConflicts(target, fileChanges, { files, directories, oldChannelRoot }) {
-  if (!files.length && !directories.length && !oldChannelRoot) return [];
+function referenceConflicts(target, fileChanges, { files, directories }) {
+  if (!files.length && !directories.length) return [];
   const conflicts = [];
   function plannedText(rel) {
     const file = safePath(target, rel);
@@ -1521,7 +1556,6 @@ function referenceConflicts(target, fileChanges, { files, directories, oldChanne
     for (const candidate of [value, ...words.map(unquote)]) {
       const expanded = candidate.replace(/\$\{(?:CLAUDE_PROJECT_DIR|PWD)\}|\$(?:CLAUDE_PROJECT_DIR|PWD)\b/g, () => target);
       const absolute = resolve(target, expanded);
-      if (absolute === oldChannelRoot) return oldChannelRoot;
       const hit = removedFiles.get(absolute) ??
         removedDirs.find(({ abs }) => absolute === abs || absolute.startsWith(abs + sep))?.rel;
       if (hit) return hit;
@@ -1540,8 +1574,11 @@ function referenceConflicts(target, fileChanges, { files, directories, oldChanne
     ]);
   }
   for (const name of ["opencode.json", "opencode.jsonc"]) {
-    const text = plannedText(name);
-    if (text === null) continue;
+    // OpenCode can load a consumer-owned symlink. Inspect the effective config
+    // read-only even when no OpenCode integration was installed.
+    const file = join(target, name);
+    const text = fileChanges.has(file) ? fileChanges.get(file).content : readOpenCodeFile(file);
+    if (!text?.trim()) continue;
     const cfg = parseOpencodeConfig(text, name);
     for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
       if (!object(server)) continue;
@@ -1639,7 +1676,8 @@ function readLinkedMetadata(root) {
     !VALID_CHANNEL_RE.test(parsed.channel) ||
     !Number.isInteger(parsed.layout_version) ||
     typeof parsed.min_version !== "string" ||
-    !parsed.min_version.trim()
+    !parsed.min_version.trim() ||
+    (own(parsed, "opencode") && typeof parsed.opencode !== "boolean")
   )
     throw new Error(`malformed linked metadata at ${file}`);
   return parsed;
@@ -1820,13 +1858,16 @@ function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
   const existing = starts.length
     ? current.slice(starts[0].index, ends[0].index + end.length)
     : null;
-  const desired = desiredBody
-    ? `${begin}\n${desiredBody.trimEnd()}\n${end}`
-    : null;
+  // Carry the installed body digest inside each block so it survives channel
+  // upgrades and host pruning without a machine-local receipt.
+  const body = desiredBody?.trimEnd();
+  const desired = removing ? null : `${begin}\n<!-- squad:sha256=${hash(body)} -->\n${body}\n${end}`;
+  const stamped = existing?.match(/^<!-- BEGIN SQUAD -->\n<!-- squad:sha256=([a-f0-9]{64}) -->\n([\s\S]*)\n<!-- END SQUAD -->$/);
   const recognized =
     existing !== null &&
     (existing === desired ||
       knownWrapped.has(existing) ||
+      (stamped && hash(stamped[2]) === stamped[1]) ||
       legacy.blocks.includes(hash(existing)));
   if (existing !== null && !recognized) {
     return {
@@ -1847,7 +1888,7 @@ function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
         (current && !current.endsWith("\n") ? "\n" : "") +
         desired +
         "\n"
-      : current.replace(existing, desired);
+      : current.replace(existing, () => desired);
   return { path, before: original, next: content };
 }
 
@@ -1980,23 +2021,14 @@ async function linkedInstall(opts) {
     : null;
 
   if (!opts.opencode && (copyInfo.hasCopy || oldMeta)) {
-    const ocFiles = workflows.map(name => `.opencode/commands/squad-${name}.md`);
-    const ownedFlat = ocFiles.find(rel =>
-      copyInfo.ownedHashes.has(rel) && fs.existsSync(safeAncestors(opts.target, rel)),
-    );
-    const ocLink = safeAncestors(opts.target, ".opencode/commands/squad");
-    const ocText = read(safePath(opts.target, "opencode.json"));
-    let ocServer;
-    try {
-      ocServer = JSON.parse(ocText)?.mcp?.squad;
-    } catch {
-      // A prior receipt can identify managed entries even in user-edited JSONC.
-    }
-    const ownedLink = oldMeta && fs.lstatSync(ocLink, { throwIfNoEntry: false })?.isSymbolicLink()
-      && fs.readlinkSync(ocLink) === join(oldChannelRoot, "opencode/commands");
-    if (ownedFlat || ownedLink || isCopyOpencodeServer(ocServer) ||
-        ownsLinkedLauncher(ocServer?.command, oldMeta) ||
-        copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/command"]) {
+    const ownedLink = oldMeta && oldMeta.opencode !== false && ownsOpenCodeLink(opts.target, oldChannelRoot);
+    // Only a copy receipt can own the flat commands. A linked install with
+    // OpenCode omitted never owned the consumer's .opencode directory.
+    const ownedFlat = copyInfo.hasCopy && workflows.some(name => {
+      const rel = `.opencode/commands/squad-${name}.md`;
+      return copyInfo.ownedHashes.has(rel) && fs.existsSync(safeAncestors(opts.target, rel));
+    });
+    if (ownedFlat || ownedLink || copyInfo.copyFragments["opencode.json"]?.values?.["mcp/squad/command"]) {
       refusals.push("existing OpenCode installation conflicts with --no-opencode; rerun without --no-opencode to migrate it");
     }
   }
@@ -2258,9 +2290,10 @@ async function linkedInstall(opts) {
     stageFile(settingsPath, settingsBefore, nextSettings);
 
   refusals.push(...referenceConflicts(opts.target, fileChanges, {
-    files: [...obsoleteCopyFiles, ...filesToRemove.map(item => item.rel)],
+    // A bootstrap pinned to the old channel cannot use the retargeted receipt.
+    files: [...obsoleteCopyFiles, ...filesToRemove.map(item => item.rel),
+      ...(oldMeta && oldChannelRoot !== channelRoot ? [LINKED_METADATA_REL] : [])],
     directories: [],
-    oldChannelRoot: oldChannelRoot !== channelRoot ? oldChannelRoot : null,
   }));
 
   // 4. CLAUDE.md and AGENTS.md
@@ -2301,6 +2334,7 @@ async function linkedInstall(opts) {
     channel,
     layout_version: channelLayout,
     min_version: keepExistingMin ? oldMeta.min_version : channelVersion,
+    ...(!opts.opencode && { opencode: false }),
   };
   stageFile(metaPath, metaBefore, json(linkedMeta));
 
@@ -2433,7 +2467,8 @@ function planLinkedUninstall(opts, oldMeta) {
     inbox: false,
   };
 
-  for (const entry of linkedLayoutEntries(oldChannelRoot, true)) {
+  const hasOpenCode = oldMeta.opencode !== false && ownsOpenCodeLink(target, oldChannelRoot);
+  for (const entry of linkedLayoutEntries(oldChannelRoot, hasOpenCode)) {
     const abs = safeAncestors(target, entry.rel);
     const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
     if (!stat) continue;
@@ -2474,8 +2509,9 @@ function planLinkedUninstall(opts, oldMeta) {
   }
 
   // opencode.json
-  const ocPath = safePath(target, "opencode.json");
-  const ocBefore = read(ocPath);
+  const ocPath = join(target, "opencode.json");
+  const ocBefore = hasOpenCode && fs.lstatSync(ocPath, { throwIfNoEntry: false })?.isFile()
+    ? read(safePath(target, "opencode.json")) : null;
   if (ocBefore !== null) {
     let ocCfg = null;
     try {
@@ -2544,12 +2580,14 @@ function planLinkedUninstall(opts, oldMeta) {
 
   // CLAUDE.md and AGENTS.md
   const knownBlocks = knownSquadBlocks(oldChannelRoot, null);
+  const blockConflicts = [];
   for (const name of ["CLAUDE.md", "AGENTS.md"]) {
     const res = planMarkerBlock(target, name, null, knownBlocks, true);
-    if (res.conflict) conflicts.push(res.conflict);
+    if (res.conflict) blockConflicts.push(res.conflict);
     else if (res.next !== res.before)
       fileChanges.set(res.path, { before: res.before, content: res.next });
   }
+  if (blockConflicts.length) throw new Error(blockConflicts.join("\n"));
 
   // Tracked linked metadata
   const metaPath = safePath(target, LINKED_METADATA_REL);
@@ -2560,7 +2598,6 @@ function planLinkedUninstall(opts, oldMeta) {
   const refs = referenceConflicts(target, fileChanges, {
     files: [LINKED_METADATA_REL],
     directories: linksToUnlink.map(item => item.rel),
-    oldChannelRoot,
   });
   if (refs.length) throw new Error(refs.join("\n"));
 
@@ -2643,7 +2680,14 @@ function linkedCheck(opts, meta, overrides = {}) {
   const linkRoot = overrides.expectedRoot ?? meta.link_root;
   const channel = overrides.expectedChannel ?? meta.channel;
   const channelRoot = join(linkRoot, "squad", channel);
+  // A plain --check follows the recorded layout. An explicit --link checks
+  // the layout requested on the command line, including its OpenCode choice.
+  const opencode = opts.opencode && (overrides.expectedRoot !== undefined || meta.opencode !== false);
   const problems = [];
+  if (overrides.expectedRoot !== undefined && opts.opencode && meta.opencode === false)
+    problems.push("OpenCode was omitted from the installed layout");
+  if (!opts.opencode && meta.opencode !== false && ownsOpenCodeLink(opts.target, channelRoot))
+    problems.push("the installed OpenCode link conflicts with --no-opencode");
 
   if (!readLinkedMetadata(opts.target))
     problems.push(`missing linked metadata: ${LINKED_METADATA_REL}`);
@@ -2654,7 +2698,7 @@ function linkedCheck(opts, meta, overrides = {}) {
 
   const versionFile = join(channelRoot, "VERSION");
   const layoutFile = join(channelRoot, "layout_version");
-  const missing = missingLinkedPayload(channelRoot, opts.opencode);
+  const missing = missingLinkedPayload(channelRoot, opencode);
   if (missing.length) {
     problems.push(
       `linked channel incomplete at ${channelRoot} (missing or unusable: ${missing.join(", ")}); restore with: ${hostRecoveryCommand(linkRoot, channel)}`,
@@ -2672,9 +2716,16 @@ function linkedCheck(opts, meta, overrides = {}) {
       problems.push(
         `channel version ${channelVersion} is older than min_version ${meta.min_version}`,
       );
+    const instructions = read(join(channelRoot, "skills/squad/instructions.md"));
+    const knownBlocks = knownSquadBlocks(channelRoot, null);
+    for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+      const block = planMarkerBlock(opts.target, name, instructions, knownBlocks, false);
+      if (block.conflict) problems.push(block.conflict);
+      else if (block.next !== block.before) problems.push(`refresh the installed instruction block in ${name}`);
+    }
   }
 
-  for (const entry of linkedLayoutEntries(channelRoot, opts.opencode)) {
+  for (const entry of linkedLayoutEntries(channelRoot, opencode)) {
     const abs = join(opts.target, entry.rel);
     const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
     if (!stat?.isSymbolicLink())
@@ -2691,7 +2742,7 @@ function linkedCheck(opts, meta, overrides = {}) {
   if (mcpSquad?.command !== "node" || !equal(mcpSquad.args, args) || mcpSquad.env?.SQUAD_RUNTIME)
     problems.push(`.mcp.json does not wire linked channel ${channelRoot}`);
 
-  if (opts.opencode) {
+  if (opencode) {
     const ocText = read(safePath(opts.target, "opencode.json"));
     const server = parseJson(ocText, "opencode.json").mcp?.squad;
     if (server?.type !== "local" || !equal(server.command, ["node", ...args]) || server.environment?.SQUAD_RUNTIME)
@@ -2701,7 +2752,7 @@ function linkedCheck(opts, meta, overrides = {}) {
   if (problems.length) {
     for (const p of problems) console.error(p);
     console.log(
-      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
+      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel}${opencode ? "" : " --no-opencode"} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
     );
     process.exitCode = 1;
   } else {
@@ -2732,33 +2783,10 @@ async function switchLinkedToCopy(opts, oldMeta) {
     );
   }
 
-  // Preflight copy runtime before touching linked state.
-  const rtCheck = spawnSync(
-    process.execPath,
-    ["-e", "import('./dist/mcp.js')"],
-    { cwd: source, encoding: "utf8" },
-  );
-  if (rtCheck.status !== 0 || !fs.existsSync(join(source, "dist/index.js"))) {
-    const msg =
-      "runtime unavailable: run CI=true pnpm install --frozen-lockfile && pnpm build in the Squad source checkout";
-    console.error(msg);
-    if (opts.dry) {
-      console.log("dry-run: no files changed");
-      process.exitCode = 1;
-      return;
-    }
-    throw new Error(
-      "installation aborted before writing; repair the source runtime first",
-    );
-  }
-
   if (opts.dry) {
     for (const item of removal.linksToUnlink) console.log(`unlink: ${item.abs}`);
     for (const [file, entry] of removal.fileChanges)
       console.log(`${entry.content === null ? "remove" : "update"}: ${file}`);
-    console.log("dry-run: would switch consumer from linked mode to copy mode");
-    console.log("dry-run: no files changed");
-    return;
   }
 
   const savedFiles = [];
@@ -2779,7 +2807,16 @@ async function switchLinkedToCopy(opts, oldMeta) {
       attemptUndo(failures, () => atomicSymlink(item.abs, item.target));
     return failures;
   };
-  try {
+  const applyRemoval = () => {
+    // Prompts and runtime checks can run between preflight and application.
+    for (const item of removal.linksToUnlink) {
+      safeAncestors(opts.target, item.rel);
+      if (fs.readlinkSync(item.abs) !== item.target) throw new Error(`link changed during preflight: ${item.abs}`);
+    }
+    for (const [file, entry] of removal.fileChanges) {
+      safePath(opts.target, relative(opts.target, file));
+      if (read(file) !== entry.before) throw new Error(`file changed during preflight: ${file}`);
+    }
     for (const item of removal.linksToUnlink) {
       fs.unlinkSync(item.abs);
       unlinked.push(item);
@@ -2791,6 +2828,8 @@ async function switchLinkedToCopy(opts, oldMeta) {
       else atomicWrite(file, entry.content, oldMode);
       savedFiles.push({ file, before: entry.before, mode: oldMode });
     }
+  };
+  try {
     // Carry forward consumer persona and opt-in hook selections across the mode switch.
     if (!process.env.SQUAD_CLAUDE_PERSONA && removal.preserved.claudePersona)
       process.env.SQUAD_CLAUDE_PERSONA = removal.preserved.claudePersona;
@@ -2801,7 +2840,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
       reentry: opts.reentry || removal.preserved.reentry,
       inbox: opts.inbox || removal.preserved.inbox,
     };
-    await copyLifecycle(copyOpts, oldMeta);
+    await copyLifecycle(copyOpts, { linkedMeta: oldMeta, removal, applyRemoval });
   } catch (error) {
     throw rollbackFailure(error, restore());
   } finally {
@@ -2929,8 +2968,8 @@ function healDormantRooms() {
  */
 function hookSettings(scope, specs) {
   const rel = ".claude/settings.json",
-    path = safePath(scope.root, rel),
-    text = read(path);
+    path = scope.plan.path(scope.root, rel),
+    text = scope.plan.read(path);
   const cfg = parseJson(text, path);
   const removing = scope.plan.opts.action === "uninstall";
   const retained = new Map();
@@ -3054,10 +3093,10 @@ function opencodeConfig(scope, plan, opts, on, launcherRel, portableRuntime) {
     if (prior) scope.next.fragments[rel] = prior;
     return;
   }
-  const text = read(safePath(opts.target, rel));
+  const text = plan.read(plan.path(opts.target, rel));
   let existing = null;
   let skip = null;
-  if (text === null && read(safePath(opts.target, "opencode.jsonc")) !== null)
+  if (text === null && plan.read(plan.path(opts.target, "opencode.jsonc")) !== null)
     skip = "opencode.jsonc";
   else {
     try {
@@ -3100,8 +3139,8 @@ function opencodeConfig(scope, plan, opts, on, launcherRel, portableRuntime) {
 }
 function gitignore(scope) {
   const rel = ".gitignore",
-    path = safePath(scope.root, rel),
-    text = read(path),
+    path = scope.plan.path(scope.root, rel),
+    text = scope.plan.read(path),
     current = text ?? "";
   const entries = [".squad/", localReceipt];
   // Keep ignores when removing: the room survives, as may customized receipts.

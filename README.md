@@ -409,9 +409,14 @@ contains files Squad did not ship, modified Squad files, or a `resync-ignore`
 pin file.
 
 **Tracked metadata (`L5`):** Linked installs write repo-owned metadata at
-`.claude/squad-install-metadata.json` containing only `mode` (`"linked"`),
+`.claude/squad-install-metadata.json` containing `mode` (`"linked"`),
 `link_root`, `channel`, `layout_version`, and `min_version` (no `version`, no
-`commit`, and no `.install-local.json` C6 sidecar).
+`commit`, and no `.install-local.json` C6 sidecar). A four-link install also
+records `"opencode": false` so refresh and uninstall preserve the
+consumer’s OpenCode files, even when they point at the same channel.
+Each installed instruction block in `AGENTS.md` and `CLAUDE.md` carries its
+own content hash. This lets a later release update or remove that block and
+detect edits inside it.
 
 **Missing channel and minimum version (`L6`):** `.mcp.json`, `opencode.json`,
 and `.claude/settings.json` wire version-independent paths through
