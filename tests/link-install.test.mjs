@@ -973,6 +973,33 @@ test("copy-to-linked accepts clean CRLF payloads and preserves edits in fresh cl
   }
 });
 
+test("copy-to-linked refuses read-only payload directories before writing and retries cleanly", {
+  skip: process.getuid?.() === 0,
+}, () => {
+  const consumer = initGitRepo("read-only-copy-directories");
+  const link = [installSh, "--link", "--root", linkRoot, consumer];
+  run("bash", [installSh, "--no-codex", consumer]);
+  for (const rel of [".claude/commands/squad", ".claude/skills/squad/references", ".agents/skills/squad/references"]) {
+    const dir = join(consumer, rel);
+    const mode = lstatSync(dir).mode & 0o777;
+    chmodSync(dir, 0o555);
+    try {
+      const before = snapshot(consumer);
+      for (const args of [[...link, "--dry-run"], link]) {
+        const result = run("bash", args, { code: 1 });
+        assert.ok(result.stderr.includes(rel), result.stderr);
+        assert.equal(snapshot(consumer), before);
+      }
+      run("bash", [installSh, "--no-codex", "--check", consumer]);
+    } finally {
+      chmodSync(dir, mode);
+    }
+  }
+  run("bash", link);
+  run("bash", [...link, "--check"]);
+  assert.doesNotMatch(snapshot(consumer), /\.squad-old-/);
+});
+
 test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, opt-in hooks, and siblings", () => {
   const consumer = initGitRepo("mode-switch");
   mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
@@ -1746,6 +1773,24 @@ test("symlinked personal Claude settings survive both mode switches and linked u
     run("bash", args);
     assert.equal(readlinkSync(settings), personal);
     assert.equal(readFileSync(personal, "utf8"), config("pwd"));
+  }
+});
+
+test("a dangling personal settings symlink survives mode switches and linked uninstall", () => {
+  const consumer = initGitRepo("dangling-personal-settings");
+  const settings = join(consumer, ".claude/settings.local.json");
+  const absent = join(scratch, "absent-personal.json");
+  const link = [installSh, "--link", "--root", linkRoot, consumer];
+  mkdirSync(dirname(settings));
+  symlinkSync(absent, settings);
+  run("bash", link);
+  for (const args of [[installSh, "--no-codex", consumer], link, [uninstallSh, consumer]]) {
+    const before = snapshot(consumer);
+    run("bash", [...args, "--dry-run"]);
+    assert.equal(snapshot(consumer), before);
+    run("bash", args);
+    assert.equal(readlinkSync(settings), absent);
+    assert.equal(existsSync(absent), false);
   }
 });
 

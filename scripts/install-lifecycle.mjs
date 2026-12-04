@@ -1719,14 +1719,16 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
   }
   function personalSettingsText(name) {
     const file = safeAncestors(target, name);
+    const text = readConfigFile(file);
     if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
       // A consumer can link to its own settings. The target must also survive
       // the plan, including when reached through a directory link we remove.
-      const destination = resolve(dirname(file), fs.readlinkSync(file));
-      const changed = [destination, fs.realpathSync(file)].find(path => willRemove(path) || fileChanges.has(path));
+      const destinations = [resolve(dirname(file), fs.readlinkSync(file))];
+      if (text !== null) destinations.push(fs.realpathSync(file));
+      const changed = destinations.find(path => willRemove(path) || fileChanges.has(path));
       if (changed) conflicts.push(`${name} points to ${relative(target, changed)}, which this operation would change.`);
     }
-    return readConfigFile(file);
+    return text;
   }
   for (const name of [".claude/settings.json", ".claude/settings.local.json"]) {
     const text = name === ".claude/settings.local.json" ? personalSettingsText(name) : plannedText(name);
@@ -1830,9 +1832,12 @@ function walkRealDir(root, relDir) {
   const files = [];
   const symlinks = [];
   const emptyDirs = [];
+  // Removing an entry requires write and search access on its parent.
+  const removalParents = [dirname(relDir)];
   const walk = (rel) => {
     const abs = join(root, rel);
     const entries = fs.readdirSync(abs, { withFileTypes: true });
+    if (entries.length) removalParents.push(rel);
     if (rel !== relDir && !entries.length) emptyDirs.push(rel);
     for (const entry of entries) {
       const childRel = `${rel}/${entry.name}`;
@@ -1842,7 +1847,7 @@ function walkRealDir(root, relDir) {
     }
   };
   walk(relDir);
-  return { files: files.sort(), symlinks: symlinks.sort(), emptyDirs };
+  return { files: files.sort(), symlinks: symlinks.sort(), emptyDirs, removalParents };
 }
 
 function readPins(absFile) {
@@ -2356,6 +2361,15 @@ async function linkedInstall(opts) {
       );
     }
     if (dirClean) {
+      // Renaming the tree only checks its parent. Its contents must also be
+      // removable when the rollback backup is discarded after the switch.
+      for (const dir of walked.removalParents) {
+        try {
+          fs.accessSync(join(opts.target, dir), fs.constants.W_OK | fs.constants.X_OK);
+        } catch (error) {
+          refusals.push(`cannot remove copied payload from ${dir}: ${error.message}`);
+        }
+      }
       // Paths still shipped under the replacement link remain usable.
       for (const rel of walked.files) {
         if (!fs.existsSync(join(entry.target, relative(entry.rel, rel)))) obsoleteCopyFiles.push(rel);
