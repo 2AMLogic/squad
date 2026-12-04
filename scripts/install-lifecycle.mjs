@@ -1357,7 +1357,7 @@ async function startLinkedMcp(channelRoot, linkRoot, channel) {
   const fs = require("node:fs");
   const { dirname, join, resolve } = require("node:path");
   const { pathToFileURL } = require("node:url");
-  const recovery = "install.sh --host --root " + linkRoot + " --channel " + channel;
+  const recovery = hostRecoveryCommand(linkRoot, channel);
   let launcher;
   let version;
   try {
@@ -1378,15 +1378,21 @@ async function startLinkedMcp(channelRoot, linkRoot, channel) {
   if (meta.mode !== "linked" || meta.link_root !== linkRoot || meta.channel !== channel || cmp === null)
     throw new Error("cannot verify linked channel " + channelRoot + " against consumer metadata in " + dir);
   if (cmp < 0)
-    throw new Error("channel version " + version + " is older than min_version " + meta.min_version + "; update it with: " + recovery);
+    throw new Error("channel version " + version + " at " + channelRoot + " is older than min_version " + meta.min_version + "; update it with: " + recovery);
   process.argv = [process.execPath, launcher];
   await import(pathToFileURL(launcher).href);
+}
+
+function hostRecoveryCommand(linkRoot, channel) {
+  return "install.sh --host --root " + shellQuote(linkRoot) + " --channel " + channel;
 }
 
 function linkedMcpArgs(linkRoot, channel) {
   return [
     "-e",
     [
+      "const shellQuote = " + shellQuote.toString() + ";",
+      hostRecoveryCommand.toString(),
       compareSemver.toString(),
       startLinkedMcp.toString(),
       'startLinkedMcp(...process.argv.slice(2)).catch(error => { console.error("squad:", error.message); process.exitCode = 1; });',
@@ -1413,6 +1419,12 @@ function ownsLinkedLauncher(command, meta) {
   if (!meta || !Array.isArray(command)) return false;
   const args = linkedMcpArgs(meta.link_root, meta.channel);
   if (equal(command, ["node", ...args])) return true;
+  // Exact digest of the previous Node bootstrap, which left the recovery
+  // path unquoted. Its executable, flags and channel arguments must match too.
+  const [exe, flag, script, ...channelArgs] = command;
+  if (exe === "node" && flag === "-e" && typeof script === "string" &&
+      hash(script) === "4c7ad492e44a06ecde664cdddc0265b7b8607ae7f92df92c171d0aa73460dc02" &&
+      equal(channelArgs, args.slice(2))) return true;
   const oldScript = 'f="$1/hooks/squad-mcp.mjs"; [ -f "$f" ] && exec node "$f"; printf \'squad: linked channel missing at %s (link root %s); restore it with: install.sh --host --root %s --channel %s\\n\' "$1" "$2" "$2" "$3" >&2; exit 1';
   return equal(command, ["sh", "-c", oldScript, ...args.slice(2)]);
 }
@@ -1473,78 +1485,77 @@ function isCopyOpencodeServer(server) {
   );
 }
 
-// OpenCode also reads comments and trailing commas. Interpret them only to
-// check references; the installer writes strict JSON to opencode.json alone.
-function opencodeLauncherConflicts(target, launcher, canRewriteSquad) {
-  const conflicts = [];
-  const launcherPath = resolve(target, launcher);
-  for (const name of ["opencode.json", "opencode.jsonc"]) {
-    const text = read(safePath(target, name));
-    if (text === null) continue;
-    let writable = name === "opencode.json";
-    let cfg;
-    try {
-      cfg = parseJson(text, name);
-    } catch {
-      writable = false;
-      // Match quoted strings first so URLs, escaped quotes and punctuation
-      // inside a command survive both passes.
-      const keepString = token => token.startsWith('"') ? token : " ";
-      const uncommented = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, keepString);
-      const strict = uncommented.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, keepString);
-      try {
-        cfg = parseJson(strict, name);
-      } catch {
-        conflicts.push(`cannot verify ${name} before removing ${launcher}. Repair the config and retry.`);
-        continue;
-      }
-    }
-    for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
-      const args = server?.command;
-      if (!Array.isArray(args)) continue;
-      if (writable && key === "squad" && canRewriteSquad(server)) continue;
-      if (args.some(arg => typeof arg === "string" && resolve(target, arg) === launcherPath))
-        conflicts.push(`${name}:mcp/${key} still uses ${launcher}. Move the managed entry into a strict JSON opencode.json or update the reference before retrying.`);
-    }
+// OpenCode accepts comments and trailing commas. Read both config files during
+// preflight even though only strict JSON in opencode.json can be migrated.
+function parseOpencodeConfig(text, file) {
+  const keepString = token => token.startsWith('"') ? token : " ";
+  const uncommented = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, keepString);
+  const strict = uncommented.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, keepString);
+  try {
+    return parseJson(strict, file);
+  } catch {
+    throw new Error(`cannot verify ${file} before removing launcher dependencies. Repair the config and retry.`);
   }
-  return conflicts;
 }
 
-// Any Claude MCP server or hook command can name a file this installer is
-// about to remove, or run the linked launcher whose metadata it is about to
-// remove or change. Report each one the installer will not migrate itself.
-function claudeReferenceConflicts(target, { removed = [], linkedChannelRoot = null, rewriteMcp, rewriteHook }) {
+// Check the configuration that will survive the plan. This includes local
+// hooks and JSONC, which neither writer edits. A migrated command is already
+// gone from its specific file and event, so it needs no ownership exemption.
+function referenceConflicts(target, fileChanges, { files, directories, oldChannelRoot }) {
+  if (!files.length && !directories.length && !oldChannelRoot) return [];
   const conflicts = [];
-  const names = (value) => (typeof value === "string" ? [value] : []);
-  const refersTo = (text) =>
-    removed.find(path => text.includes(path) || resolve(target, text) === resolve(target, path)) ??
-    (linkedChannelRoot && (text === linkedChannelRoot || text.includes("startLinkedMcp"))
-      ? linkedChannelRoot
-      : undefined);
-  const mcpPath = safePath(target, ".mcp.json");
-  const mcpText = read(mcpPath);
-  if (mcpText !== null) {
-    const servers = parseJson(mcpText, mcpPath).mcpServers;
-    for (const [key, server] of Object.entries(object(servers) ? servers : {})) {
-      if (!object(server) || rewriteMcp(key, server)) continue;
-      const hit = [...names(server.command), ...(Array.isArray(server.args) ? server.args.flatMap(names) : [])]
-        .map(refersTo).find(Boolean);
-      if (hit)
-        conflicts.push(`${mcpPath}:mcpServers/${key} still uses ${hit}. Move it to a launcher Squad does not manage, or update the reference, then retry.`);
+  function plannedText(rel) {
+    const file = safePath(target, rel);
+    return fileChanges.has(file) ? fileChanges.get(file).content : read(file);
+  }
+
+  const removedFiles = new Map(files.map(rel => [resolve(target, rel), rel]));
+  const removedDirs = directories.map(rel => ({ rel, abs: resolve(target, rel) }));
+  function dependency(value) {
+    if (typeof value !== "string") return;
+    // Check argv verbatim. For wrapped commands, also join adjacent literal
+    // shell fragments ("$PWD"/file, 'team'"'"'s repo') without executing them.
+    const words = value.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\`=;|&<>()])+/g) ?? [];
+    const unquote = word => word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+      (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? escaped);
+    for (const candidate of [value, ...words.map(unquote)]) {
+      const expanded = candidate.replace(/\$\{(?:CLAUDE_PROJECT_DIR|PWD)\}|\$(?:CLAUDE_PROJECT_DIR|PWD)\b/g, () => target);
+      const absolute = resolve(target, expanded);
+      if (absolute === oldChannelRoot) return oldChannelRoot;
+      const hit = removedFiles.get(absolute) ??
+        removedDirs.find(({ abs }) => absolute === abs || absolute.startsWith(abs + sep))?.rel;
+      if (hit) return hit;
     }
   }
-  for (const rel of [".claude/settings.json", ".claude/settings.local.json"]) {
-    const file = safePath(target, rel);
-    const text = read(file);
+  function check(location, values) {
+    const hit = values.map(dependency).find(Boolean);
+    if (hit) conflicts.push(`${location} still uses ${hit}. Update the reference and retry.`);
+  }
+
+  const claude = parseJson(plannedText(".mcp.json"), ".mcp.json");
+  for (const [key, server] of Object.entries(claude.mcpServers ?? {})) {
+    if (!object(server)) continue;
+    check(`.mcp.json:mcpServers/${key}`, [
+      server.command, ...(Array.isArray(server.args) ? server.args : []), ...Object.values(server.env ?? {}),
+    ]);
+  }
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const text = plannedText(name);
     if (text === null) continue;
-    const hooks = parseJson(text, file).hooks;
-    for (const [event, groups] of Object.entries(object(hooks) ? hooks : {})) {
+    const cfg = parseOpencodeConfig(text, name);
+    for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
+      if (!object(server)) continue;
+      check(`${name}:mcp/${key}`, [
+        ...(Array.isArray(server.command) ? server.command : []), ...Object.values(server.environment ?? {}),
+      ]);
+    }
+  }
+  for (const name of [".claude/settings.json", ".claude/settings.local.json"]) {
+    const cfg = parseJson(plannedText(name), name);
+    for (const [event, groups] of Object.entries(cfg.hooks ?? {})) {
       for (const group of Array.isArray(groups) ? groups : []) {
         for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
-          if (hook?.type !== "command" || typeof hook.command !== "string" || rewriteHook(hook.command)) continue;
-          const hit = refersTo(hook.command);
-          if (hit)
-            conflicts.push(`${file}:hooks/${event} still uses ${hit}. Update the hook command, then retry.`);
+          if (hook?.type === "command") check(`${name}:hooks/${event}`, [hook.command]);
         }
       }
     }
@@ -1637,9 +1648,12 @@ function readLinkedMetadata(root) {
 function walkRealDir(root, relDir) {
   const files = [];
   const symlinks = [];
+  const emptyDirs = [];
   const walk = (rel) => {
     const abs = join(root, rel);
-    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+    const entries = fs.readdirSync(abs, { withFileTypes: true });
+    if (rel !== relDir && !entries.length) emptyDirs.push(rel);
+    for (const entry of entries) {
       const childRel = `${rel}/${entry.name}`;
       if (entry.isSymbolicLink()) symlinks.push(childRel);
       else if (entry.isDirectory()) walk(childRel);
@@ -1647,7 +1661,7 @@ function walkRealDir(root, relDir) {
     }
   };
   walk(relDir);
-  return { files: files.sort(), symlinks: symlinks.sort() };
+  return { files: files.sort(), symlinks: symlinks.sort(), emptyDirs };
 }
 
 function readPins(absFile) {
@@ -1911,7 +1925,7 @@ async function linkedInstall(opts) {
   const missingHostParts = missingLinkedPayload(channelRoot, opts.opencode);
   if (missingHostParts.length) {
     throw new Error(
-      `linked channel "${channel}" is not installed at ${channelRoot} (link root ${linkRoot}, missing: ${missingHostParts.join(", ")}); install it with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+      `linked channel "${channel}" is not installed at ${channelRoot} (link root ${linkRoot}, missing: ${missingHostParts.join(", ")}); install it with: ${hostRecoveryCommand(linkRoot, channel)}`,
     );
   }
   const channelVersion = fs.readFileSync(versionFile, "utf8").trim();
@@ -1938,6 +1952,7 @@ async function linkedInstall(opts) {
   const refusals = [];
   const copyInfo = inspectCopyInstall(opts.target, channelRoot);
   const dirsToRemove = [];
+  const obsoleteCopyFiles = [];
   const filesToRemove = [];
   const linksToWrite = [];
 
@@ -2022,7 +2037,10 @@ async function linkedInstall(opts) {
     for (const symRel of walked.symlinks) {
       refusals.push(`unowned symlink inside ${entry.rel}: ${symRel}`);
     }
-    let dirClean = walked.symlinks.length === 0;
+    for (const empty of walked.emptyDirs) {
+      refusals.push(`unowned empty directory inside ${entry.rel}: ${empty}`);
+    }
+    let dirClean = !walked.symlinks.length && !walked.emptyDirs.length;
     for (const fileRel of walked.files) {
       if (PIN_FILES.includes(fileRel)) {
         dirClean = false;
@@ -2040,6 +2058,10 @@ async function linkedInstall(opts) {
       );
     }
     if (dirClean) {
+      // Paths still shipped under the replacement link remain usable.
+      for (const rel of walked.files) {
+        if (!fs.existsSync(join(entry.target, relative(entry.rel, rel)))) obsoleteCopyFiles.push(rel);
+      }
       dirsToRemove.push({ rel: entry.rel, abs });
       linksToWrite.push({ rel: entry.rel, abs, target: entry.target, before: null });
     }
@@ -2080,14 +2102,6 @@ async function linkedInstall(opts) {
       );
     }
   }
-
-  if (filesToRemove.some(file => file.rel === copyLauncherRel))
-    refusals.push(...opencodeLauncherConflicts(opts.target, copyLauncherRel,
-      server => opts.opencode && isCopyOpencodeServer(server)));
-
-  if (oldChannelRoot && oldChannelRoot !== channelRoot)
-    refusals.push(...opencodeLauncherConflicts(opts.target, oldChannelRoot,
-      server => opts.opencode && server.type === "local" && ownsLinkedLauncher(server.command, oldMeta)));
 
   // Plan merged config files and metadata.
   const fileChanges = new Map();
@@ -2219,12 +2233,10 @@ async function linkedInstall(opts) {
     },
   ];
   const originalSettings = json(settingsCfg);
-  const allManagedHooks = new Set();
   for (const spec of hookSpecs) {
     const command = linkedHookCommand(linkRoot, channel, spec.script);
     const managed = [command, `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${spec.script}`];
     if (oldMeta) managed.push(linkedHookCommand(oldMeta.link_root, oldMeta.channel, spec.script));
-    for (const item of managed) allManagedHooks.add(item);
     const missingEvents = [];
     for (const event of spec.events) {
       const list = settingsCfg.hooks?.[event];
@@ -2245,16 +2257,10 @@ async function linkedInstall(opts) {
   if (nextSettings !== originalSettings)
     stageFile(settingsPath, settingsBefore, nextSettings);
 
-  // The copy files being removed and the old channel's metadata are still
-  // named by any Claude server or hook command the steps above did not migrate.
-  refusals.push(...claudeReferenceConflicts(opts.target, {
-    removed: [
-      ...filesToRemove.flatMap(item => [item.rel, item.abs]),
-      ...dirsToRemove.flatMap(item => [`${item.rel}/`, `${item.abs}/`]),
-    ],
-    linkedChannelRoot: oldChannelRoot && oldChannelRoot !== channelRoot ? oldChannelRoot : null,
-    rewriteMcp: key => key === "squad" && mcpOwnedBySquad,
-    rewriteHook: command => allManagedHooks.has(command),
+  refusals.push(...referenceConflicts(opts.target, fileChanges, {
+    files: [...obsoleteCopyFiles, ...filesToRemove.map(item => item.rel)],
+    directories: [],
+    oldChannelRoot: oldChannelRoot !== channelRoot ? oldChannelRoot : null,
   }));
 
   // 4. CLAUDE.md and AGENTS.md
@@ -2427,10 +2433,6 @@ function planLinkedUninstall(opts, oldMeta) {
     inbox: false,
   };
 
-  const ocConflicts = opencodeLauncherConflicts(target, oldChannelRoot,
-    server => server.type === "local" && ownsLinkedLauncher(server.command, oldMeta));
-  if (ocConflicts.length) throw new Error(ocConflicts.join("\n"));
-
   for (const entry of linkedLayoutEntries(oldChannelRoot, true)) {
     const abs = safeAncestors(target, entry.rel);
     const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
@@ -2540,15 +2542,6 @@ function planLinkedUninstall(opts, oldMeta) {
     }
   }
 
-  // Another Claude server that runs the linked launcher would lose its
-  // consumer metadata with this change.
-  const claudeRefs = claudeReferenceConflicts(target, {
-    linkedChannelRoot: oldChannelRoot,
-    rewriteMcp: key => key === "squad",
-    rewriteHook: () => true,
-  });
-  if (claudeRefs.length) throw new Error(claudeRefs.join("\n"));
-
   // CLAUDE.md and AGENTS.md
   const knownBlocks = knownSquadBlocks(oldChannelRoot, null);
   for (const name of ["CLAUDE.md", "AGENTS.md"]) {
@@ -2563,6 +2556,13 @@ function planLinkedUninstall(opts, oldMeta) {
   const metaBefore = read(metaPath);
   if (metaBefore !== null)
     fileChanges.set(metaPath, { before: metaBefore, content: null });
+
+  const refs = referenceConflicts(target, fileChanges, {
+    files: [LINKED_METADATA_REL],
+    directories: linksToUnlink.map(item => item.rel),
+    oldChannelRoot,
+  });
+  if (refs.length) throw new Error(refs.join("\n"));
 
   return { linksToUnlink, fileChanges, conflicts, messages, preserved };
 }
@@ -2657,7 +2657,7 @@ function linkedCheck(opts, meta, overrides = {}) {
   const missing = missingLinkedPayload(channelRoot, opts.opencode);
   if (missing.length) {
     problems.push(
-      `linked channel incomplete at ${channelRoot} (missing or unusable: ${missing.join(", ")}); restore with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+      `linked channel incomplete at ${channelRoot} (missing or unusable: ${missing.join(", ")}); restore with: ${hostRecoveryCommand(linkRoot, channel)}`,
     );
   } else {
     const channelVersion = fs.readFileSync(versionFile, "utf8").trim();

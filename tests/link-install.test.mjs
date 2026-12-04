@@ -73,9 +73,12 @@ function run(cmd, args, opts = {}) {
   return result;
 }
 
+function quotedPath(path) {
+  return "'" + path.replaceAll("'", "'\"'\"'") + "'";
+}
+
 function expectedHookCommand(path) {
-  const quoted = "'" + path.replaceAll("'", "'\"'\"'") + "'";
-  return `h=${quoted}; ${hookBody}`;
+  return `h=${quotedPath(path)}; ${hookBody}`;
 }
 
 // Verify the installed hook command and run its shell body with the fixture
@@ -280,6 +283,13 @@ test("L3 preflight refuses unowned files, pins, modified files, unowned symlinks
   assert.match(r1.stderr, /custom\.md/);
   assert.equal(snapshot(unowned), beforeUnowned);
 
+  const emptyDir = initGitRepo("refuse-empty-directory");
+  mkdirSync(join(emptyDir, ".claude/commands/squad/personal-commands"), { recursive: true });
+  const beforeEmpty = snapshot(emptyDir);
+  const empty = run("bash", [installSh, "--link", "--root", linkRoot, emptyDir], { code: 1 });
+  assert.match(empty.stderr, /personal-commands/);
+  assert.equal(snapshot(emptyDir), beforeEmpty);
+
   // Pins in resync-ignore
   const pinned = initGitRepo("refuse-pins");
   mkdirSync(join(pinned, ".claude/skills/squad"), { recursive: true });
@@ -461,7 +471,11 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   cpSync(versionTree, edgeTree, { recursive: true, verbatimSymlinks: true });
   symlinkSync(`versions/${version}`, join(edgeRoot, "squad", "stable"));
 
-  const consumer = initGitRepo("edge-consumer");
+  const consumer = initGitRepo("team's edge consumer");
+  const hostCommand = `install.sh --host --root ${quotedPath(edgeRoot)} --channel stable`;
+  // The Bash resync script prints paths with printf %q.
+  const bashQuote = path => run("bash", ["-c", 'printf %q "$1"', "_", path]).stdout;
+  const resyncPath = join(repoRoot, "skills/squad/scripts/resync-installed.sh");
   run("bash", [installSh, "--link", "--root", edgeRoot, "--reentry", "--inbox", consumer], {
     env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "edgie" },
   });
@@ -488,7 +502,7 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   assert.match(resyncDiff.stderr, /layout_version differs/);
   assert.match(resyncDiff.stderr, /consumer has 1/);
   assert.match(resyncDiff.stderr, /has 2/);
-  assert.match(resyncDiff.stderr, /install\.sh --link=stable/);
+  assert.ok(resyncDiff.stderr.includes(`install.sh --link=stable --root ${bashQuote(edgeRoot)} ${bashQuote(consumer)}`));
   assert.equal(snapshot(consumer), consumerBeforeResync);
   assert.equal(snapshot(edgeRoot), rootBeforeMismatch);
   writeFileSync(join(edgeTree, "layout_version"), "1\n");
@@ -501,6 +515,8 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   const mcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8")).mcpServers.squad;
   // An older host launcher has no minimum-version check of its own.
   const legacyLauncher = join(edgeTree, "hooks/squad-mcp.mjs");
+  const direct = run("node", [legacyLauncher], { cwd: consumer, code: 1 });
+  assert.ok(direct.stderr.includes(hostCommand), direct.stderr);
   writeFileSync(legacyLauncher, 'console.log("ran old launcher");');
   const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")).mcp.squad;
   for (const argv of [[mcp.command, ...mcp.args], oc.command]) {
@@ -509,7 +525,7 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
     assert.ok(olderRes.stderr.includes(version));
     assert.match(olderRes.stderr, /99\.0\.0/);
     assert.ok(olderRes.stderr.includes(edgeRoot));
-    assert.match(olderRes.stderr, /install\.sh --host --root .* --channel stable/);
+    assert.ok(olderRes.stderr.includes(hostCommand), olderRes.stderr);
   }
   run("bash", [installSh, "--link", "--root", edgeRoot, consumer], { code: 1 });
   assert.deepEqual(JSON.parse(readFileSync(metaPath, "utf8")), bumpedMeta);
@@ -526,7 +542,7 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   });
   assert.equal(missingMcp.stdout, "");
   assert.match(missingMcp.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
-  assert.match(missingMcp.stderr, /install\.sh --host --root .* --channel stable/);
+  assert.ok(missingMcp.stderr.includes(hostCommand), missingMcp.stderr);
 
   // Launcher (opencode.json) fails closed with the same recovery message
   const missingOc = run(oc.command[0], oc.command.slice(1), {
@@ -536,7 +552,14 @@ test("L6/L7 edge cases: missing channel fails closed on launcher and exits 0 on 
   });
   assert.equal(missingOc.stdout, "");
   assert.match(missingOc.stderr, new RegExp(edgeRoot.replaceAll("/", "\\/")));
-  assert.match(missingOc.stderr, /install\.sh --host --root .* --channel stable/);
+  assert.ok(missingOc.stderr.includes(hostCommand), missingOc.stderr);
+
+  for (const args of [[installSh, "--link", "--root", edgeRoot, consumer], [installSh, "--check", consumer]]) {
+    const missing = run("bash", args, { code: 1 });
+    assert.ok(missing.stderr.includes(hostCommand), missing.stderr);
+  }
+  const missingLayout = run("bash", [resyncPath, consumer], { code: 1 });
+  assert.ok(missingLayout.stderr.includes(`install.sh --host --root ${bashQuote(edgeRoot)} --channel stable`));
 
   // Opt-in hooks exit 0 cleanly when channel is absent (no blocking)
   const settings = JSON.parse(readFileSync(join(consumer, ".claude/settings.json"), "utf8"));
@@ -1026,6 +1049,57 @@ test("Claude servers and hooks that use removed files or launcher metadata stop 
     const result = run("bash", args, { env, code: 1 });
     assert.match(result.stderr, /mcpServers\/other still uses/, operation);
     assert.equal(layout(consumer), before, operation);
+  }
+});
+
+test("copy-to-linked checks surviving hooks in their actual file and event", () => {
+  const consumer = initGitRepo("surviving-copy-hooks");
+  run("bash", [installSh, "--no-codex", "--reentry", "--inbox", consumer], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "surviving-hooks" },
+  });
+  const shared = join(consumer, ".claude/settings.json");
+  const settings = JSON.parse(readFileSync(shared, "utf8"));
+  writeFileSync(join(consumer, ".claude/settings.local.json"), JSON.stringify(settings));
+  settings.hooks.SessionStart = settings.hooks.Stop;
+  writeFileSync(shared, JSON.stringify(settings));
+  const before = snapshot(consumer);
+  const res = run("bash", [installSh, "--link", "--root", linkRoot, consumer], { code: 1 });
+  for (const event of ["Stop", "PostToolUse", "UserPromptSubmit"])
+    assert.ok(res.stderr.includes(`settings.local.json:hooks/${event} still uses`), res.stderr);
+  assert.ok(res.stderr.includes("settings.json:hooks/SessionStart still uses"), res.stderr);
+  assert.equal(snapshot(consumer), before);
+});
+
+test("linked removal refuses before deleting surviving server and hook dependencies", () => {
+  const consumer = initGitRepo("team's linked commands");
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  const launcher = ".claude/hooks/squad/squad-mcp.mjs";
+  const mcpPath = join(consumer, ".mcp.json");
+  const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+  mcp.mcpServers.squad.args.unshift("--no-warnings");
+  mcp.mcpServers.other = { command: "node", args: [launcher] };
+  writeFileSync(mcpPath, JSON.stringify(mcp));
+  const ocPath = join(consumer, "opencode.json");
+  const oc = JSON.parse(readFileSync(ocPath, "utf8"));
+  oc.mcp.other = { type: "local", command: ["node", join(consumer, launcher)] };
+  writeFileSync(ocPath, JSON.stringify(oc));
+  writeFileSync(join(consumer, "opencode.jsonc"), "// local settings\n" + JSON.stringify({ mcp: { extra: oc.mcp.other } }));
+  const script = ".claude/hooks/squad/squad-reentry.sh";
+  writeFileSync(join(consumer, ".claude/settings.local.json"), JSON.stringify({
+    hooks: {
+      Stop: [{ hooks: [{ type: "command", command: `bash ${script}` }] }],
+      SessionStart: [{ hooks: [{ type: "command", command: `bash ${quotedPath(join(consumer, script))}` }] }],
+    },
+  }));
+  for (const args of [[uninstallSh, consumer], [installSh, "--no-codex", consumer]]) {
+    const before = snapshot(consumer);
+    const res = run("bash", args, { code: 1 });
+    for (const location of [
+      ".mcp.json:mcpServers/squad", ".mcp.json:mcpServers/other",
+      "opencode.json:mcp/other", "opencode.jsonc:mcp/extra",
+      "settings.local.json:hooks/Stop", "settings.local.json:hooks/SessionStart",
+    ]) assert.ok(res.stderr.includes(location + " still uses"), res.stderr);
+    assert.equal(snapshot(consumer), before);
   }
 });
 

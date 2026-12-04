@@ -216,8 +216,10 @@ function checkLinkedMinVersion() {
   }
   const cmp = compareSemver(channelVersion, meta.min_version);
   if (cmp !== null && cmp < 0) {
+    const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+    const channelArg = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(channel) ? channel : quote(channel);
     console.error(
-      `squad: linked channel "${channel}" at ${channelRoot} is version ${channelVersion}, older than this repository's min_version ${meta.min_version}; update it with: install.sh --host --root ${linkRoot} --channel ${channel}`,
+      `squad: linked channel "${channel}" at ${channelRoot} is version ${channelVersion}, older than this repository's min_version ${meta.min_version}; update it with: install.sh --host --root ${quote(linkRoot)} --channel ${channelArg}`,
     );
     process.exit(1);
   }

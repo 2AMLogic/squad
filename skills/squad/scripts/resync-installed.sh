@@ -99,7 +99,8 @@ channel_root="$link_root/squad/$channel"
 channel_layout_file="$channel_root/layout_version"
 
 if [[ ! -f "$channel_layout_file" ]]; then
-  echo "resync-installed: linked channel missing at $channel_root (link root $link_root); restore it with: install.sh --host --root $link_root --channel $channel" >&2
+  printf 'resync-installed: linked channel missing at %s (link root %s); restore it with: install.sh --host --root %q --channel %q\n' \
+    "$channel_root" "$link_root" "$link_root" "$channel" >&2
   exit 1
 fi
 
@@ -114,5 +115,6 @@ if [[ "$consumer_layout" == "$channel_layout" ]]; then
   exit 0
 fi
 
-echo "linked: layout_version differs (consumer has $consumer_layout, channel $channel at $channel_root has $channel_layout); re-link with: install.sh --link=$channel --root $link_root $consumer" >&2
+printf 'linked: layout_version differs (consumer has %s, channel %s at %s has %s); re-link with: install.sh --link=%q --root %q %q\n' \
+  "$consumer_layout" "$channel" "$channel_root" "$channel_layout" "$channel" "$link_root" "$consumer" >&2
 exit 2
