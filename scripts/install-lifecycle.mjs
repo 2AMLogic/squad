@@ -1782,6 +1782,61 @@ function matchesCopyFile(root, rel, text, hashes) {
   return cleaned.status === 0 && cleaned.stdout === committed.stdout;
 }
 
+function gitText(root, ...args) {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+  return result.status === 0 ? result.stdout : null;
+}
+
+function unchangedInIndex(root, rel) {
+  return gitText(root, "diff-index", "--quiet", "--cached", "HEAD", "--", rel) !== null;
+}
+
+// Before 0.19.51 the copy installer substituted two literals into each hook.
+// Its tracked manifest omits the rendered bytes. Recover them from the commit
+// that recorded the installation, even if the original machine is gone.
+function collectRenderedHookHashes(root, manifest, version, addHash) {
+  const installCommit = gitText(root, "log", "-1", "--format=%H", "--", manifest)?.trim();
+  if (!installCommit) return;
+  for (const { label, script } of linkedHookSpecs) {
+    const firstVersion = label === "inbox" ? "0.19.0" : "0.6.0";
+    if ((compareSemver(version, firstVersion) ?? -1) < 0) continue;
+    const rel = `.claude/hooks/${script}`;
+    const committed = gitText(root, "cat-file", "blob", `HEAD:./${rel}`);
+    if (committed === null || !unchangedInIndex(root, rel)) continue;
+    let revision = installCommit;
+    let installed = gitText(root, "cat-file", "blob", `${revision}:./${rel}`);
+    if (installed === null) {
+      // A later opt-in adds the hook without changing the release manifest.
+      revision = gitText(root, "log", "-1", "--diff-filter=A", "--format=%H", "--", rel)?.trim();
+      if (!revision) continue;
+      installed = gitText(root, "cat-file", "blob", `${revision}:./${rel}`);
+    }
+    if (installed !== committed) continue;
+    const mcp = gitText(root, "cat-file", "blob", `${revision}:./.mcp.json`);
+    let persona;
+    try {
+      persona = JSON.parse(mcp)?.mcpServers?.squad?.env?.SQUAD_PERSONA;
+    } catch {
+      continue;
+    }
+    if (typeof persona !== "string" || !persona) continue;
+
+    // Undo exactly the two substitutions made by the release installer.
+    // Shell escapes in the old absolute path and persona are data here.
+    const body = normalizeLineEndings(installed);
+    const path = /^SQUAD_(?:INBOX|REENTRY)_JS="(\/(?:[^"\\$`\r\n]|\\["\\$`])*)"$/m.exec(body)?.[1];
+    if (!path?.endsWith(`/dist/${label}-hook.js`)) continue;
+    const token = `SQUAD_${label.toUpperCase()}`;
+    const quotedPersona = persona.replace(/[\\"$`]/g, "\\$&");
+    const pin = ': "${SQUAD_PERSONA:=' + quotedPersona + '}"';
+    if (!body.includes(pin)) continue;
+    const template = body
+      .replace(`${token}_JS="${path}"`, `${token}_JS="__${token}_JS__"`)
+      .replace(pin, ': "${SQUAD_PERSONA:=__' + token + '_PERSONA__}"');
+    if (hash(template) === legacy.hookTemplates[label]) addHash(rel, hash(installed));
+  }
+}
+
 /**
  * Inspect any existing copy-mode ownership state in `root` so `copy -> linked`
  * can verify that every file inside target directories (and every flat copy
@@ -1848,6 +1903,7 @@ function inspectCopyInstall(root, channelRoot) {
     for (const digest of digests) addHash(rel, digest);
   }
   let sourceManifests;
+  let renderedHookManifest;
   for (const rel of metaPaths) {
     const stat = fs.lstatSync(join(root, rel), { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
@@ -1859,17 +1915,12 @@ function inspectCopyInstall(root, channelRoot) {
       } else {
         // A fresh clone has no machine-local receipt. Read the manifest from
         // HEAD so neither staged nor unstaged edits can grant ownership.
-        const blob = spawnSync("git", ["-C", root, "cat-file", "blob", `HEAD:./${rel}`], {
-          encoding: "utf8",
-        });
-        if (blob.status === 0) {
+        const blob = gitText(root, "cat-file", "blob", `HEAD:./${rel}`);
+        if (blob !== null) {
           // Also protect an edit staged in the index if the working copy was
           // subsequently restored to the committed bytes.
-          const staged = spawnSync("git", [
-            "-C", root, "diff-index", "--quiet", "--cached", "HEAD", "--", rel,
-          ], { stdio: "ignore" });
-          if (staged.status !== 0) continue;
-          text = blob.stdout;
+          if (!unchangedInIndex(root, rel)) continue;
+          text = blob;
         } else {
           // An uncommitted install can still be verified against the exact
           // manifests this source writes, with and without OpenCode.
@@ -1894,6 +1945,8 @@ function inspectCopyInstall(root, channelRoot) {
         addHash(rel, digest);
         for (const [artRel, artHash] of Object.entries(parsed.artifacts))
           if (artRel !== localReceipt && !metaPaths.includes(artRel)) addHash(artRel, artHash);
+        if (!receiptStat && (compareSemver(parsed.version, "0.19.50") ?? 1) <= 0)
+          renderedHookManifest ??= { rel, version: parsed.version };
       } else if (
         parsed.layout_version === 1 &&
         typeof parsed.version === "string" &&
@@ -1910,7 +1963,9 @@ function inspectCopyInstall(root, channelRoot) {
     }
   }
 
-  if (hasCopy) {
+  if (renderedHookManifest) {
+    collectRenderedHookHashes(root, renderedHookManifest.rel, renderedHookManifest.version, addHash);
+  } else if (hasCopy) {
     // A cloned copy-mode consumer has tracked metadata but no .install-local.json;
     // opt-in hooks aren't listed in metadata.artifacts, so allow unmodified copies
     // matching the shipped hook scripts when switching copy -> linked.
@@ -2355,6 +2410,9 @@ async function linkedInstall(opts) {
     if (!opts[spec.label] && missingEvents.length === spec.events.length) continue;
     if (!effectiveClaudePersona)
       throw new Error(`managed ${spec.label} hook requires its explicit MCP persona`);
+    // A migration or refresh keeps the configured events. An explicit opt-in
+    // also installs any missing events for that hook.
+    if (!opts[spec.label]) continue;
     for (const event of missingEvents) {
       settingsCfg.hooks ??= {};
       settingsCfg.hooks[event] ??= [];

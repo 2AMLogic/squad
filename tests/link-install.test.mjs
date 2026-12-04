@@ -802,6 +802,92 @@ test("receipt-free clones protect edits to either copy of tracked metadata", () 
   run("bash", [installSh, ...link, "--check"]);
 });
 
+test("receipt-free clones migrate rendered 0.19.50 hooks and preserve edits", () => {
+  const seed = initGitRepo("rendered-hooks-seed");
+  const persona = "reviewer-$1";
+  // A per-user release omits SQUAD_RUNTIME from MCP. Its old absolute path
+  // need not exist on the machine migrating the clone.
+  const env = { ...baseEnv, SQUAD_HOME: toolRoot, SQUAD_CLAUDE_PERSONA: persona };
+  const current = join(toolRoot, "current");
+  symlinkSync(stableChannel, current);
+  try {
+    run("bash", [join(current, "install.sh"), "--no-codex", "--reentry", "--inbox", seed], { env });
+  } finally {
+    rmSync(current);
+  }
+  const scripts = ["reentry", "inbox"].map(label => {
+    const name = `squad-${label}.sh`;
+    const rel = `.claude/hooks/${name}`;
+    const token = label.toUpperCase();
+    const template = readFileSync(join(repoRoot, "tests/fixtures/v0.19.50", name), "utf8");
+    writeFileSync(join(seed, rel), template
+      .replaceAll(`__SQUAD_${token}_JS__`, `/original host/current/dist/${label}-hook.js`)
+      .replaceAll(`__SQUAD_${token}_PERSONA__`, 'reviewer-\\$1'));
+    return rel;
+  });
+  for (const dir of [".claude", ".agents"]) {
+    const path = join(seed, dir, "skills/squad/install-metadata.json");
+    const meta = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...meta, version: "0.19.50", commit: "7ef1b58f" }, null, 2) + "\n");
+  }
+  const settingsRel = ".claude/settings.json";
+  const settings = JSON.parse(readFileSync(join(seed, settingsRel), "utf8"));
+  settings.hooks.Stop[0].hooks[0].timeout = 40;
+  writeFileSync(join(seed, settingsRel), JSON.stringify({ hooks: { Stop: settings.hooks.Stop } }));
+  run("git", ["add", "-A"], { cwd: seed });
+  // The inbox hook can also be opted into after the manifest was recorded.
+  run("git", ["rm", "-q", "--cached", "--", scripts[1]], { cwd: seed });
+  run("git", ["commit", "-qm", "legacy copy install"], { cwd: seed });
+  delete settings.hooks.UserPromptSubmit;
+  writeFileSync(join(seed, settingsRel), JSON.stringify(settings, null, 2) + "\n");
+  run("git", ["add", "--", scripts[1], settingsRel], { cwd: seed });
+  run("git", ["commit", "-qm", "opt into inbox"], { cwd: seed });
+
+  const link = [join(stableChannel, "install.sh"), "--link", "--root", linkRoot];
+  const clean = join(scratch, "rendered-hooks-clean");
+  run("git", ["clone", "-q", seed, clean]);
+  assert.equal(existsSync(join(clean, ".claude/skills/squad/.install-local.json")), false);
+  run("bash", [...link, clean]);
+  assert.equal(JSON.parse(readFileSync(join(clean, ".mcp.json"))).mcpServers.squad.env.SQUAD_PERSONA, persona);
+  for (const [event, [group]] of Object.entries(settings.hooks)) {
+    const name = event === "Stop" ? "squad-reentry.sh" : "squad-inbox.sh";
+    group.hooks[0].command = expectedHookCommand(join(stableChannel, "hooks", name));
+  }
+  assert.deepEqual(JSON.parse(readFileSync(join(clean, settingsRel))), settings);
+  for (const rel of scripts) assert.equal(existsSync(join(clean, rel)), false);
+  run("bash", [...link, clean]);
+  assert.deepEqual(JSON.parse(readFileSync(join(clean, settingsRel))), settings);
+
+  const edited = join(scratch, "rendered-hooks-edited");
+  run("git", ["clone", "-q", seed, edited]);
+  const edit = (rel, before, after) => {
+    const path = join(edited, rel);
+    writeFileSync(path, readFileSync(path, "utf8").replace(before, after));
+  };
+  edit(scripts[0], "/original host/", "/another host/");
+  edit(scripts[1], "exit 0", "exit 1");
+  const refused = (target = edited) => {
+    const before = snapshot(target);
+    const result = run("bash", [...link, target], { code: 1 });
+    for (const rel of scripts) assert.ok(result.stderr.includes(rel), result.stderr);
+    assert.equal(snapshot(target), before);
+  };
+  refused();
+  run("git", ["add", "--", ...scripts], { cwd: edited });
+  run("git", ["restore", "--source=HEAD", "--worktree", "--", ...scripts], { cwd: edited });
+  refused();
+  run("git", ["restore", "--worktree", "--", ...scripts], { cwd: edited });
+  edit(scripts[0], "reviewer-", "different-");
+  run("git", ["add", "--", scripts[0]], { cwd: edited });
+  run("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "custom hooks"], { cwd: edited });
+  refused();
+  // With only the latest commit available, Git cleanliness alone proves
+  // neither the recorded persona nor the body came from the release.
+  const shallow = join(scratch, "rendered-hooks-shallow");
+  run("git", ["clone", "-q", "--depth=1", "--no-local", edited, shallow]);
+  refused(shallow);
+});
+
 test("copy-to-linked accepts clean CRLF payloads and preserves edits in fresh clones", () => {
   for (const useAttributes of [true, false]) {
     const seed = initGitRepo("copy-eol-seed-" + useAttributes);
