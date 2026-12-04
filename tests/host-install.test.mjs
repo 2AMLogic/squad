@@ -101,8 +101,10 @@ test("--host installs versions/<version> from the release build, rendered for no
   // pnpm's install record carries a timestamp and this machine's paths.
   for (const name of readdirSync(join(tree, "node_modules")))
     assert.doesNotMatch(name, /^\.modules\.yaml$|^\.pnpm-workspace-state/, name);
-  // Hooks keep their unrendered tokens: the consumer is resolved at run time.
-  assert.match(readFileSync(join(tree, "hooks/squad-reentry.sh"), "utf8"), /__SQUAD_REENTRY_JS__/);
+  // Every consumer shares this version tree, so the host must package the hooks verbatim.
+  for (const hook of ["squad-reentry.sh", "squad-inbox.sh", "squad-mcp.mjs"]) {
+    assert.deepEqual(readFileSync(join(tree, "hooks", hook)), readFileSync(resolve("hooks", hook)), hook);
+  }
   const runtime = spawnSync(process.execPath, ["-e", "import('./dist/mcp.js')"], {
     cwd: tree,
     encoding: "utf8",
