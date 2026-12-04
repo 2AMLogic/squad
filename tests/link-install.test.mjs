@@ -867,6 +867,42 @@ test("linked check verifies each explicitly requested hook in its own event", ()
   }
 });
 
+test("linked check compares requested personas to the pins in each runtime", () => {
+  const target = initGitRepo("check-personas");
+  const link = [installSh, "--link", "--root", linkRoot, target];
+  const hooks = ["--reentry", "--inbox"];
+  const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "judge", SQUAD_OPENCODE_PERSONA: "builder" };
+  run("bash", [...link, ...hooks], { env });
+  run("bash", [installSh, "--check", ...hooks, target]);
+
+  for (const value of [undefined, "someone-else"]) {
+    for (const [file, table, envKey] of [
+      [".mcp.json", "mcpServers", "env"], ["opencode.json", "mcp", "environment"],
+    ]) {
+      const path = join(target, file);
+      const cfg = JSON.parse(readFileSync(path, "utf8"));
+      cfg[table].squad[envKey].SQUAD_PERSONA = value;
+      writeFileSync(path, JSON.stringify(cfg));
+    }
+    const before = snapshot(target);
+    for (const flags of [[], hooks]) {
+      const result = run("bash", [...link, "--check", ...flags], { env, code: 1 });
+      assert.match(result.stderr, /\.mcp\.json.*SQUAD_PERSONA/);
+      assert.match(result.stderr, /opencode\.json.*SQUAD_PERSONA/);
+    }
+    if (value === undefined) {
+      for (const flag of hooks) {
+        const missing = run("bash", [installSh, "--check", flag, target], { code: 1 });
+        assert.match(missing.stderr, /\.mcp\.json.*SQUAD_PERSONA/);
+      }
+      run("bash", [installSh, "--check", target]);
+    }
+    assert.equal(snapshot(target), before);
+    run("bash", [...link, ...hooks], { env });
+    run("bash", [...link, "--check", ...hooks], { env });
+  }
+});
+
 test("hook refresh, both switches and linked uninstall preserve customized hook groups", () => {
   const consumer = initGitRepo("custom-hooks");
   const copy = [installSh, "--no-codex", consumer];
@@ -914,6 +950,34 @@ test("external launchers survive linked install even with a stale copy receipt",
     run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
     for (const [file, cfg] of Object.entries(configs))
       assert.deepEqual(JSON.parse(readFileSync(join(consumer, file), "utf8")), cfg);
+  }
+});
+
+test("independent squad launchers survive linked uninstall and switching to copy", () => {
+  for (const operation of ["uninstall", "switch", "switch-from-four-links"]) {
+    const switching = operation !== "uninstall";
+    const target = initGitRepo("team-launcher-" + operation);
+    const args = ["team-launcher.cjs"];
+    writeFileSync(join(target, args[0]), 'console.log("team launcher");');
+    const configs = {
+      ".mcp.json": { mcpServers: { squad: { command: "node", args, env: { SQUAD_PERSONA: "judge" } } } },
+      "opencode.json": { mcp: { squad: { type: "local", command: ["node", ...args] } } },
+    };
+    for (const [file, cfg] of Object.entries(configs))
+      writeFileSync(join(target, file), JSON.stringify(cfg));
+    const link = [installSh, "--link", "--root", linkRoot, "--inbox", target];
+    if (operation === "switch-from-four-links") link.push("--no-opencode");
+    run("bash", link, { env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "judge" } });
+    const argsForRemoval = switching ? [installSh, "--no-codex", "--no-link", target] : [uninstallSh, target];
+    const before = snapshot(target);
+    run("bash", [...argsForRemoval, "--dry-run"]);
+    assert.equal(snapshot(target), before);
+    run("bash", argsForRemoval);
+    assert.equal(existsSync(join(target, ".claude/squad-install-metadata.json")), false);
+    assert.equal(existsSync(join(target, ".claude/hooks/squad-mcp.mjs")), switching);
+    for (const [file, cfg] of Object.entries(configs))
+      assert.equal(readFileSync(join(target, file), "utf8"), JSON.stringify(cfg));
+    assert.equal(run("node", args, { cwd: target }).stdout.trim(), "team launcher");
   }
 });
 
@@ -1187,6 +1251,7 @@ test("linked removal refuses before deleting surviving server and hook dependenc
   writeFileSync(mcpPath, JSON.stringify(mcp));
   const ocPath = join(consumer, "opencode.json");
   const oc = JSON.parse(readFileSync(ocPath, "utf8"));
+  oc.mcp.squad.command = ["node", launcher];
   oc.mcp.other = { type: "local", command: ["node", join(consumer, launcher)] };
   writeFileSync(ocPath, JSON.stringify(oc));
   writeFileSync(join(consumer, "opencode.jsonc"), "// local settings\n" + JSON.stringify({ mcp: { extra: oc.mcp.other } }));
@@ -1202,7 +1267,7 @@ test("linked removal refuses before deleting surviving server and hook dependenc
     const res = run("bash", args, { code: 1 });
     for (const location of [
       ".mcp.json:mcpServers/squad", ".mcp.json:mcpServers/other",
-      "opencode.json:mcp/other", "opencode.jsonc:mcp/extra",
+      "opencode.json:mcp/squad", "opencode.json:mcp/other", "opencode.jsonc:mcp/extra",
       "settings.local.json:hooks/Stop", "settings.local.json:hooks/SessionStart",
     ]) assert.ok(res.stderr.includes(location + " still uses"), res.stderr);
     assert.equal(snapshot(consumer), before);

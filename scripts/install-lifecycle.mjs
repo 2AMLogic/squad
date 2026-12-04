@@ -596,6 +596,9 @@ class Scope {
       text = this.plan.read(path),
       cfg = parseJson(text, path),
       prior = this.old.fragments?.[rel];
+    // A mode switch must leave the launcher's environment and ownership with
+    // the consumer when the linked removal kept its server.
+    if (this.plan.removal?.preserved.externalServerFiles.has(path)) return cfg;
     if (
       prior &&
       (prior.kind !== "fields" ||
@@ -960,10 +963,8 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   if (process.env.SQUAD_CLAUDE_PERSONA || oldPin)
     fields["mcpServers/squad/env/SQUAD_PERSONA"] =
       process.env.SQUAD_CLAUDE_PERSONA || oldPin;
-  const beforeMcp = parseJson(
-    plan.read(plan.path(opts.target, ".mcp.json")),
-    ".mcp.json",
-  );
+  const mcpPath = plan.path(opts.target, ".mcp.json");
+  const beforeMcp = parseJson(plan.read(mcpPath), ".mcp.json");
   const previousLauncher = scope.old.fragments?.[".mcp.json"]?.values;
   // A receipt-less entry in the exact form a pre-receipt release wrote
   // (`node <this runtime>`) is ours to migrate; any other is the user's.
@@ -983,12 +984,13 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   )
     fields["mcpServers/squad/env/SQUAD_PERSONA"] =
       legacyServer.env.SQUAD_PERSONA;
-  const externalLauncher =
+  const externalLauncher = removal?.preserved.externalServerFiles.has(mcpPath) || (
     !legacyLauncher &&
     (beforeMcp.mcpServers?.squad?.command !== undefined ||
       beforeMcp.mcpServers?.squad?.args !== undefined) &&
     !previousLauncher?.["mcpServers/squad/command"] &&
-    !previousLauncher?.["mcpServers/squad/args"];
+    !previousLauncher?.["mcpServers/squad/args"]
+  );
   const launcherKeys = ["mcpServers/squad/command", "mcpServers/squad/args"];
   // SQUAD_RUNTIME only means anything to the managed launcher, so it follows
   // command/args: never injected into an unmanaged one, retained with them.
@@ -2472,6 +2474,7 @@ function planLinkedUninstall(opts, oldMeta) {
   const conflicts = [];
   const messages = [];
   const preserved = {
+    externalServerFiles: new Set(),
     claudePersona: undefined,
     opencodePersona: undefined,
     reentry: false,
@@ -2502,9 +2505,9 @@ function planLinkedUninstall(opts, oldMeta) {
     const mcpCfg = parseJson(mcpBefore, mcpPath);
     const squad = mcpCfg.mcpServers?.squad;
     if (squad !== undefined) {
+      if (typeof squad?.env?.SQUAD_PERSONA === "string")
+        preserved.claudePersona = squad.env.SQUAD_PERSONA;
       if (Array.isArray(squad?.args) && ownsLinkedLauncher([squad.command, ...squad.args], oldMeta)) {
-        if (typeof squad.env?.SQUAD_PERSONA === "string")
-          preserved.claudePersona = squad.env.SQUAD_PERSONA;
         removeLinkedServer(mcpCfg.mcpServers, "env", ["command", "args"],
           switching, `${mcpPath}:mcpServers/squad`);
         if (Object.keys(mcpCfg.mcpServers).length === 0)
@@ -2514,14 +2517,15 @@ function planLinkedUninstall(opts, oldMeta) {
           content: Object.keys(mcpCfg).length === 0 ? null : json(mcpCfg),
         });
       } else {
-        conflicts.push(`${mcpPath}:mcpServers/squad was customized`);
+        preserved.externalServerFiles.add(mcpPath);
       }
     }
   }
 
   // opencode.json
   const ocPath = join(target, "opencode.json");
-  const ocBefore = oldMeta.opencode !== false && fs.lstatSync(ocPath, { throwIfNoEntry: false })?.isFile()
+  const inspectOpenCode = oldMeta.opencode !== false || (switching && opts.opencode);
+  const ocBefore = inspectOpenCode && fs.lstatSync(ocPath, { throwIfNoEntry: false })?.isFile()
     ? read(safePath(target, "opencode.json")) : null;
   if (ocBefore !== null) {
     let ocCfg = null;
@@ -2532,7 +2536,7 @@ function planLinkedUninstall(opts, oldMeta) {
     }
     if (ocCfg && ocCfg.mcp?.squad !== undefined) {
       const squad = ocCfg.mcp.squad;
-      if (ownsLinkedOpenCodeServer(squad, oldMeta)) {
+      if (oldMeta.opencode !== false && ownsLinkedOpenCodeServer(squad, oldMeta)) {
         if (typeof squad.environment?.SQUAD_PERSONA === "string")
           preserved.opencodePersona = squad.environment.SQUAD_PERSONA;
         removeLinkedServer(ocCfg.mcp, "environment", ["type", "command"],
@@ -2542,8 +2546,8 @@ function planLinkedUninstall(opts, oldMeta) {
           before: ocBefore,
           content: Object.keys(ocCfg).length === 0 ? null : json(ocCfg),
         });
-      } else if (ownedOpenCodeLink) {
-        conflicts.push(`${ocPath}:mcp/squad was customized`);
+      } else {
+        preserved.externalServerFiles.add(ocPath);
       }
     }
   }
@@ -2750,14 +2754,25 @@ function linkedCheck(opts, meta, overrides = {}) {
   if (mcpSquad?.command !== "node" || !equal(mcpSquad.args, args) || mcpSquad.env?.SQUAD_RUNTIME)
     problems.push(`.mcp.json does not wire linked channel ${channelRoot}`);
 
+  const requestedHooks = linkedHookSpecs.filter(spec => opts[spec.label]);
+  function checkPersona(file, pin, expected, requiredForHooks = false) {
+    if (!expected && !requiredForHooks) return;
+    if (typeof pin !== "string" || !pin.trim())
+      problems.push(`${file} is missing a SQUAD_PERSONA pin`);
+    else if (expected && pin !== expected)
+      problems.push(`${file} pins SQUAD_PERSONA to ${pin}, expected ${expected}`);
+  }
+  checkPersona(".mcp.json", mcpSquad?.env?.SQUAD_PERSONA,
+    process.env.SQUAD_CLAUDE_PERSONA, requestedHooks.length > 0);
+
   if (opencode) {
     const ocText = read(safePath(opts.target, "opencode.json"));
     const server = parseJson(ocText, "opencode.json").mcp?.squad;
     if (server?.type !== "local" || !equal(server.command, ["node", ...args]) || server.environment?.SQUAD_RUNTIME)
       problems.push(`opencode.json does not wire linked channel ${channelRoot}`);
+    checkPersona("opencode.json", server?.environment?.SQUAD_PERSONA, process.env.SQUAD_OPENCODE_PERSONA);
   }
 
-  const requestedHooks = linkedHookSpecs.filter(spec => opts[spec.label]);
   if (requestedHooks.length) {
     const path = safePath(opts.target, ".claude/settings.json");
     const settings = parseJson(read(path), path);
