@@ -4,6 +4,8 @@ import { spawnSync } from "node:child_process";
 
 // scripts/release-install.sh installs the `pnpm pack` tarball, so the tarball
 // must carry everything install.sh needs to run from the installed release (#168).
+// scripts/host-install.sh (linked mode, #357) sources release-install.sh for the
+// shared build, so both must ship together.
 test("packed release ships the installer inputs", () => {
   const result = spawnSync("pnpm", ["pack", "--dry-run", "--json"], {
     encoding: "utf8",
@@ -17,6 +19,8 @@ test("packed release ships the installer inputs", () => {
     "uninstall.sh",
     "scripts/install-lifecycle.mjs",
     "scripts/legacy-hashes.json",
+    "scripts/release-install.sh",
+    "scripts/host-install.sh",
     "VERSION",
     "dist/index.js",
     "hooks/squad-mcp.mjs",
