@@ -42,7 +42,7 @@ const object = (value) =>
 const DEFAULT_LINK_ROOT = "/opt/2amlogic";
 const LINKED_METADATA_REL = ".claude/squad-install-metadata.json";
 const LINKED_LAYOUT_VERSION = 1;
-const linkedHookSpecs = [
+const hookSpecs = [
   { label: "reentry", script: "squad-reentry.sh", events: ["Stop"] },
   { label: "inbox", script: "squad-inbox.sh", events: ["PostToolUse", "UserPromptSubmit"] },
 ];
@@ -870,9 +870,14 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     plan.note(
       "note: installing from a development clone; agents' squad MCP will break when it is cleaned or switched. Use scripts/release-install.sh and install from its 'current' path (SQUAD_DEV=1 silences this)",
     );
-  const hookRel = ".claude/hooks/squad-reentry.sh";
-  const inboxRel = ".claude/hooks/squad-inbox.sh";
-  const allowed = new Set([...artifacts.keys(), ...opencodeRels, ...metaPaths, hookRel, inboxRel]);
+  const hooks = hookSpecs.map(spec => ({
+    ...spec,
+    rel: `.claude/hooks/${spec.script}`,
+    selectedEvents: spec.events.filter(event =>
+      opts[spec.label] || removal?.preserved.hookEvents.has(event)
+    ),
+  }));
+  const allowed = new Set([...artifacts.keys(), ...opencodeRels, ...metaPaths, ...hooks.map(hook => hook.rel)]);
   // A real .agents directory may link its skills to another project's defaults.
   // Keep the full allowlist for validating receipts, but never inspect the target.
   const agentsDir = join(opts.target, ".agents");
@@ -1078,14 +1083,14 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     }
   }
   opencodeConfig(scope, plan, opts, opencodeOn, copyLauncherRel, portableRuntime);
-  for (const flag of ["reentry", "inbox"])
+  for (const { label, selectedEvents } of hooks)
     if (
-      opts[flag] &&
+      selectedEvents.length &&
       cfg.mcpServers?.squad?.env?.SQUAD_PERSONA !==
         process.env.SQUAD_CLAUDE_PERSONA
     )
       throw new Error(
-        `--${flag} persona conflicts with preserved MCP configuration`,
+        `--${label} persona conflicts with preserved MCP configuration`,
       );
   const canonicalBlock = fs.readFileSync(
     join(source, "skills/squad/instructions.md"),
@@ -1112,26 +1117,11 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   // Both are copied verbatim: each resolves its payload and its persona at run
   // time, from SQUAD_PERSONA / SQUAD_RUNTIME and the consumer's .mcp.json
   // (#357), so nothing in a shipped hook is rendered for one consumer.
-  const hooks = [
-    {
-      rel: hookRel,
-      source: "hooks/squad-reentry.sh",
-      label: "reentry",
-      events: ["Stop"],
-      requested: opts.reentry || Boolean(scope.old.files?.[hookRel]),
-    },
-    {
-      rel: inboxRel,
-      source: "hooks/squad-inbox.sh",
-      label: "inbox",
-      events: ["PostToolUse", "UserPromptSubmit"],
-      requested: opts.inbox || Boolean(scope.old.files?.[inboxRel]),
-    },
-  ];
+  const needsScript = hook => hook.selectedEvents.length > 0 || Boolean(scope.old.files?.[hook.rel]);
   // Custom MCP launchers own their environment. Keep the source for their
   // copied hooks in the consumer's private receipt, with the same relocation
   // rules as a managed launcher. Release installs use the per-user default.
-  if (externalLauncher && portableRuntime && hooks.some((hook) => hook.requested))
+  if (externalLauncher && portableRuntime && hooks.some(needsScript))
     scope.next.hookRuntime = portableRuntime;
 
   // One pass over .claude/settings.json for every event of every hook: the
@@ -1144,7 +1134,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
         event,
         command: `\${CLAUDE_PROJECT_DIR}/${hook.rel}`,
         linkedCommand: linkedMeta && linkedHookCommand(
-          linkedMeta.link_root, linkedMeta.channel, basename(hook.rel),
+          linkedMeta.link_root, linkedMeta.channel, hook.script,
         ),
         // Receipt key: the legacy reentry receipt is keyed by the bare file so
         // existing installations keep their ownership record.
@@ -1152,12 +1142,16 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
           hook.label === "reentry"
             ? ".claude/settings.json"
             : `.claude/settings.json#${event}`,
-        requested: hook.requested,
+        // On uninstall, inspect all bindings that could still use the file.
+        // On install, owning the shared script does not opt into another event.
+        requested: opts.action === "uninstall"
+          ? needsScript(hook)
+          : hook.selectedEvents.includes(event),
       })),
     ),
   );
   for (const hook of hooks) {
-    if (!hook.requested) continue;
+    if (!needsScript(hook)) continue;
     const stillWired = hook.events.some((event) =>
       retained.get(
         hook.label === "reentry"
@@ -1182,7 +1176,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
       throw new Error(
         `managed ${hook.label} hook requires its explicit MCP persona`,
       );
-    scope.file(hook.rel, fs.readFileSync(join(source, hook.source), "utf8"), 0o755);
+    scope.file(hook.rel, fs.readFileSync(join(source, "hooks", hook.script), "utf8"), 0o755);
   }
   gitignore(scope);
   const metadata = copyMetadata({ version, commit, artifacts });
@@ -1792,27 +1786,30 @@ function unchangedInIndex(root, rel) {
 }
 
 // Before 0.19.51 the copy installer substituted two literals into each hook.
-// Its tracked manifest omits the rendered bytes. Recover them from the commit
-// that recorded the installation, even if the original machine is gone.
+// Its tracked manifest omits the rendered bytes. Use the runtime path from
+// the original install and the MCP pin recorded when the hook last changed.
 function collectRenderedHookHashes(root, manifest, version, addHash) {
   const installCommit = gitText(root, "log", "-1", "--format=%H", "--", manifest)?.trim();
   if (!installCommit) return;
-  for (const { label, script } of linkedHookSpecs) {
+  for (const { label, script } of hookSpecs) {
     const firstVersion = label === "inbox" ? "0.19.0" : "0.6.0";
     if ((compareSemver(version, firstVersion) ?? -1) < 0) continue;
     const rel = `.claude/hooks/${script}`;
     const committed = gitText(root, "cat-file", "blob", `HEAD:./${rel}`);
     if (committed === null || !unchangedInIndex(root, rel)) continue;
-    let revision = installCommit;
-    let installed = gitText(root, "cat-file", "blob", `${revision}:./${rel}`);
+    let installedAt = installCommit;
+    let installed = gitText(root, "cat-file", "blob", `${installedAt}:./${rel}`);
     if (installed === null) {
       // A later opt-in adds the hook without changing the release manifest.
-      revision = gitText(root, "log", "-1", "--diff-filter=A", "--format=%H", "--", rel)?.trim();
-      if (!revision) continue;
-      installed = gitText(root, "cat-file", "blob", `${revision}:./${rel}`);
+      installedAt = gitText(root, "log", "-1", "--diff-filter=A", "--format=%H", "--", rel)?.trim();
+      if (!installedAt) continue;
+      installed = gitText(root, "cat-file", "blob", `${installedAt}:./${rel}`);
+      if (installed === null) continue;
     }
-    if (installed !== committed) continue;
-    const mcp = gitText(root, "cat-file", "blob", `${revision}:./.mcp.json`);
+    const pinCommit = committed === installed ? installedAt
+      : gitText(root, "log", "-1", "--format=%H", "--", rel)?.trim();
+    if (!pinCommit) continue;
+    const mcp = gitText(root, "cat-file", "blob", `${pinCommit}:./.mcp.json`);
     let persona;
     try {
       persona = JSON.parse(mcp)?.mcpServers?.squad?.env?.SQUAD_PERSONA;
@@ -1823,17 +1820,19 @@ function collectRenderedHookHashes(root, manifest, version, addHash) {
 
     // Undo exactly the two substitutions made by the release installer.
     // Shell escapes in the old absolute path and persona are data here.
-    const body = normalizeLineEndings(installed);
-    const path = /^SQUAD_(?:INBOX|REENTRY)_JS="(\/(?:[^"\\$`\r\n]|\\["\\$`])*)"$/m.exec(body)?.[1];
+    const body = normalizeLineEndings(committed);
+    const installedBody = normalizeLineEndings(installed);
+    const path = /^SQUAD_(?:INBOX|REENTRY)_JS="(\/(?:[^"\\$`\r\n]|\\["\\$`])*)"$/m.exec(installedBody)?.[1];
     if (!path?.endsWith(`/dist/${label}-hook.js`)) continue;
     const token = `SQUAD_${label.toUpperCase()}`;
     const quotedPersona = persona.replace(/[\\"$`]/g, "\\$&");
     const pin = ': "${SQUAD_PERSONA:=' + quotedPersona + '}"';
-    if (!body.includes(pin)) continue;
+    const runtime = `${token}_JS="${path}"`;
+    if (!body.includes(runtime) || !body.includes(pin)) continue;
     const template = body
-      .replace(`${token}_JS="${path}"`, `${token}_JS="__${token}_JS__"`)
+      .replace(runtime, `${token}_JS="__${token}_JS__"`)
       .replace(pin, ': "${SQUAD_PERSONA:=__' + token + '_PERSONA__}"');
-    if (hash(template) === legacy.hookTemplates[label]) addHash(rel, hash(installed));
+    if (hash(template) === legacy.hookTemplates[label]) addHash(rel, hash(committed));
   }
 }
 
@@ -2396,7 +2395,7 @@ async function linkedInstall(opts) {
   if (settingsCfg.hooks !== undefined && !object(settingsCfg.hooks))
     throw new Error("settings.hooks must be an object");
   const originalSettings = json(settingsCfg);
-  for (const spec of linkedHookSpecs) {
+  for (const spec of hookSpecs) {
     const command = linkedHookCommand(linkRoot, channel, spec.script);
     const managed = [command, `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${spec.script}`];
     if (oldMeta) managed.push(linkedHookCommand(oldMeta.link_root, oldMeta.channel, spec.script));
@@ -2600,8 +2599,7 @@ function planLinkedUninstall(opts, oldMeta) {
     instructionBlocks: new Map(),
     claudePersona: undefined,
     opencodePersona: undefined,
-    reentry: false,
-    inbox: false,
+    hookEvents: new Set(),
   };
 
   const ownedOpenCodeLink = oldMeta.opencode !== false && ownsOpenCodeLink(target, oldChannelRoot);
@@ -2682,7 +2680,7 @@ function planLinkedUninstall(opts, oldMeta) {
     const settingsCfg = parseJson(settingsBefore, settingsPath);
     if (object(settingsCfg.hooks)) {
       let changed = false;
-      for (const { label, script, events } of linkedHookSpecs) {
+      for (const { script, events } of hookSpecs) {
         for (const event of events) {
           const list = settingsCfg.hooks[event];
           if (!Array.isArray(list)) continue;
@@ -2690,7 +2688,7 @@ function planLinkedUninstall(opts, oldMeta) {
           const matches = hook => hook?.type === "command" && hook.command === command;
           const kept = list.filter(group => {
             if (!Array.isArray(group?.hooks) || !group.hooks.some(matches)) return true;
-            preserved[label] = true;
+            preserved.hookEvents.add(event);
             // The copy writer migrates these commands in place and records ownership.
             if (switching) return true;
             changed = true;
@@ -2866,7 +2864,7 @@ function linkedCheck(opts, meta, overrides = {}) {
   if (mcpSquad?.command !== "node" || !equal(mcpSquad.args, args) || mcpSquad.env?.SQUAD_RUNTIME)
     problems.push(`.mcp.json does not wire linked channel ${channelRoot}`);
 
-  const requestedHooks = linkedHookSpecs.filter(spec => opts[spec.label]);
+  const requestedHooks = hookSpecs.filter(spec => opts[spec.label]);
   function checkPersona(file, pin, expected, requiredForHooks = false) {
     if (!expected && !requiredForHooks) return;
     if (typeof pin !== "string" || !pin.trim())
@@ -2988,12 +2986,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
       process.env.SQUAD_CLAUDE_PERSONA = removal.preserved.claudePersona;
     if (!process.env.SQUAD_OPENCODE_PERSONA && removal.preserved.opencodePersona)
       process.env.SQUAD_OPENCODE_PERSONA = removal.preserved.opencodePersona;
-    const copyOpts = {
-      ...opts,
-      reentry: opts.reentry || removal.preserved.reentry,
-      inbox: opts.inbox || removal.preserved.inbox,
-    };
-    await copyLifecycle(copyOpts, { linkedMeta: oldMeta, removal, applyRemoval });
+    await copyLifecycle(opts, { linkedMeta: oldMeta, removal, applyRemoval });
   } catch (error) {
     throw rollbackFailure(error, restore());
   } finally {

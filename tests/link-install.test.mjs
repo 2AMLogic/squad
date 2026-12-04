@@ -858,6 +858,25 @@ test("receipt-free clones migrate rendered 0.19.50 hooks and preserve edits", ()
   run("bash", [...link, clean]);
   assert.deepEqual(JSON.parse(readFileSync(join(clean, settingsRel))), settings);
 
+  // Refreshing the same release with a new pin rewrites just MCP and the two
+  // rendered hooks. The original manifest and runtime paths stay the same.
+  const updatedPersona = 'updated-"reviewer"';
+  const mcpPath = join(seed, ".mcp.json");
+  const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+  mcp.mcpServers.squad.env.SQUAD_PERSONA = updatedPersona;
+  writeFileSync(mcpPath, JSON.stringify(mcp, null, 2) + "\n");
+  for (const rel of scripts) {
+    const path = join(seed, rel);
+    writeFileSync(path, readFileSync(path, "utf8").replace('reviewer-\\$1', 'updated-\\"reviewer\\"'));
+  }
+  run("git", ["commit", "-qam", "refresh the installed persona"], { cwd: seed });
+  const refreshed = join(scratch, "rendered-hooks-refreshed");
+  run("git", ["clone", "-q", seed, refreshed]);
+  run("bash", [...link, refreshed]);
+  run("bash", [...link, refreshed, "--check"]);
+  assert.equal(JSON.parse(readFileSync(join(refreshed, ".mcp.json"))).mcpServers.squad.env.SQUAD_PERSONA, updatedPersona);
+  assert.deepEqual(JSON.parse(readFileSync(join(refreshed, settingsRel))), settings);
+
   const edited = join(scratch, "rendered-hooks-edited");
   run("git", ["clone", "-q", seed, edited]);
   const edit = (rel, before, after) => {
@@ -877,9 +896,11 @@ test("receipt-free clones migrate rendered 0.19.50 hooks and preserve edits", ()
   run("git", ["restore", "--source=HEAD", "--worktree", "--", ...scripts], { cwd: edited });
   refused();
   run("git", ["restore", "--worktree", "--", ...scripts], { cwd: edited });
-  edit(scripts[0], "reviewer-", "different-");
-  run("git", ["add", "--", scripts[0]], { cwd: edited });
   run("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "custom hooks"], { cwd: edited });
+  refused();
+  edit(scripts[0], "/another host/", "/original host/");
+  edit(scripts[0], "updated-", "different-");
+  run("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "custom hook persona"], { cwd: edited });
   refused();
   // With only the latest commit available, Git cleanliness alone proves
   // neither the recorded persona nor the body came from the release.
@@ -1186,6 +1207,31 @@ test("linked check compares requested personas to the pins in each runtime", () 
     assert.equal(snapshot(target), before);
     run("bash", [...link, ...hooks], { env });
     run("bash", [...link, "--check", ...hooks], { env });
+  }
+});
+
+test("linked and copy installs preserve each inbox event until an explicit opt-in", () => {
+  for (const disabled of ["PostToolUse", "UserPromptSubmit"]) {
+    const target = initGitRepo("partial-inbox-" + disabled);
+    const copy = [installSh, "--no-codex", "--no-link", target];
+    const link = [installSh, "--link", "--root", linkRoot, target];
+    const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "inbox-reviewer" };
+    run("bash", [...link, "--inbox"], { env });
+    const path = join(target, ".claude/settings.json");
+    const linked = JSON.parse(readFileSync(path, "utf8"));
+    delete linked.hooks[disabled];
+    writeFileSync(path, JSON.stringify(linked));
+    const copied = structuredClone(linked);
+    const [group] = Object.values(copied.hooks)[0];
+    group.hooks[0].command = "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-inbox.sh";
+    for (const args of [copy, copy, link]) {
+      run("bash", args);
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), args === link ? linked : copied);
+      run("bash", [...args, "--check"]);
+    }
+    run("bash", [...copy, "--inbox"], { env });
+    copied.hooks[disabled] = [group];
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), copied);
   }
 });
 
