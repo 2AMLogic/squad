@@ -38,7 +38,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.49" });
+  const server = new McpServer({ name: "squad", version: "0.19.50" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -193,10 +193,19 @@ export async function runMcpServer(): Promise<void> {
     "squad_node_get",
     {
       description:
-        "Read one research node, immutable content revisions, dependencies, declared artifacts, science evidence and current/stale bank links. Banked and independently reviewed are separate facts. Does not mutate room state.",
+        "Read one research node, its ordered revision metadata (a revision's original content is squad_node_revision), dependencies, declared artifacts, science evidence and current/stale bank links. Banked and independently reviewed are separate facts. Does not mutate room state.",
       inputSchema: { id: z.number().int().positive() },
     },
     async ({ id }) => json(squad.nodeGet(id)),
+  );
+  server.registerTool(
+    "squad_node_revision",
+    {
+      description:
+        "Read one stored revision's original content on demand: the card fields as of that revision, the node metadata, and the evidence and transitions the card had reached then. squad_node_get lists the revisions; use this for one revision's content. Does not mutate room state.",
+      inputSchema: { id: z.number().int().positive(), revision: z.number().int().positive() },
+    },
+    async ({ id, revision }) => json(squad.nodeRevision(id, revision)),
   );
   server.registerTool(
     "squad_node_list",

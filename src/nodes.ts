@@ -80,10 +80,13 @@ export interface NodeMetadata {
   dependencies: number[];
   artifacts: NodeArtifact[];
 }
+/**
+ * A stored revision's provenance. Its content is read on demand with
+ * {@link nodeRevision}, never together with the node.
+ */
 export interface NodeRevision {
   card_id: number;
   revision: number;
-  content: Record<string, unknown>;
   actor: string | null;
   session_id: string | null;
   ts: string;
@@ -102,23 +105,90 @@ export function nodeMetadata(db: DatabaseSync, id: number): NodeMetadata {
       }
     : { dependencies: [], artifacts: [] };
 }
-function content(db: DatabaseSync, id: number): Record<string, unknown> {
+/**
+ * A revision's content: the card fields as of the revision, plus the evidence
+ * and transitions the card had reached.
+ */
+export interface NodeContent {
+  card: Record<string, unknown>;
+  dependencies: number[];
+  artifacts: NodeArtifact[];
+  evidence: Record<string, unknown>[];
+  transitions: Record<string, unknown>[];
+}
+export interface NodeRevisionDetail extends NodeRevision {
+  content: NodeContent;
+}
+/**
+ * What a revision stores (#378): the card fields and node metadata next to
+ * the highest evidence and transition ids the card had reached. Both lists are
+ * append-only, so those two cutoffs rebuild them as of the revision, and a
+ * revision stays the same size however much evidence precedes it. Rows written
+ * through schema 11 embed the complete lists instead ({@link LegacySnapshot}).
+ */
+interface Snapshot {
+  card: Record<string, unknown>;
+  dependencies: number[];
+  artifacts: NodeArtifact[];
+  evidence_cutoff: number;
+  transition_cutoff: number;
+}
+interface LegacySnapshot {
+  card: Record<string, unknown>;
+  dependencies: number[];
+  artifacts: NodeArtifact[];
+  evidence: Record<string, unknown>[];
+  transitions: Record<string, unknown>[];
+}
+const EVIDENCE_REACHED =
+  "SELECT MAX(id) AS id FROM science_card_evidence WHERE card_id = ?";
+const TRANSITION_REACHED =
+  "SELECT MAX(id) AS id FROM science_card_transitions WHERE card_id = ?";
+const EVIDENCE_THROUGH =
+  "SELECT * FROM science_card_evidence WHERE card_id = ? AND id <= ? ORDER BY id";
+const TRANSITIONS_THROUGH =
+  "SELECT * FROM science_card_transitions WHERE card_id = ? AND id <= ? ORDER BY id";
+function isLegacySnapshot(stored: unknown): stored is LegacySnapshot {
+  if (!stored || typeof stored !== "object") return false;
+  const { evidence, transitions } = stored as Partial<LegacySnapshot>;
+  return Array.isArray(evidence) && Array.isArray(transitions);
+}
+/** The highest id the card's rows have reached; 0 before the first one. */
+function reached(db: DatabaseSync, sql: string, id: number): number {
+  return (db.prepare(sql).get(id) as { id: number | null }).id ?? 0;
+}
+function content(db: DatabaseSync, id: number): Snapshot {
   const row = db.prepare("SELECT * FROM science_cards WHERE id = ?").get(id);
   if (!row) throw new Error(`node: no science card with id ${id}`);
   const { updated_ts, ...card } = row;
   return {
     card,
     ...nodeMetadata(db, id),
-    evidence: db
-      .prepare(
-        "SELECT * FROM science_card_evidence WHERE card_id = ? ORDER BY id",
-      )
-      .all(id),
-    transitions: db
-      .prepare(
-        "SELECT * FROM science_card_transitions WHERE card_id = ? ORDER BY id",
-      )
-      .all(id),
+    evidence_cutoff: reached(db, EVIDENCE_REACHED, id),
+    transition_cutoff: reached(db, TRANSITION_REACHED, id),
+  };
+}
+/**
+ * The content a stored revision stands for: a legacy row is its own content,
+ * a compact row's lists are rebuilt from its cutoffs. Rows come back as plain
+ * JSON-shaped objects either way, so the storage format never shows.
+ */
+function expandRevision(
+  db: DatabaseSync,
+  id: number,
+  stored: Snapshot | LegacySnapshot,
+): NodeContent {
+  if (isLegacySnapshot(stored)) return stored;
+  const plain = (sql: string, cutoff: number) =>
+    (db.prepare(sql).all(id, cutoff) as Record<string, unknown>[]).map(
+      (row) => ({ ...row }),
+    );
+  return {
+    card: stored.card,
+    dependencies: stored.dependencies,
+    artifacts: stored.artifacts,
+    evidence: plain(EVIDENCE_THROUGH, stored.evidence_cutoff),
+    transitions: plain(TRANSITIONS_THROUGH, stored.transition_cutoff),
   };
 }
 export function recordNodeRevision(
@@ -128,13 +198,22 @@ export function recordNodeRevision(
   session: string | null,
   origin: NodeRevision["origin"],
 ): void {
-  const serialized = JSON.stringify(content(db, id));
+  const snapshot = content(db, id),
+    serialized = JSON.stringify(snapshot);
   const prior = db
     .prepare(
       "SELECT revision, content_json FROM node_revisions WHERE card_id = ? ORDER BY revision DESC LIMIT 1",
     )
     .get(id) as { revision: number; content_json: string } | undefined;
-  if (prior?.content_json === serialized) return;
+  if (prior) {
+    if (prior.content_json === serialized) return;
+    // A legacy revision embeds its lists: the same content in that format is still no change.
+    if (
+      isLegacySnapshot(JSON.parse(prior.content_json)) &&
+      JSON.stringify(expandRevision(db, id, snapshot)) === prior.content_json
+    )
+      return;
+  }
   db.prepare("INSERT INTO node_revisions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     id,
     (prior?.revision ?? 0) + 1,
@@ -161,17 +240,156 @@ export function adoptNodes(db: DatabaseSync): void {
     throw error;
   }
 }
+/** Ordered revision metadata. The stored snapshots are never loaded with it (#378). */
 export function nodeRevisions(db: DatabaseSync, id: number): NodeRevision[] {
   return db
-    .prepare("SELECT * FROM node_revisions WHERE card_id = ? ORDER BY revision")
+    .prepare(
+      "SELECT card_id, revision, actor, session_id, ts, origin FROM node_revisions WHERE card_id = ? ORDER BY revision",
+    )
     .all(id)
-    .map((row) => {
-      const { content_json, ...rest } = row;
-      return {
-        ...rest,
-        content: JSON.parse(String(content_json)),
-      } as unknown as NodeRevision;
-    });
+    .map((row) => ({ ...row })) as unknown as NodeRevision[];
+}
+/** The card's latest revision number, or null before its first one. Reads the key alone, never a stored snapshot. */
+function currentRevision(db: DatabaseSync, id: number): number | null {
+  return (
+    (
+      db
+        .prepare(
+          "SELECT revision FROM node_revisions WHERE card_id = ? ORDER BY revision DESC LIMIT 1",
+        )
+        .get(id) as { revision: number } | undefined
+    )?.revision ?? null
+  );
+}
+export interface NodeRevisionCompaction {
+  /** Full-snapshot revisions found, whether or not they could be rewritten. */
+  legacy_revisions: number;
+  /** Legacy revisions rewritten into the compact form. */
+  compacted: number;
+  /**
+   * Legacy revisions left as written because their embedded lists could not be
+   * reproduced from the tables.
+   */
+  retained: number;
+  payload_bytes_before: number;
+  payload_bytes_after: number;
+  database_bytes_before: number;
+  database_bytes_after: number;
+}
+/**
+ * Legacy revisions rewritten per transaction: an interrupted run loses at most
+ * one batch, and a rerun skips what earlier batches already did.
+ */
+const COMPACTION_BATCH = 50;
+/**
+ * Recovery for rooms written by schema 11 and earlier (#378): rewrites each
+ * revision that embeds its evidence and transition lists into the compact
+ * form, then returns the freed pages to the filesystem. One revision is in
+ * memory at a time. A revision is rewritten only when its cutoffs reproduce
+ * its embedded lists exactly, so history is never lost; rows are claimed in
+ * key order and every batch commits on its own, so an interrupted run is
+ * resumed by running it again. Must not be called inside a transaction.
+ */
+export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
+  const databaseBytes = () =>
+    (db.prepare("PRAGMA page_size").get() as { page_size: number })
+      .page_size *
+    (db.prepare("PRAGMA page_count").get() as { page_count: number })
+      .page_count;
+  const payloadBytes = () =>
+    (
+      db
+        .prepare(
+          "SELECT COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS bytes FROM node_revisions",
+        )
+        .get() as { bytes: number }
+    ).bytes;
+  const report: NodeRevisionCompaction = {
+    legacy_revisions: 0,
+    compacted: 0,
+    retained: 0,
+    payload_bytes_before: payloadBytes(),
+    payload_bytes_after: 0,
+    database_bytes_before: databaseBytes(),
+    database_bytes_after: 0,
+  };
+  const candidates = db.prepare(
+    "SELECT card_id, revision FROM node_revisions WHERE card_id > ? OR (card_id = ? AND revision > ?) ORDER BY card_id, revision LIMIT ?",
+  );
+  let afterCard = 0,
+    afterRevision = 0;
+  for (;;) {
+    const keys = candidates.all(
+      afterCard,
+      afterCard,
+      afterRevision,
+      COMPACTION_BATCH,
+    ) as { card_id: number; revision: number }[];
+    if (!keys.length) break;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const key of keys) compactRevision(db, key, report);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    const last = keys.at(-1)!;
+    afterCard = last.card_id;
+    afterRevision = last.revision;
+  }
+  report.payload_bytes_after = payloadBytes();
+  try {
+    db.exec("VACUUM");
+  } catch (error) {
+    throw new Error(
+      `node: ${report.compacted} revision(s) compacted, but the freed space was not returned to the filesystem ` +
+        `(${error instanceof Error ? error.message : String(error)}); run 'squad node compact' again on a quiet room`,
+    );
+  }
+  // A concurrent reader can keep the log in place; its next checkpoint returns the space.
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {}
+  report.database_bytes_after = databaseBytes();
+  return report;
+}
+function compactRevision(
+  db: DatabaseSync,
+  key: { card_id: number; revision: number },
+  report: NodeRevisionCompaction,
+): void {
+  const row = db
+    .prepare(
+      "SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ?",
+    )
+    .get(key.card_id, key.revision) as
+    | { content_json: string }
+    | undefined;
+  if (!row) return;
+  const stored: unknown = JSON.parse(row.content_json);
+  if (!isLegacySnapshot(stored)) return;
+  report.legacy_revisions++;
+  const lastId = (rows: Record<string, unknown>[]) =>
+    (rows.at(-1) as { id?: number } | undefined)?.id ?? 0;
+  const snapshot: Snapshot = {
+    card: stored.card,
+    dependencies: stored.dependencies,
+    artifacts: stored.artifacts,
+    evidence_cutoff: lastId(stored.evidence),
+    transition_cutoff: lastId(stored.transitions),
+  };
+  if (
+    JSON.stringify(expandRevision(db, key.card_id, snapshot)) !==
+    row.content_json
+  ) {
+    report.retained++;
+    return;
+  }
+  db.prepare(
+    "UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ?",
+  ).run(JSON.stringify(snapshot), key.card_id, key.revision);
+  report.compacted++;
 }
 export function validateNodeMetadata(
   db: DatabaseSync,
@@ -264,10 +482,9 @@ export function bindNodes(
         `node: invalid node reference ${ref}; use a Science Card ID`,
       );
     const id = Number(ref),
-      revisions = nodeRevisions(db, id),
-      current = revisions.at(-1);
-    if (!current) throw new Error(`node: no science card with id ${id}`);
-    if (expected?.[ref] !== current.revision)
+      current = currentRevision(db, id);
+    if (current === null) throw new Error(`node: no science card with id ${id}`);
+    if (expected?.[ref] !== current)
       throw new Error(
         "node: content revision changed or missing node_revisions binding",
       );
@@ -287,7 +504,7 @@ export function bindNodes(
       );
     db.prepare("INSERT INTO node_integrations VALUES (?, ?, ?)").run(
       id,
-      current.revision,
+      current,
       attempt.id,
     );
   }
@@ -355,6 +572,30 @@ export function nodeUpdate(
 /** Pure read: presence, leases, cursor and node history are never changed. */
 export function nodeGet(ctx: NodeContext, id: number) {
   return ctx.nodeTransaction(() => nodeGetSnapshot(ctx, id));
+}
+
+/** One revision's original content on demand (#378); a pure read like {@link nodeGet}. */
+export function nodeRevision(
+  ctx: NodeContext,
+  id: number,
+  revision: number,
+): NodeRevisionDetail {
+  return ctx.nodeTransaction(() => {
+    if (!Number.isSafeInteger(id) || id < 1)
+      throw new Error("node: invalid node ID");
+    if (!Number.isSafeInteger(revision) || revision < 1)
+      throw new Error("node: expected a positive integer revision");
+    const row = ctx.db
+      .prepare("SELECT * FROM node_revisions WHERE card_id = ? AND revision = ?")
+      .get(id, revision) as (NodeRevision & { content_json: string }) | undefined;
+    if (!row)
+      throw new Error(`node: no revision ${revision} for science card ${id}`);
+    const { content_json, ...metadata } = row;
+    return {
+      ...metadata,
+      content: expandRevision(ctx.db, id, JSON.parse(String(content_json))),
+    };
+  });
 }
 
 function nodeGetSnapshot(ctx: NodeContext, id: number) {

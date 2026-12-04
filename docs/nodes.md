@@ -85,10 +85,53 @@ binding becomes stale. Banking does not independently review a research claim;
 
 Every material card edit, phase transition, evidence addition, dependency
 change or artifact change records an immutable snapshot. No-op edits preserve
-the content revision. Snapshots retain the actor and session when observed;
-these are declared local identities, not proof of independent people or models.
-Bank receipts, presence and coordination facts do not revise research content.
-Node queries are read-only and do not renew presence or append history.
+the content revision. A snapshot stores the card fields, the node metadata and
+the highest evidence and transition ids the card had reached. Evidence and
+transitions are append-only, so those two cutoffs reproduce them as of the
+revision and a snapshot stays small however much evidence precedes it.
+Snapshots retain the actor and session when observed; these are declared local
+identities, not proof of independent people or models. Bank receipts, presence
+and coordination facts do not revise research content. Node queries are
+read-only and do not renew presence or append history.
+
+`node show` and `squad_node_get` return the current evidence and transitions
+as the node's own fields and list its revisions as metadata only (`revision`,
+`actor`, `session_id`, `ts`, `origin`). Read one revision's original content,
+including the evidence and transitions the card had then, on demand:
+
+```sh
+squad node revision 1 3
+```
+
+The MCP equivalent is `squad_node_revision` with `id` and `revision`. Join,
+integration binding and node reads never load stored snapshots, so a
+long-lived room does not make `squad join` slower or larger.
+
+### Compacting a room written by an earlier build
+
+Builds through 0.19.46 embedded the complete evidence and transition lists in
+every snapshot, so a card's history grew with the square of its evidence and a
+long-lived room could reach gigabytes. This build reads those revisions without
+loading them, so the room works again; the file keeps its size until its
+history is compacted. Run this with the room quiet:
+
+```sh
+squad export squad-backup.db   # optional WAL-safe copy; `squad import` restores it into an empty room
+squad node compact
+squad node show 1
+```
+
+`node compact` rewrites each stored snapshot into the compact form, one
+revision in memory at a time, then returns the freed pages to the filesystem.
+A revision is rewritten only when its embedded lists are exactly what its
+evidence and transition rows reproduce, so nothing is lost: a revision that
+fails that check is left as written and counted as `retained`. Revision
+numbers, historic content and review or integration bindings are unchanged.
+Every batch of revisions commits on its own, so an interrupted run (Ctrl-C, a
+crash) is resumed by running the command again; `legacy_revisions` in the
+report counts what was left to do. If another process is writing to the room
+at that moment the final `VACUUM` can fail with `database is locked`: the
+revisions are already compacted and a rerun finishes it.
 
 Schema 6 adds node metadata, snapshots and submission bindings. Opening an old
 room adopts each existing card with one explicitly marked `adopted` baseline,
