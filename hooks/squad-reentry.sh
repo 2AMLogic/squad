@@ -31,16 +31,23 @@ set -uo pipefail
 # the working directory — never this script's own location, which under a
 # link is the version tree, not the repo. Mirrors hooks/squad-inbox.sh.
 
-# One string field out of the consumer's .mcp.json, without a subprocess: the
-# installer writes `mcpServers.squad.env` with plain identifiers, and the
-# sibling inbox hook runs this on every tool call. Anything else: not found.
-squad_mcp_field() { # <consumer root> <field>
-  local text
-  [[ -f "$1/.mcp.json" ]] || return 0
-  text="$(<"$1/.mcp.json")"
-  [[ "$text" =~ \"$2\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]] &&
-    printf '%s' "${BASH_REMATCH[1]}"
-  return 0
+# Read a JSON string at the given object path. jq keeps the inbox fast path
+# cheap when the harness supplies the persona only in .mcp.json. Node is
+# already required for the payload and covers installations without jq.
+squad_json_string() { # <file> <key>...
+  local file="$1"
+  shift
+  [[ -r "$file" ]] || return 0
+  if command -v jq >/dev/null; then
+    jq -j 'getpath($ARGS.positional) | strings' --args "$@" < "$file" 2>/dev/null
+  else
+    node -e '
+      const [file, ...keys] = process.argv.slice(1);
+      const json = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+      const value = keys.reduce((obj, key) => obj?.[key], json);
+      if (typeof value === "string") process.stdout.write(value);
+    ' "$file" "$@" 2>/dev/null
+  fi
 }
 
 # The consumer root: CLAUDE_PROJECT_DIR, else the working directory, else the
@@ -57,11 +64,11 @@ squad_consumer_root() {
 
 # The payload `dist/<name>`: beside this script first — through a directory
 # link that is the version tree — then beside the runtime SQUAD_RUNTIME names
-# (the environment, else .mcp.json; a relative path was recorded against the
-# primary clone, so a linked worktree looks there first), then the release
-# install's stable path. Prints nothing when none exists.
+# (the environment, the Squad MCP entry or a custom launcher's install
+# receipt), then the release install. A relative path is recorded against
+# the primary clone, so a linked worktree looks there first.
 squad_hook_js() { # <consumer root> <payload file>
-  local self="${BASH_SOURCE[0]}" root="$1" dir spec common
+  local self="${BASH_SOURCE[0]}" root="$1" dir spec common receipt
   [[ "$self" == */* ]] || self="./$self"
   # `pwd -P` through the link gives the tree's own hooks/ directory, so `..`
   # names its sibling dist/ rather than the consumer's .claude/ (node folds
@@ -71,18 +78,27 @@ squad_hook_js() { # <consumer root> <payload file>
     printf '%s' "$dir/../dist/$2"
     return 0
   fi
-  spec="${SQUAD_RUNTIME:-$(squad_mcp_field "$1" SQUAD_RUNTIME)}"
+  spec="${SQUAD_RUNTIME:-$(squad_json_string "$root/.mcp.json" mcpServers squad env SQUAD_RUNTIME)}"
+  if [[ -f "$root/.git" && "$spec" != /* ]]; then
+    common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
+    [[ -n "$common" && "${common##*/}" == ".git" && -d "${common%/*}" ]] &&
+      root="${common%/*}"
+  fi
+  # A custom MCP launcher owns its env. For that copy-mode install the
+  # installer records the hook runtime separately in the local receipt.
+  if [[ -z "$spec" ]]; then
+    receipt=".claude/skills/squad/.install-local.json"
+    spec="$(squad_json_string "$1/$receipt" hookRuntime)"
+    if [[ -z "$spec" && "$root" != "$1" ]]; then
+      spec="$(squad_json_string "$root/$receipt" hookRuntime)"
+    fi
+  fi
   if [[ -n "$spec" ]]; then
     [[ "$spec" == */* ]] || spec="./$spec"
     spec="${spec%/*}/$2"
     if [[ "$spec" == /* ]]; then
       [[ -f "$spec" ]] && { printf '%s' "$spec"; return 0; }
     else
-      if [[ -f "$root/.git" ]]; then
-        common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
-        [[ -n "$common" && "${common##*/}" == ".git" && -d "${common%/*}" ]] &&
-          root="${common%/*}"
-      fi
       [[ "$root" != "$1" && -f "$root/$spec" ]] && { printf '%s' "$root/$spec"; return 0; }
       [[ -f "$1/$spec" ]] && { printf '%s' "$1/$spec"; return 0; }
     fi
@@ -93,7 +109,7 @@ squad_hook_js() { # <consumer root> <payload file>
 }
 
 SQUAD_CONSUMER="$(squad_consumer_root)"
-: "${SQUAD_PERSONA:=$(squad_mcp_field "$SQUAD_CONSUMER" SQUAD_PERSONA)}"
+: "${SQUAD_PERSONA:=$(squad_json_string "$SQUAD_CONSUMER/.mcp.json" mcpServers squad env SQUAD_PERSONA)}"
 export SQUAD_PERSONA
 SQUAD_REENTRY_JS="$(squad_hook_js "$SQUAD_CONSUMER" reentry-hook.js)"
 

@@ -491,8 +491,11 @@ installed. Both are installed verbatim and resolve what is specific to the
 consumer at run time, from the project directory Claude Code hands them
 (`CLAUDE_PROJECT_DIR`), so one shipped file serves every consumer: the persona
 is `SQUAD_PERSONA` when set, else the `SQUAD_PERSONA` pin the installer records
-in `.mcp.json`, and the `dist/` payload is the one beside the hook script,
-else the runtime `.mcp.json` records, else the release install.
+under `mcpServers.squad.env` in `.mcp.json`. Both hooks first look for their
+`dist/` payload beside the script. In copy mode they use `SQUAD_RUNTIME` from
+the environment or the Squad server entry. When a custom launcher supplies
+neither, they use the source recorded in the consumer's local installation
+receipt. The release install is the final fallback.
 
 - **What it surfaces, deliberately narrowly**: unread `@mentions` of this
   persona, unexpired pending/claimed directed review requests, and `@repo`
@@ -516,9 +519,9 @@ else the runtime `.mcp.json` records, else the release install.
   than on every tool call.
 - **Cost**: at most one peek per `SQUAD_INBOX_INTERVAL_SECONDS` (default `60`;
   `0` peeks on every invocation). Inside that window the bash wrapper
-  short-circuits on the state file's mtime *before* spawning node — about 6 ms
-  on a loaded 8-core Linux box, versus ~50 ms when node runs and ~1 peek/minute
-  that opens SQLite at all. The wrapper's check is skip-only and conservative:
+  checks the state file's mtime before running the inbox payload. An environment
+  persona or an available `jq` lets it skip Node entirely. With neither, Node
+  reads the persona from `.mcp.json`. The wrapper's check is skip-only and conservative:
   `src/inbox.ts`'s `peekDue()` remains the authority.
 - **It never blocks, fails, or creates**: no decision field is ever emitted, a
   malformed payload / missing build / unreadable or locked database / corrupt

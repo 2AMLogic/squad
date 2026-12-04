@@ -644,21 +644,16 @@ test("--inbox requires an explicit persona", () => {
   assert.match(f.run("install.sh", ["--inbox"], 1), /--inbox requires SQUAD_CLAUDE_PERSONA/);
   assert.equal(existsSync(join(f.repo, ".claude/hooks/squad-inbox.sh")), false);
 });
-test("installed hooks run from what the install recorded, resolving persona and payload at run time (#358)", () => {
-  const f = fixture("hooks-runtime");
-  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
-  f.run("install.sh", ["--inbox", "--reentry"]);
-  // A room with directed work, opened through the runtime .mcp.json names.
+function assertInstalledHooksDeliver(f, runtime, overrides = {}) {
   const room = join(f.home, "room");
-  const recorded = JSON.parse(readFileSync(join(f.repo, ".mcp.json"))).mcpServers.squad.env;
-  const sent = spawnSync(process.execPath, [resolve(f.repo, recorded.SQUAD_RUNTIME), "send", "@inbox-worker through the installed hooks"], {
+  const sent = spawnSync(process.execPath, [runtime, "send", "@inbox-worker through the installed hooks"], {
     cwd: f.repo,
     encoding: "utf8",
     env: { ...f.env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" },
   });
   assert.equal(sent.status, 0, sent.stderr + sent.stdout);
-  // Nothing in the environment names the persona or the runtime: Claude Code
-  // passes .mcp.json's env to the MCP server only, not to hooks.
+  // Claude Code supplies the MCP env to the server only. Exercise each hook
+  // with just its harness environment and the caller's explicit overrides.
   const hookEnv = { ...f.env, SQUAD_DIR: room, CLAUDE_PROJECT_DIR: f.repo, SQUAD_INBOX_INTERVAL_SECONDS: "3600" };
   for (const key of ["SQUAD_CLAUDE_PERSONA", "SQUAD_PERSONA", "SQUAD_RUNTIME", "SQUAD_HOME"])
     delete hookEnv[key];
@@ -667,7 +662,7 @@ test("installed hooks run from what the install recorded, resolving persona and 
       cwd: f.repo,
       encoding: "utf8",
       input: JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", cwd: f.repo, ...payload }),
-      env: hookEnv,
+      env: { ...hookEnv, ...overrides },
       // Directed work answers at once; an unresolved persona would sleep.
       timeout: 20_000,
     });
@@ -677,6 +672,49 @@ test("installed hooks run from what the install recorded, resolving persona and 
   const reentry = fire("squad-reentry.sh", { transcript_path: join(room, "transcript.jsonl"), stop_hook_active: false });
   assert.equal(reentry.status, 0, reentry.stderr);
   assert.match(reentry.stdout, /"decision":"block"/);
+}
+
+test("installed hooks read Squad settings when another MCP server comes first", () => {
+  const f = fixture("hooks-runtime");
+  const configPath = join(f.repo, ".mcp.json");
+  const other = { env: { SQUAD_PERSONA: "other-worker", SQUAD_RUNTIME: "/unrelated/index.js" } };
+  writeFileSync(configPath, JSON.stringify({ mcpServers: { other } }));
+  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  const recorded = JSON.parse(readFileSync(configPath)).mcpServers.squad.env;
+  assertInstalledHooksDeliver(f, resolve(f.repo, recorded.SQUAD_RUNTIME));
+});
+
+test("copied hooks find the installed source while preserving a custom MCP launcher", () => {
+  const f = fixture("hooks-custom-launcher");
+  const runtime = resolve("dist/index.js");
+  const custom = {
+    command: "node",
+    args: ["custom-launcher.mjs"],
+    env: { SQUAD_PERSONA: "inbox-worker", SQUAD_DIR: ".squad" },
+  };
+  symlinkSync(runtime, join(f.repo, custom.args[0]));
+  const configPath = join(f.repo, ".mcp.json");
+  writeFileSync(configPath, JSON.stringify({ mcpServers: { squad: custom } }));
+  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  assert.deepEqual(JSON.parse(readFileSync(configPath)).mcpServers.squad, custom);
+  assertInstalledHooksDeliver(f, join(f.repo, custom.args[0]));
+});
+
+test("copied hooks honor environment overrides for the configured persona and runtime", () => {
+  const f = fixture("hooks-env");
+  f.env.SQUAD_CLAUDE_PERSONA = "configured-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  const configPath = join(f.repo, ".mcp.json");
+  const config = JSON.parse(readFileSync(configPath));
+  config.mcpServers.squad.env.SQUAD_RUNTIME = "/unavailable/index.js";
+  writeFileSync(configPath, JSON.stringify(config));
+  const runtime = resolve("dist/index.js");
+  assertInstalledHooksDeliver(f, runtime, {
+    SQUAD_PERSONA: "inbox-worker",
+    SQUAD_RUNTIME: runtime,
+  });
 });
 test("a customized inbox hook entry retains the script it still invokes", () => {
   const f = fixture("custom-inbox-hook");
@@ -1064,7 +1102,7 @@ test("a session in a linked worktree spawns the server and joins the primary clo
 
 test("hooks fired from a linked worktree resolve the primary clone's runtime and the tracked pin at run time (#358)", () => {
   const home = join(scratch, "worktree hooks fleet");
-  const sourceCopy = join(home, "squad");
+  const sourceCopy = join(home, 'Squad "checkout"');
   const repo = join(home, "consumer");
   mkdirSync(sourceCopy, { recursive: true });
   mkdirSync(repo);
@@ -1085,7 +1123,7 @@ test("hooks fired from a linked worktree resolve the primary clone's runtime and
   };
   run(["--reentry", "--inbox", repo], { SQUAD_CLAUDE_PERSONA: "hook-worker" });
   const recorded = JSON.parse(readFileSync(join(repo, ".mcp.json"))).mcpServers.squad.env;
-  assert.equal(recorded.SQUAD_RUNTIME, "../squad/dist/index.js");
+  assert.equal(recorded.SQUAD_RUNTIME, '../Squad "checkout"/dist/index.js');
   const git = (...args) => {
     const result = spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);

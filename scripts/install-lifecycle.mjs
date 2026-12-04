@@ -995,6 +995,12 @@ async function main() {
       requested: opts.inbox || Boolean(scope.old.files?.[inboxRel]),
     },
   ];
+  // Custom MCP launchers own their environment. Keep the source for their
+  // copied hooks in the consumer's private receipt, with the same relocation
+  // rules as a managed launcher. Release installs use the per-user default.
+  if (externalLauncher && portableRuntime && hooks.some((hook) => hook.requested))
+    scope.next.hookRuntime = portableRuntime;
+
   // One pass over .claude/settings.json for every event of every hook: the
   // plan holds a single change per file, so each array cannot be edited from
   // its own independently-read copy.
