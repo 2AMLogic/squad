@@ -68,7 +68,7 @@ you         ──run─────► squad CLI ──────────
 
 **The room is local state, and squad keeps it out of git itself.** `.squad/` holds `squad.db` and its live `-wal`/`-shm` sidecars — never something to commit. `install.sh` adds `.squad/` to the repo's `.gitignore` (shared with the team, in a tracked file), but the room is created lazily by the server, so any checkout that never ran a current installer — an install predating that step, a partial install, a bare `npx squad` — used to end up with an untracked, non-ignored `.squad/` dirtying `git status`. Squad now closes that gap where the directory is actually created: on every room open it appends `.squad/` to the repo's **`.git/info/exclude`** unless something already ignores the room. `.git/info/exclude` rather than `.gitignore` because it is local-only, needs no commit, and cannot surprise a repo by mutating a tracked file. The write is idempotent and additive — it never removes or rewrites your lines, and it is skipped entirely when `.gitignore`, an existing exclude entry, or any broader pattern (checked with `git check-ignore`) already covers the room. Two things trigger that heal: **opening the room** (an MCP server, or any CLI command that reads or writes the room, started in that checkout), and **`squad heal`**, which reaches rooms nobody opens any more. An actual `install.sh` install/update runs `squad heal` once for you (see below), so updating squad clears rooms that earlier versions left behind in sibling checkouts. Because `info/` lives in the shared common git dir, one entry covers every linked worktree. To opt out, ignore the room yourself (e.g. `.squad/` in `.gitignore`) — squad then leaves the exclude file alone. To relocate the room entirely, set `SQUAD_DIR` to a path outside the working tree; outside any repo nothing is written. To clean up, `squad nuke` drops the room, or just delete `.squad/` while no server is running (and remove the `# squad:` line from `.git/info/exclude` if you want it gone).
 
-**Worktree sessions** are supported for the Claude runtime as long as the installed `.claude/hooks/squad-mcp.mjs` launcher and `.mcp.json` are committed — a linked worktree only contains tracked files. `.mcp.json` names that in-repo launcher rather than the runtime itself, because a path relative to the project working directory would resolve beside the worktree, where no squad checkout exists; the launcher then resolves both the runtime (`SQUAD_RUNTIME`) and a relative `SQUAD_DIR` against the primary clone, so a worktree session spawns the server from the same checkout and joins the same room as the primary clone. A worktree that wants its own room can still opt in by creating its own `.squad/`. Codex's global registration already uses an absolute source path and is unaffected.
+**Worktree sessions** are supported for the Claude runtime as long as the installed `.claude/hooks/squad-mcp.mjs` launcher and `.mcp.json` are committed — a linked worktree only contains tracked files. `.mcp.json` names that in-repo launcher rather than the runtime itself, because a path relative to the project working directory would resolve beside the worktree, where no squad checkout exists; the launcher then takes the consumer from `CLAUDE_PROJECT_DIR` or the working directory and resolves both the runtime (`SQUAD_RUNTIME`) and a relative `SQUAD_DIR` against the primary clone, so a worktree session spawns the server from the same checkout and joins the same room as the primary clone. A worktree that wants its own room can still opt in by creating its own `.squad/`. Codex's global registration already uses an absolute source path and is unaffected.
 
 **Moving a room between repos:** because the room is per-repo local state (created fresh, empty, by `install.sh`), a long-running collaboration that outgrows its host repo needs an explicit move, not a copy of `squad.db` — a plain `cp` can tear a live WAL-mode database mid-write, and stale `-wal`/`-shm` sidecars left behind in a destination directory can shadow whatever you restore over them. `squad export <path>` writes every room table (messages, goals, claims, cursors, members, presence sessions, divergence rounds, review requests, and Science Cards with their evidence/transition history) to a single portable SQLite file at `<path>`, using SQLite's Online Backup API so it reads correctly through any pending WAL writes even while an MCP server is still holding the room open. `squad import <path>` loads that file into the *current* room — refusing cleanly, with no partial writes, if the export was produced by a schema-incompatible squad build, or if the destination room isn't empty (run `squad clear` first). Export is non-destructive: the source room is left exactly as it was, so a deliberate `squad clear` or `squad nuke` on the old side is a separate, explicit step once you've confirmed the new room looks right.
 
@@ -227,6 +227,11 @@ it records `SQUAD_RUNTIME: ../<squad-checkout>/dist/index.js`. The launcher is a
 byte-identical installed artifact — everything machine-local stays in
 `.mcp.json` — and resolves the runtime and a relative room path against the
 primary clone, so linked git worktrees work too (see "Worktree sessions" above).
+It finds the consumer from `CLAUDE_PROJECT_DIR` or the working directory, never
+from its own location, and takes the runtime from the first of: `SQUAD_RUNTIME`
+in the environment, then in `.mcp.json`; the `dist/index.js` shipped beside the
+launcher itself, which is what a directory link into a shared version tree
+gives it; the release install below.
 Start the MCP client in the target repository root or any of its worktrees.
 Moving both checkouts together preserves this launcher without editing tracked
 configuration. Installing from a release install
@@ -482,7 +487,15 @@ Nothing was consumed — run squad_check to read and act on it.
 
 Both hooks are additive and opt-in; `--reentry` and `--inbox` can be installed
 together or separately, and an ordinary refresh keeps whichever is already
-installed.
+installed. Both are installed verbatim and resolve what is specific to the
+consumer at run time, from the project directory Claude Code hands them
+(`CLAUDE_PROJECT_DIR`), so one shipped file serves every consumer: the persona
+is `SQUAD_PERSONA` when set, else the `SQUAD_PERSONA` pin the installer records
+under `mcpServers.squad.env` in `.mcp.json`. Both hooks first look for their
+`dist/` payload beside the script. In copy mode they use `SQUAD_RUNTIME` from
+the environment or the Squad server entry. When a custom launcher supplies
+neither, they use the source recorded in the consumer's local installation
+receipt. The release install is the final fallback.
 
 - **What it surfaces, deliberately narrowly**: unread `@mentions` of this
   persona, unexpired pending/claimed directed review requests, and `@repo`
@@ -506,9 +519,9 @@ installed.
   than on every tool call.
 - **Cost**: at most one peek per `SQUAD_INBOX_INTERVAL_SECONDS` (default `60`;
   `0` peeks on every invocation). Inside that window the bash wrapper
-  short-circuits on the state file's mtime *before* spawning node — about 6 ms
-  on a loaded 8-core Linux box, versus ~50 ms when node runs and ~1 peek/minute
-  that opens SQLite at all. The wrapper's check is skip-only and conservative:
+  checks the state file's mtime before running the inbox payload. An environment
+  persona or an available `jq` lets it skip Node entirely. With neither, Node
+  reads the persona from `.mcp.json`. The wrapper's check is skip-only and conservative:
   `src/inbox.ts`'s `peekDue()` remains the authority.
 - **It never blocks, fails, or creates**: no decision field is ever emitted, a
   malformed payload / missing build / unreadable or locked database / corrupt

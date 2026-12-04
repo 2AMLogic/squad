@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.51
+
+- `hooks/squad-mcp.mjs`, `hooks/squad-reentry.sh` and `hooks/squad-inbox.sh` are consumer-independent and
+  install verbatim: the launcher finds the consumer from `CLAUDE_PROJECT_DIR` or the working directory
+  (never from its own location) and runs the `dist/index.js` shipped beside it when nothing is recorded;
+  the hooks resolve their persona from `SQUAD_PERSONA`, else `.mcp.json`, and their `dist/` payload at run
+  time, so `install.sh` no longer renders per-consumer values into the hook copies. `squad doctor`
+  validates a launcher reached through a directory link by that sibling payload. Groundwork for the
+  linked install mode (#357, #358).
+
 ## 0.19.50
 
 - Research-node revisions no longer embed a card's complete evidence and transition lists. A

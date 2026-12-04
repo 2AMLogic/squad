@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configuredEntries, checkMcpInstall, RUNTIME_PACKAGES } from "../dist/mcp-install.js";
@@ -118,6 +118,46 @@ test(".mcp.json squad server without SQUAD_RUNTIME yields the release default en
   // No squad server at all: nothing to validate.
   writeFileSync(mcp, JSON.stringify({ mcpServers: { other: {} } }));
   assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), []);
+});
+
+test(".mcp.json squad server without SQUAD_RUNTIME resolves the launcher's own tree before the release default (#357)", (t) => {
+  const f = fixture(t);
+  const mcp = join(f.cwd, ".mcp.json");
+  const home = join(f.root, "squad-home");
+  // A linked consumer: .claude/hooks is a directory link into a version tree.
+  const tree = join(f.root, "tree");
+  mkdirSync(join(tree, "hooks"), { recursive: true });
+  mkdirSync(join(tree, "dist"), { recursive: true });
+  writeFileSync(join(tree, "hooks/squad-mcp.mjs"), "");
+  writeFileSync(join(tree, "dist/index.js"), "");
+  mkdirSync(join(f.cwd, ".claude"));
+  symlinkSync(join(tree, "hooks"), join(f.cwd, ".claude/hooks"), "dir");
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_DIR: ".squad" } } } }),
+  );
+  const sibling = join(realpathSync(tree), "dist/index.js");
+  // The payload beside the launcher, as the launcher itself resolves it.
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: sibling },
+  ]);
+  // A recorded runtime still comes first.
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_RUNTIME: "/a/dist/index.js" } } } }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: "/a/dist/index.js" },
+  ]);
+  // A tree without its build has nothing beside the launcher: the release default.
+  rmSync(sibling);
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_DIR: ".squad" } } } }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: join(home, "current/dist/index.js") },
+  ]);
 });
 
 test("unparseable .mcp.json yields no entry and does not throw", (t) => {

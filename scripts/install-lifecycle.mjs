@@ -976,13 +976,13 @@ async function main() {
   // ordinary refresh never silently drops a hook the operator opted into).
   // `events` is every settings.json hooks array the script is wired into; the
   // script file survives uninstall while any of them still references it.
+  // Both are copied verbatim: each resolves its payload and its persona at run
+  // time, from SQUAD_PERSONA / SQUAD_RUNTIME and the consumer's .mcp.json
+  // (#357), so nothing in a shipped hook is rendered for one consumer.
   const hooks = [
     {
       rel: hookRel,
       source: "hooks/squad-reentry.sh",
-      runtime: "dist/reentry-hook.js",
-      jsToken: "__SQUAD_REENTRY_JS__",
-      personaToken: "__SQUAD_REENTRY_PERSONA__",
       label: "reentry",
       events: ["Stop"],
       requested: opts.reentry || Boolean(scope.old.files?.[hookRel]),
@@ -990,14 +990,17 @@ async function main() {
     {
       rel: inboxRel,
       source: "hooks/squad-inbox.sh",
-      runtime: "dist/inbox-hook.js",
-      jsToken: "__SQUAD_INBOX_JS__",
-      personaToken: "__SQUAD_INBOX_PERSONA__",
       label: "inbox",
       events: ["PostToolUse", "UserPromptSubmit"],
       requested: opts.inbox || Boolean(scope.old.files?.[inboxRel]),
     },
   ];
+  // Custom MCP launchers own their environment. Keep the source for their
+  // copied hooks in the consumer's private receipt, with the same relocation
+  // rules as a managed launcher. Release installs use the per-user default.
+  if (externalLauncher && portableRuntime && hooks.some((hook) => hook.requested))
+    scope.next.hookRuntime = portableRuntime;
+
   // One pass over .claude/settings.json for every event of every hook: the
   // plan holds a single change per file, so each array cannot be edited from
   // its own independently-read copy.
@@ -1034,6 +1037,8 @@ async function main() {
       );
       continue;
     }
+    // The hook reads this pin from .mcp.json at run time, so an install that
+    // wires it must leave one there.
     const persona =
       process.env.SQUAD_CLAUDE_PERSONA ||
       cfg.mcpServers?.squad?.env?.SQUAD_PERSONA;
@@ -1041,16 +1046,7 @@ async function main() {
       throw new Error(
         `managed ${hook.label} hook requires its explicit MCP persona`,
       );
-    const quoteDouble = (value) =>
-      String(value ?? "").replace(/[\\"$`]/g, "\\$&");
-    scope.file(
-      hook.rel,
-      fs
-        .readFileSync(join(source, hook.source), "utf8")
-        .replaceAll(hook.jsToken, quoteDouble(join(source, hook.runtime)))
-        .replaceAll(hook.personaToken, quoteDouble(persona)),
-      0o755,
-    );
+    scope.file(hook.rel, fs.readFileSync(join(source, hook.source), "utf8"), 0o755);
   }
   gitignore(scope);
   const metadata = {
