@@ -1682,6 +1682,43 @@ test("copy-to-linked checks surviving hooks in their actual file and event", () 
   assert.equal(snapshot(consumer), before);
 });
 
+test("linked and copy installs preserve a consumer hook that reads shared payload paths", () => {
+  const consumer = initGitRepo("shared-hook-paths");
+  const link = [installSh, "--link", "--root", linkRoot, consumer];
+  const copy = [installSh, "--no-codex", "--no-link", consumer];
+  run("bash", link);
+  const settings = join(consumer, ".claude/settings.local.json");
+  const command = "test -d .agents/skills/squad/references && " +
+    "cat .claude/skills/squad/SKILL.md .agents/skills/squad/references/conventions.md .claude/commands/squad/join.md";
+  const config = cmd => JSON.stringify({
+    hooks: { SessionStart: [{ hooks: [{ type: "command", command: cmd }] }] },
+  });
+  writeFileSync(settings, config(command));
+  const output = run("sh", ["-c", command], { cwd: consumer }).stdout;
+  assert.ok(output.length > 0);
+
+  // This file lives under the same skill link, but only exists in linked mode.
+  writeFileSync(settings, config(command + " .claude/skills/squad/instructions.md"));
+  const before = snapshot(consumer);
+  const refused = run("bash", copy, { code: 1 });
+  assert.ok(refused.stderr.includes("settings.local.json:hooks/SessionStart still uses .claude/skills/squad/instructions.md"), refused.stderr);
+  assert.equal(snapshot(consumer), before);
+
+  writeFileSync(settings, config(command));
+  const linked = snapshot(consumer);
+  const uninstall = run("bash", [uninstallSh, consumer], { code: 1 });
+  assert.match(uninstall.stderr, /settings\.local\.json:hooks\/SessionStart still uses/);
+  assert.equal(snapshot(consumer), linked);
+  run("bash", [...copy, "--dry-run"]);
+  assert.equal(snapshot(consumer), linked);
+  for (const args of [copy, link]) {
+    run("bash", args);
+    assert.equal(lstatSync(join(consumer, ".claude/skills/squad")).isSymbolicLink(), args === link);
+    assert.equal(readFileSync(settings, "utf8"), config(command));
+    assert.equal(run("sh", ["-c", command], { cwd: consumer }).stdout, output);
+  }
+});
+
 test("linked removal refuses before deleting surviving server and hook dependencies", () => {
   const consumer = initGitRepo("team's linked commands");
   run("bash", [installSh, "--link", "--root", linkRoot, consumer]);

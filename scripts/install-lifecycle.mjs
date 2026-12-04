@@ -1199,6 +1199,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     scope.file(rel, metadata);
   }
   scope.finish(version, commit);
+  if (removal) checkLinkedRemovalReferences(opts.target, removal, plan.changes);
   if ((opts.action === "install" && opts.codex) || opts.global)
     await globalScope(plan, opts, version, commit);
   const stale = plan.changes.size > 0;
@@ -1579,8 +1580,9 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
     return fileChanges.has(file) ? fileChanges.get(file).content : read(file);
   }
 
-  const removedFiles = new Map(files.map(rel => [resolve(target, rel), rel]));
-  const removedDirs = directories.map(rel => ({ rel, abs: resolve(target, rel) }));
+  const removedFiles = new Set(files.map(rel => resolve(target, rel)));
+  const removedDirs = directories.map(rel => resolve(target, rel));
+  const writtenFiles = [...fileChanges.keys()].filter(file => fileChanges.get(file).content !== null);
   function referencedPaths(value) {
     if (typeof value !== "string") return [];
     // Check argv verbatim. For wrapped commands, also join adjacent literal
@@ -1597,10 +1599,11 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
     const values = [...command, ...Object.values(environment ?? {})];
     const paths = new Set(values.flatMap(referencedPaths));
     for (const absolute of paths) {
-      const hit = removedFiles.get(absolute) ??
-        removedDirs.find(({ abs }) => absolute === abs || absolute.startsWith(abs + sep))?.rel;
-      if (hit) {
-        conflicts.push(`${location} still uses ${hit}. Update the reference and retry.`);
+      // The copy plan recreates both the files it writes and their parent directories.
+      const lostWithLink = removedDirs.some(dir => absolute === dir || absolute.startsWith(dir + sep)) &&
+        !writtenFiles.some(file => file === absolute || file.startsWith(absolute + sep));
+      if (removedFiles.has(absolute) || lostWithLink) {
+        conflicts.push(`${location} still uses ${relative(target, absolute)}. Update the reference and retry.`);
         return;
       }
     }
@@ -2737,13 +2740,16 @@ function planLinkedUninstall(opts, oldMeta) {
   if (metaBefore !== null)
     fileChanges.set(metaPath, { before: metaBefore, content: null });
 
-  const refs = referenceConflicts(target, fileChanges, {
+  return { linksToUnlink, fileChanges, conflicts, messages, preserved };
+}
+
+function checkLinkedRemovalReferences(target, removal, copyChanges = []) {
+  const finalChanges = new Map([...removal.fileChanges, ...copyChanges]);
+  const refs = referenceConflicts(target, finalChanges, {
     files: [LINKED_METADATA_REL],
-    directories: linksToUnlink.map(item => item.rel),
+    directories: removal.linksToUnlink.map(item => item.rel),
   });
   if (refs.length) throw new Error(refs.join("\n"));
-
-  return { linksToUnlink, fileChanges, conflicts, messages, preserved };
 }
 
 async function linkedUninstall(opts, oldMeta) {
@@ -2754,6 +2760,7 @@ async function linkedUninstall(opts, oldMeta) {
     );
   }
   const removal = planLinkedUninstall(opts, oldMeta);
+  checkLinkedRemovalReferences(opts.target, removal);
   const plan = new Plan(opts);
   plan.changes = removal.fileChanges;
   plan.messages.push(...removal.messages);
