@@ -1480,13 +1480,30 @@ function replaceHookCommands(groups, fromCommands, toCommand) {
   return matched;
 }
 
+// Match hooks/squad-mcp.mjs when checking a copy install without a receipt.
+// A worktree's relative runtime was recorded against the primary checkout.
+function resolveCopyRuntime(target, runtime) {
+  const local = resolve(target, runtime);
+  if (isAbsolute(runtime) || !fs.statSync(join(target, ".git"), { throwIfNoEntry: false })?.isFile())
+    return local;
+
+  const git = spawnSync("git", ["-C", target, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    encoding: "utf8",
+  });
+  const common = git.stdout?.trim();
+  if (git.status !== 0 || !common || basename(common) !== ".git") return local;
+
+  const primary = resolve(dirname(common), runtime);
+  return fs.existsSync(primary) ? primary : local;
+}
+
 function linkedServerEnv(existing = {}, persona, target, runtimeReceipt) {
   if (!object(existing)) throw new Error("expected MCP server environment to be an object");
   const env = { ...existing };
   if (own(env, "SQUAD_RUNTIME")) {
     const runtime = env.SQUAD_RUNTIME;
     if (!equal(runtime, runtimeReceipt?.installed) &&
-        !(typeof runtime === "string" && resolve(target, runtime) === join(source, "dist/index.js"))) {
+        !(typeof runtime === "string" && resolveCopyRuntime(target, runtime) === join(source, "dist/index.js"))) {
       throw new Error(
         "custom SQUAD_RUNTIME conflicts with the linked channel. If a development checkout generated this path, " +
         "rerun install.sh from the original Squad checkout with the same --link channel, --root and consumer path. " +

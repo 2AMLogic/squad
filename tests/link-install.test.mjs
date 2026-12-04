@@ -1410,6 +1410,49 @@ test("retargeting a channel or root preserves the repository minimum version", (
   }
 });
 
+test("a copy worktree can switch to linked mode with a runtime beside the primary checkout", async () => {
+  const primary = initGitRepo("sibling-runtime/primary");
+  const source = join(dirname(primary), "squad");
+  symlinkSync(repoRoot, source);
+  const installer = join(source, "install.sh");
+  run("bash", [installer, "--no-codex", "--no-link", primary]);
+  run("git", ["add", "-A"], { cwd: primary });
+  run("git", ["commit", "-qm", "copy install"], { cwd: primary });
+  const worktree = join(scratch, "separate-worktrees/consumer");
+  run("git", ["worktree", "add", "--detach", worktree], { cwd: primary });
+  assert.equal(existsSync(join(worktree, ".claude/skills/squad/.install-local.json")), false);
+  const claude = JSON.parse(readFileSync(join(worktree, ".mcp.json"), "utf8")).mcpServers.squad;
+  const opencode = JSON.parse(readFileSync(join(worktree, "opencode.json"), "utf8")).mcp.squad;
+  assert.equal(claude.env.SQUAD_RUNTIME, "../squad/dist/index.js");
+  assert.equal(opencode.environment.SQUAD_RUNTIME, claude.env.SQUAD_RUNTIME);
+  const link = ["--link", "--root", linkRoot, worktree];
+  run("bash", [installer, ...link, "--dry-run"]);
+
+  // A second Squad source beside the worktree only provides the runtime if
+  // the primary checkout's candidate is missing.
+  const otherSource = join(dirname(worktree), "squad");
+  symlinkSync(versionTree, otherSource);
+  const otherInstaller = join(otherSource, "install.sh");
+  const refused = run("bash", [otherInstaller, ...link], { code: 1 });
+  assert.match(refused.stderr, /custom SQUAD_RUNTIME/);
+  assert.equal(run("git", ["status", "--porcelain"], { cwd: worktree }).stdout, "");
+  rmSync(source);
+  run("bash", [otherInstaller, ...link, "--dry-run"]);
+  symlinkSync(repoRoot, source);
+
+  run("bash", [installer, ...link]);
+  run("bash", [installer, "--check", worktree]);
+  const room = join(primary, ".squad/squad.db");
+  assert.equal((await joinViaMcpJson(worktree)).db, room);
+  const linkedOc = JSON.parse(readFileSync(join(worktree, "opencode.json"), "utf8")).mcp.squad;
+  const [command, ...args] = linkedOc.command;
+  const started = run(command, args, { cwd: worktree, env: { ...baseEnv, ...linkedOc.environment } });
+  assert.match(started.stderr, /squad MCP server running on stdio/);
+  assert.equal(existsSync(join(primary, ".claude/squad-install-metadata.json")), false);
+  assert.equal(run("git", ["status", "--porcelain"], { cwd: primary }).stdout, "");
+  assert.equal((await joinViaMcpJson(primary)).db, room);
+});
+
 test("a copy worktree starts its configured MCP server after the primary linked channel rolls back", async () => {
   const primary = initGitRepo("mixed-mode-primary");
   run("bash", [installSh, "--no-codex", "--no-link", primary]);
