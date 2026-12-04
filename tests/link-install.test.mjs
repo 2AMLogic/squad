@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -72,12 +73,16 @@ function run(cmd, args, opts = {}) {
   return result;
 }
 
+function expectedHookCommand(path) {
+  const quoted = "'" + path.replaceAll("'", "'\"'\"'") + "'";
+  return `h=${quoted}; ${hookBody}`;
+}
+
 // Verify the installed hook command and run its shell body with the fixture
 // path as an argument. No path from TMPDIR is evaluated as shell source.
 function runLinkedHook(command, channelRoot, name, opts) {
   const path = join(channelRoot, "hooks", name);
-  const quoted = "'" + path.replaceAll("'", "'\"'\"'") + "'";
-  assert.equal(command, `h=${quoted}; ${hookBody}`);
+  assert.equal(command, expectedHookCommand(path));
   return run("sh", [hookRunner, path], opts);
 }
 
@@ -698,7 +703,7 @@ test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, o
   run("bash", [installSh, "--check", "--no-codex", consumer]);
 });
 
-test("linked refresh, switches and uninstall preserve custom MCP server fields", () => {
+test("linked refresh and switches preserve custom MCP server fields; uninstall refuses before writing", () => {
   const consumer = initGitRepo("custom-server");
   const linkArgs = [installSh, "--link", "--root", linkRoot, consumer];
   const copyArgs = [installSh, "-y", "--no-codex", "--no-link", consumer];
@@ -716,7 +721,7 @@ test("linked refresh, switches and uninstall preserve custom MCP server fields",
     cfg[table].squad[env].MY_SETTING = "keep";
     writeFileSync(path, JSON.stringify(cfg));
   }
-  for (const args of [linkArgs, linkArgs, copyArgs, linkArgs, [uninstallSh, consumer]]) {
+  for (const args of [linkArgs, linkArgs, copyArgs, linkArgs]) {
     run("bash", args);
     for (const [file, table, env] of configs) {
       const cfg = JSON.parse(readFileSync(join(consumer, file), "utf8"));
@@ -724,10 +729,123 @@ test("linked refresh, switches and uninstall preserve custom MCP server fields",
       const server = cfg[table].squad;
       assert.equal(server.timeout, 321);
       assert.equal(server[env].MY_SETTING, "keep");
-      if (args[0] === uninstallSh)
-        assert.deepEqual(server, { timeout: 321, [env]: { MY_SETTING: "keep" } });
+      assert.ok(server.command);
     }
   }
+
+  for (const [file, table, env] of configs) {
+    const before = snapshot(consumer);
+    const refusal = run("bash", [uninstallSh, consumer], { code: 1 });
+    assert.ok(refusal.stderr.includes(file), refusal.stderr);
+    assert.equal(snapshot(consumer), before);
+    run("bash", [installSh, "--check", consumer]);
+
+    const path = join(consumer, file);
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    delete cfg[table].squad.timeout;
+    delete cfg[table].squad[env].MY_SETTING;
+    writeFileSync(path, JSON.stringify(cfg));
+  }
+  run("bash", [uninstallSh, consumer]);
+  assert.deepEqual(JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8")), { $schema: schema });
+  assert.equal(existsSync(join(consumer, ".mcp.json")), false);
+});
+
+test("linked removal and switching tolerate absent instruction files and blocks", () => {
+  for (const switching of [false, true]) {
+    const consumer = initGitRepo("removed-instructions-" + switching);
+    run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+    writeFileSync(join(consumer, "CLAUDE.md"), "Project instructions.\n");
+    rmSync(join(consumer, "AGENTS.md"));
+
+    run("bash", switching ? [installSh, "--no-codex", consumer] : [uninstallSh, consumer]);
+    assert.equal(existsSync(join(consumer, ".claude/squad-install-metadata.json")), false);
+    assert.equal(existsSync(join(consumer, ".claude/hooks/squad")), false);
+    assert.equal(existsSync(join(consumer, ".claude/hooks/squad-mcp.mjs")), switching);
+    const instructions = readFileSync(join(consumer, "CLAUDE.md"), "utf8");
+    if (switching) {
+      assert.ok(instructions.startsWith("Project instructions.\n"));
+      run("bash", [installSh, "--check", "--no-codex", consumer]);
+    } else {
+      assert.equal(instructions, "Project instructions.\n");
+      assert.equal(existsSync(join(consumer, "AGENTS.md")), false);
+    }
+  }
+});
+
+test("OpenCode configs that need manual migration keep their working launcher", () => {
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    for (const from of ["copy", "linked"]) {
+      const consumer = initGitRepo(`commented-${name}-${from}`);
+      const copy = [installSh, "--no-codex", consumer];
+      const link = [installSh, "--link", "--root", linkRoot, consumer];
+      run("bash", from === "copy" ? copy : link);
+      const generated = join(consumer, "opencode.json");
+      const config = readFileSync(generated, "utf8");
+      if (name.endsWith(".jsonc")) renameSync(generated, join(consumer, name));
+      writeFileSync(join(consumer, name), "// project settings\n" + config);
+      for (const args of from === "copy" ? [link] : [copy, [uninstallSh, consumer]]) {
+        const before = snapshot(consumer);
+        const result = run("bash", args, { code: 1 });
+        assert.ok(result.stderr.includes(name), result.stderr);
+        assert.equal(snapshot(consumer), before);
+      }
+
+      // Unrelated JSONC stays byte-for-byte intact through the same switch.
+      const external = '{ /* other */ "mcp": {"demo": {"type": "remote", "url": "https://example.org/",},},}';
+      writeFileSync(join(consumer, name), external);
+      run("bash", from === "copy" ? link : copy);
+      assert.equal(readFileSync(join(consumer, name), "utf8"), external);
+    }
+  }
+});
+
+test("same-channel refresh preserves timeouts on standalone managed hooks", () => {
+  const consumer = initGitRepo("standalone-hooks");
+  const args = [installSh, "--link", "--root", linkRoot, consumer];
+  run("bash", [...args, "--reentry", "--inbox"], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "standalone-hooks" },
+  });
+  const path = join(consumer, ".claude/settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  for (const [group] of Object.values(settings.hooks)) group.hooks[0].timeout = 30;
+  const customized = JSON.stringify(settings);
+  writeFileSync(path, customized);
+  run("bash", args);
+  assert.equal(readFileSync(path, "utf8"), customized);
+});
+
+test("hook refresh, both switches and linked uninstall preserve customized hook groups", () => {
+  const consumer = initGitRepo("custom-hooks");
+  const copy = [installSh, "--no-codex", consumer];
+  const link = [installSh, "--link", "--root", linkRoot, consumer];
+  run("bash", [...copy, "--reentry", "--inbox"], {
+    env: { ...baseEnv, SQUAD_CLAUDE_PERSONA: "custom-hooks" },
+  });
+  const path = join(consumer, ".claude/settings.json");
+  const original = JSON.parse(readFileSync(path, "utf8"));
+  const sibling = { type: "command", command: "echo keep" };
+  for (const [event, [group]] of Object.entries(original.hooks)) {
+    group.hooks[0].timeout = 1500;
+    group.matcher = event === "PostToolUse" ? "Write" : "";
+    group.hooks.unshift(sibling);
+  }
+  writeFileSync(path, JSON.stringify(original));
+  for (const args of [link, link, copy, link]) {
+    run("bash", args);
+    const expected = structuredClone(original);
+    if (args === link) {
+      for (const [event, [group]] of Object.entries(expected.hooks)) {
+        const name = event === "Stop" ? "squad-reentry.sh" : "squad-inbox.sh";
+        group.hooks[1].command = expectedHookCommand(join(stableChannel, "hooks", name));
+      }
+    }
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), expected);
+    run("bash", args === link ? [installSh, "--check", consumer] : [...copy, "--check"]);
+  }
+  run("bash", [uninstallSh, consumer]);
+  for (const [group] of Object.values(original.hooks)) group.hooks.pop();
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
 });
 
 test("external launchers survive linked install even with a stale copy receipt", () => {

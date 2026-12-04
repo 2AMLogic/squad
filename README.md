@@ -435,11 +435,15 @@ channel is absent:
 - `uninstall.sh <consumer>` unlinks only Squad-owned symlinks (including
   dangling links), removes Squad's merged-file entries and
   `.claude/squad-install-metadata.json`, preserves sibling files and user
-  config, and never touches `<root>`.
+  config, and never touches `<root>`. If the Squad MCP server has extra settings
+  such as a timeout or custom environment variables, uninstall names the config
+  and stops before writing. Save or move those settings before retrying.
 - Running `install.sh --link <consumer>` on a copy-mode repo or `install.sh <consumer>`
   on a linked repo switches modes cleanly and leaves no mix of copied and linked
   payload behind. If an existing install manages OpenCode, omit `--no-opencode`
   when switching to linked mode so Squad can migrate its commands and server.
+  If a commented OpenCode config uses the old launcher, move the managed entry
+  into a strict JSON `opencode.json` so Squad can update it during the switch.
 
 **What stays in the consumer (`L8`):**
 - **Merged files** (`.mcp.json`, `opencode.json`, `.claude/settings.json` when

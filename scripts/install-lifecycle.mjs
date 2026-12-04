@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { resolve, dirname, join, relative, sep, isAbsolute } from "node:path";
+import { resolve, basename, dirname, join, relative, sep, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -14,6 +14,7 @@ const source = (
   process.env.SQUAD_SOURCE || fileURLToPath(new URL("../", import.meta.url))
 ).replace(/\/$/, "");
 const workflows = ["join", "wait", "goals", "card", "clear", "fanout", "steward"];
+const copyLauncherRel = ".claude/hooks/squad-mcp.mjs";
 const localReceipt = ".claude/skills/squad/.install-local.json";
 const globalReceipt = ".squad-install.json";
 const metaPaths = [".claude", ".agents"].map(
@@ -721,7 +722,7 @@ async function main() {
   return copyLifecycle(opts);
 }
 
-async function copyLifecycle(opts, switching = false) {
+async function copyLifecycle(opts, linkedMeta = null) {
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   // Same reason as --reentry: a separate hook process cannot discover an
@@ -815,9 +816,8 @@ async function copyLifecycle(opts, switching = false) {
   // runtime-relative path would need (#95). It is byte-identical in every
   // consumer on every machine — the machine-local runtime path travels in
   // .mcp.json's SQUAD_RUNTIME — so it is an ordinary tracked artifact.
-  const launcherRel = ".claude/hooks/squad-mcp.mjs";
   artifacts.set(
-    launcherRel,
+    copyLauncherRel,
     fs.readFileSync(join(source, "hooks/squad-mcp.mjs"), "utf8"),
   );
   const hookRel = ".claude/hooks/squad-reentry.sh";
@@ -906,10 +906,10 @@ async function copyLifecycle(opts, switching = false) {
   // args names the launcher, never the runtime: a repository-relative path is
   // the only kind every linked worktree of the target also has. The launcher
   // resolves SQUAD_RUNTIME (and a relative SQUAD_DIR) against the primary clone.
-  const launcherPath = join(opts.target, launcherRel);
+  const launcherPath = join(opts.target, copyLauncherRel);
   const fields = {
     "mcpServers/squad/command": "node",
-    "mcpServers/squad/args": [launcherRel],
+    "mcpServers/squad/args": [copyLauncherRel],
     "mcpServers/squad/env/SQUAD_DIR": ".squad",
     "mcpServers/squad/env/SQUAD_RUNTIME": portableRuntime,
   };
@@ -1028,7 +1028,7 @@ async function copyLifecycle(opts, switching = false) {
         plan.attention.push(`stale/different Claude runtime source: ${spec}`);
     }
   }
-  opencodeConfig(scope, plan, opts, opencodeOn, launcherRel, portableRuntime);
+  opencodeConfig(scope, plan, opts, opencodeOn, copyLauncherRel, portableRuntime);
   for (const flag of ["reentry", "inbox"])
     if (
       opts[flag] &&
@@ -1094,6 +1094,9 @@ async function copyLifecycle(opts, switching = false) {
       hook.events.map((event) => ({
         event,
         command: `\${CLAUDE_PROJECT_DIR}/${hook.rel}`,
+        linkedCommand: linkedMeta && linkedHookCommand(
+          linkedMeta.link_root, linkedMeta.channel, basename(hook.rel),
+        ),
         // Receipt key: the legacy reentry receipt is keyed by the bare file so
         // existing installations keep their ownership record.
         fragment:
@@ -1213,7 +1216,7 @@ async function copyLifecycle(opts, switching = false) {
       "installation aborted before writing; repair the source runtime first",
     );
   const undoCopy = plan.apply();
-  if (switching) {
+  if (linkedMeta) {
     try {
       await wakerUnit(opts, true);
     } catch (error) {
@@ -1232,7 +1235,7 @@ async function copyLifecycle(opts, switching = false) {
       );
   }
   if (opts.action === "install") healDormantRooms();
-  if (!switching) await wakerUnit(opts);
+  if (!linkedMeta) await wakerUnit(opts);
   console.log(
     opts.action === "install"
       ? "installed runtime workflows; start Claude, Codex or opencode inside the target repository"
@@ -1395,25 +1398,20 @@ function ownsLinkedLauncher(command, meta) {
   return equal(command, ["sh", "-c", oldScript, ...args.slice(2)]);
 }
 
-function isLinkedHookEntry(entry, linkRoot, channel, scriptName) {
-  if (
-    !object(entry) ||
-    entry.matcher !== "" ||
-    !Array.isArray(entry.hooks) ||
-    entry.hooks.length !== 1 ||
-    entry.hooks[0]?.type !== "command" ||
-    typeof entry.hooks[0]?.command !== "string"
-  )
-    return false;
-  if (linkRoot !== undefined && channel !== undefined) {
-    return (
-      entry.hooks[0].command === linkedHookCommand(linkRoot, channel, scriptName)
+// A hook group can contain user commands, matchers and per-command options.
+// Change only the command string we installed, wherever it sits in the group.
+function replaceHookCommands(groups, fromCommands, toCommand) {
+  const matched = [];
+  for (const group of groups) {
+    if (!Array.isArray(group?.hooks)) continue;
+    const hooks = group.hooks.filter(hook =>
+      hook?.type === "command" && fromCommands.includes(hook.command),
     );
+    if (!hooks.length) continue;
+    for (const hook of hooks) hook.command = toCommand;
+    matched.push(group);
   }
-  return (
-    entry.hooks[0].command.includes(`/hooks/${scriptName}`) &&
-    entry.hooks[0].command.endsWith('; [ -f "$h" ] && exec bash "$h"; exit 0')
-  );
+  return matched;
 }
 
 function linkedServerEnv(existing = {}, persona, target, runtimeReceipt) {
@@ -1439,7 +1437,7 @@ function isCopyMcpServer(server, target) {
     Array.isArray(server.args) &&
     server.args.length === 1 &&
     typeof server.args[0] === "string" &&
-    (server.args[0] === ".claude/hooks/squad-mcp.mjs" ||
+    (server.args[0] === copyLauncherRel ||
       resolve(target, server.args[0]) === join(source, "dist/index.js"))
   );
 }
@@ -1452,19 +1450,45 @@ function isCopyOpencodeServer(server) {
     server.command[0] === "node" &&
     server.command.length === 2 &&
     typeof server.command[1] === "string" &&
-    server.command[1] === ".claude/hooks/squad-mcp.mjs"
+    server.command[1] === copyLauncherRel
   );
 }
 
-function isCopyHookEntry(entry, scriptName) {
-  return (
-    object(entry) &&
-    entry.matcher === "" &&
-    Array.isArray(entry.hooks) &&
-    entry.hooks.length === 1 &&
-    entry.hooks[0]?.type === "command" &&
-    entry.hooks[0]?.command === `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${scriptName}`
-  );
+// OpenCode also reads comments and trailing commas. Interpret them only to
+// check references; the installer writes strict JSON to opencode.json alone.
+function opencodeLauncherConflicts(target, launcher, canRewriteSquad) {
+  const conflicts = [];
+  const launcherPath = resolve(target, launcher);
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const text = read(safePath(target, name));
+    if (text === null) continue;
+    let writable = name === "opencode.json";
+    let cfg;
+    try {
+      cfg = parseJson(text, name);
+    } catch {
+      writable = false;
+      // Match quoted strings first so URLs, escaped quotes and punctuation
+      // inside a command survive both passes.
+      const keepString = token => token.startsWith('"') ? token : " ";
+      const uncommented = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, keepString);
+      const strict = uncommented.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, keepString);
+      try {
+        cfg = parseJson(strict, name);
+      } catch {
+        conflicts.push(`cannot verify ${name} before removing ${launcher}. Repair the config and retry.`);
+        continue;
+      }
+    }
+    for (const [key, server] of Object.entries(cfg.mcp ?? {})) {
+      const args = server?.command;
+      if (!Array.isArray(args)) continue;
+      if (writable && key === "squad" && canRewriteSquad(server)) continue;
+      if (args.some(arg => typeof arg === "string" && resolve(target, arg) === launcherPath))
+        conflicts.push(`${name}:mcp/${key} still uses ${launcher}. Move the managed entry into a strict JSON opencode.json or update the reference before retrying.`);
+    }
+  }
+  return conflicts;
 }
 
 /**
@@ -1736,7 +1760,7 @@ function planMarkerBlock(root, rel, desiredBody, knownWrapped, removing) {
     };
   }
   if (removing) {
-    if (existing === null) return { path, next: original };
+    if (existing === null) return { path, before: original, next: original };
     let after = current.slice(starts[0].index + existing.length);
     if (after.startsWith("\n")) after = after.slice(1);
     const content = current.slice(0, starts[0].index) + after;
@@ -1949,7 +1973,7 @@ async function linkedInstall(opts) {
   // Flat copy-mode files that must be cleared when switching copy -> linked
   // so no mix of copied and linked payload remains.
   const flatCopyFiles = [
-    ".claude/hooks/squad-mcp.mjs",
+    copyLauncherRel,
     ".claude/hooks/squad-reentry.sh",
     ".claude/hooks/squad-inbox.sh",
     ...(opts.opencode
@@ -1981,6 +2005,14 @@ async function linkedInstall(opts) {
       );
     }
   }
+
+  if (filesToRemove.some(file => file.rel === copyLauncherRel))
+    refusals.push(...opencodeLauncherConflicts(opts.target, copyLauncherRel,
+      server => opts.opencode && isCopyOpencodeServer(server)));
+
+  if (oldChannelRoot && oldChannelRoot !== channelRoot)
+    refusals.push(...opencodeLauncherConflicts(opts.target, oldChannelRoot,
+      server => opts.opencode && server.type === "local" && ownsLinkedLauncher(server.command, oldMeta)));
 
   // Plan merged config files and metadata.
   const fileChanges = new Map();
@@ -2111,58 +2143,30 @@ async function linkedInstall(opts) {
       opt: opts.inbox,
     },
   ];
-  let settingsChanged = false;
+  const originalSettings = json(settingsCfg);
   for (const spec of hookSpecs) {
+    const command = linkedHookCommand(linkRoot, channel, spec.script);
+    const managed = [command, `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${spec.script}`];
+    if (oldMeta) managed.push(linkedHookCommand(oldMeta.link_root, oldMeta.channel, spec.script));
+    const missingEvents = [];
     for (const event of spec.events) {
-      if (
-        settingsCfg.hooks?.[event] !== undefined &&
-        !Array.isArray(settingsCfg.hooks[event])
-      )
+      const list = settingsCfg.hooks?.[event];
+      if (list !== undefined && !Array.isArray(list))
         throw new Error(`settings.hooks.${event} must be an array`);
+      if (!replaceHookCommands(list ?? [], managed, command).length) missingEvents.push(event);
     }
-    const hasExisting = spec.events.some((event) =>
-      (settingsCfg.hooks?.[event] ?? []).some(
-        (entry) =>
-          isLinkedHookEntry(entry, undefined, undefined, spec.script) ||
-          isCopyHookEntry(entry, spec.script),
-      ),
-    );
-    if (!spec.opt && !hasExisting) continue;
+    if (!spec.opt && missingEvents.length === spec.events.length) continue;
     if (!effectiveClaudePersona)
-      throw new Error(
-        `managed ${spec.label} hook requires its explicit MCP persona`,
-      );
-    const desiredEntry = {
-      matcher: "",
-      hooks: [
-        {
-          type: "command",
-          command: linkedHookCommand(linkRoot, channel, spec.script),
-        },
-      ],
-    };
-    for (const event of spec.events) {
+      throw new Error(`managed ${spec.label} hook requires its explicit MCP persona`);
+    for (const event of missingEvents) {
       settingsCfg.hooks ??= {};
       settingsCfg.hooks[event] ??= [];
-      const list = settingsCfg.hooks[event];
-      const idx = list.findIndex(
-        (entry) =>
-          isLinkedHookEntry(entry, undefined, undefined, spec.script) ||
-          isCopyHookEntry(entry, spec.script),
-      );
-      if (idx !== -1) {
-        if (!equal(list[idx], desiredEntry)) {
-          list[idx] = desiredEntry;
-          settingsChanged = true;
-        }
-      } else {
-        list.push(desiredEntry);
-        settingsChanged = true;
-      }
+      settingsCfg.hooks[event].push({ matcher: "", hooks: [{ type: "command", command }] });
     }
   }
-  if (settingsChanged)
-    stageFile(settingsPath, settingsBefore, json(settingsCfg));
+  const nextSettings = json(settingsCfg);
+  if (nextSettings !== originalSettings)
+    stageFile(settingsPath, settingsBefore, nextSettings);
 
   // 4. CLAUDE.md and AGENTS.md
   const instructionsBody =
@@ -2289,7 +2293,7 @@ async function linkedInstall(opts) {
 
 // The linked receipt identifies the launcher. Only its managed fields may
 // be removed; the user can extend either server and its environment.
-function removeLinkedServer(servers, envKey, launcherKeys) {
+function removeLinkedServer(servers, envKey, launcherKeys, replacing, location) {
   const server = servers.squad;
   for (const key of launcherKeys) delete server[key];
   const env = server[envKey];
@@ -2298,7 +2302,13 @@ function removeLinkedServer(servers, envKey, launcherKeys) {
     delete env.SQUAD_PERSONA;
     if (Object.keys(env).length === 0) delete server[envKey];
   }
-  if (Object.keys(server).length === 0) delete servers.squad;
+  const remaining = Object.keys(server);
+  if (!remaining.length) delete servers.squad;
+  else if (!replacing)
+    throw new Error(
+      `${location} has user settings (${remaining.join(", ")}) that require its launcher. ` +
+      "Move or remove those settings and retry.",
+    );
 }
 
 /**
@@ -2306,7 +2316,9 @@ function removeLinkedServer(servers, envKey, launcherKeys) {
  * touching `oldMeta.link_root`. Works even when the channel is absent
  * (dangling symlinks).
  */
-function planLinkedUninstall(target, oldMeta) {
+function planLinkedUninstall(opts, oldMeta) {
+  const { target } = opts;
+  const switching = opts.action === "install";
   const oldChannelRoot = join(oldMeta.link_root, "squad", oldMeta.channel);
   const linksToUnlink = [];
   const fileChanges = new Map();
@@ -2318,6 +2330,10 @@ function planLinkedUninstall(target, oldMeta) {
     reentry: false,
     inbox: false,
   };
+
+  const ocConflicts = opencodeLauncherConflicts(target, oldChannelRoot,
+    server => server.type === "local" && ownsLinkedLauncher(server.command, oldMeta));
+  if (ocConflicts.length) throw new Error(ocConflicts.join("\n"));
 
   for (const entry of linkedLayoutEntries(oldChannelRoot, true)) {
     const abs = safeAncestors(target, entry.rel);
@@ -2345,7 +2361,8 @@ function planLinkedUninstall(target, oldMeta) {
       if (Array.isArray(squad?.args) && ownsLinkedLauncher([squad.command, ...squad.args], oldMeta)) {
         if (typeof squad.env?.SQUAD_PERSONA === "string")
           preserved.claudePersona = squad.env.SQUAD_PERSONA;
-        removeLinkedServer(mcpCfg.mcpServers, "env", ["command", "args"]);
+        removeLinkedServer(mcpCfg.mcpServers, "env", ["command", "args"],
+          switching, `${mcpPath}:mcpServers/squad`);
         if (Object.keys(mcpCfg.mcpServers).length === 0)
           delete mcpCfg.mcpServers;
         fileChanges.set(mcpPath, {
@@ -2373,7 +2390,8 @@ function planLinkedUninstall(target, oldMeta) {
       if (squad?.type === "local" && ownsLinkedLauncher(squad.command, oldMeta)) {
         if (typeof squad.environment?.SQUAD_PERSONA === "string")
           preserved.opencodePersona = squad.environment.SQUAD_PERSONA;
-        removeLinkedServer(ocCfg.mcp, "environment", ["type", "command"]);
+        removeLinkedServer(ocCfg.mcp, "environment", ["type", "command"],
+          switching && opts.opencode, `${ocPath}:mcp/squad`);
         if (Object.keys(ocCfg.mcp).length === 0) delete ocCfg.mcp;
         fileChanges.set(ocPath, {
           before: ocBefore,
@@ -2399,16 +2417,19 @@ function planLinkedUninstall(target, oldMeta) {
         for (const event of events) {
           const list = settingsCfg.hooks[event];
           if (!Array.isArray(list)) continue;
-          const filtered = list.filter(
-            (entry) =>
-              !isLinkedHookEntry(entry, oldMeta.link_root, oldMeta.channel, script),
-          );
-          if (filtered.length !== list.length) {
+          const command = linkedHookCommand(oldMeta.link_root, oldMeta.channel, script);
+          const matches = hook => hook?.type === "command" && hook.command === command;
+          const kept = list.filter(group => {
+            if (!Array.isArray(group?.hooks) || !group.hooks.some(matches)) return true;
             preserved[label] = true;
+            // The copy writer migrates these commands in place and records ownership.
+            if (switching) return true;
             changed = true;
-            if (filtered.length === 0) delete settingsCfg.hooks[event];
-            else settingsCfg.hooks[event] = filtered;
-          }
+            group.hooks = group.hooks.filter(hook => !matches(hook));
+            return group.hooks.length > 0;
+          });
+          if (kept.length === 0 && list.length) delete settingsCfg.hooks[event];
+          else settingsCfg.hooks[event] = kept;
         }
       }
       if (changed) {
@@ -2448,7 +2469,7 @@ async function linkedUninstall(opts, oldMeta) {
       "Remove unchanged Squad global Codex wiring for ALL repositories?",
     );
   }
-  const removal = planLinkedUninstall(opts.target, oldMeta);
+  const removal = planLinkedUninstall(opts, oldMeta);
   for (const msg of removal.messages) console.log(msg);
   for (const conflict of removal.conflicts)
     console.log(`preserved: ${conflict}`);
@@ -2589,7 +2610,7 @@ function linkedCheck(opts, meta, overrides = {}) {
  * the copy install fails.
  */
 async function switchLinkedToCopy(opts, oldMeta) {
-  const removal = planLinkedUninstall(opts.target, oldMeta);
+  const removal = planLinkedUninstall(opts, oldMeta);
   if (removal.conflicts.length) {
     for (const conflict of removal.conflicts)
       console.log(`preserved: ${conflict}`);
@@ -2667,7 +2688,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
       reentry: opts.reentry || removal.preserved.reentry,
       inbox: opts.inbox || removal.preserved.inbox,
     };
-    await copyLifecycle(copyOpts, true);
+    await copyLifecycle(copyOpts, oldMeta);
   } catch (error) {
     restore();
     throw error;
@@ -2850,23 +2871,35 @@ function hookSettings(scope, specs) {
       retained.set(spec.fragment, invoked());
       continue;
     }
-    if (spec.prior) scope.next.fragments[spec.fragment] = spec.prior;
-    else if (!spec.requested) continue;
-    else if (invoked())
+    if (spec.prior) {
+      scope.next.fragments[spec.fragment] = spec.prior;
+      continue;
+    }
+    if (!spec.requested) continue;
+    const migrated = spec.linkedCommand
+      ? replaceHookCommands(list, [spec.linkedCommand], spec.command)
+      : [];
+    if (migrated.length) {
+      changed = true;
+      // A default group can transfer its ownership to the copy receipt.
+      // Customized groups retain their own settings and keep the script in use.
+      if (!migrated.some(group => equal(group, desired))) continue;
+    } else if (invoked()) {
       scope.plan.note(`preserved external ${spec.event} hook: ${path}`);
-    else {
+      continue;
+    } else {
       cfg.hooks ??= {};
       cfg.hooks[spec.event] ??= [];
       cfg.hooks[spec.event].push(desired);
       changed = true;
-      scope.next.fragments[spec.fragment] = {
-        kind: "hook",
-        entry: desired,
-        created: createdFile,
-        createdHooks,
-        createdEvent: createdEvent.get(spec.event),
-      };
     }
+    scope.next.fragments[spec.fragment] = {
+      kind: "hook",
+      entry: desired,
+      created: createdFile || migrated.length > 0,
+      createdHooks: createdHooks || migrated.length > 0,
+      createdEvent: createdEvent.get(spec.event) || migrated.length > 0,
+    };
   }
   if (
     removing &&
