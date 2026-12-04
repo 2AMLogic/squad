@@ -5,7 +5,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
-let parseToml;
 
 // SQUAD_SOURCE keeps the stable `current` symlink of a release install (#168):
 // Node resolves symlinks for the main module, so import.meta.url alone would
@@ -371,32 +370,15 @@ class Plan {
         else atomicWrite(file, entry.content, entry.mode ?? oldMode, createdDirs);
         applied.push({ file, before: entry.before, mode: oldMode });
       }
-    } catch (error) {
-      throw rollbackFailure(error, undo());
-    }
-    if (this.opts.action === "uninstall") {
-      const dirs = [...this.changes.keys()].flatMap((file) => {
-        const root = file.startsWith(this.opts.target + sep)
-          ? this.opts.target
-          : this.opts.codexHome;
-        const result = [];
-        for (
-          let p = dirname(file);
-          p !== root && p.startsWith(root + sep);
-          p = dirname(p)
-        )
-          result.push(p);
-        return result;
-      });
-      for (const dir of [...new Set(dirs)].sort(
-        (a, b) => b.length - a.length,
-      )) {
-        try {
-          fs.rmdirSync(dir);
-        } catch (e) {
-          if (!["ENOTEMPTY", "ENOENT"].includes(e.code)) throw e;
+      if (this.opts.action === "uninstall") {
+        for (const [file, entry] of this.changes) {
+          if (entry.content !== null) continue;
+          const root = file.startsWith(this.opts.target + sep) ? this.opts.target : this.opts.codexHome;
+          pruneEmptyParents(root, file);
         }
       }
+    } catch (error) {
+      throw rollbackFailure(error, undo());
     }
     return undo;
   }
@@ -786,16 +768,6 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
         opts,
         "Remove unchanged Squad global Codex wiring for ALL repositories?",
       );
-  }
-  if ((opts.action === "install" && opts.codex) || opts.global) {
-    opts.codexHome = safeGlobalRoot(opts.codexHome);
-    try {
-      ({ parse: parseToml } = await import("smol-toml"));
-    } catch {
-      throw new Error(
-        `installer dependency missing; run CI=true pnpm install --frozen-lockfile in ${source}, then rerun (no target files changed)`,
-      );
-    }
   }
   const plan = new Plan(opts, removal);
   const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
@@ -1205,7 +1177,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   }
   scope.finish(version, commit);
   if ((opts.action === "install" && opts.codex) || opts.global)
-    globalScope(plan, opts, version, commit);
+    await globalScope(plan, opts, version, commit);
   const stale = plan.changes.size > 0;
   if (opts.action === "install") {
     const result = spawnSync(
@@ -2624,68 +2596,48 @@ async function linkedUninstall(opts, oldMeta) {
     );
   }
   const removal = planLinkedUninstall(opts, oldMeta);
-  for (const msg of removal.messages) console.log(msg);
-  for (const conflict of removal.conflicts)
-    console.log(`preserved: ${conflict}`);
+  const plan = new Plan(opts);
+  plan.changes = removal.fileChanges;
+  plan.messages.push(...removal.messages);
+  for (const conflict of removal.conflicts) plan.conflict(conflict);
+  if (opts.global) {
+    const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
+    await globalScope(plan, opts, version, "unknown");
+  }
+  const waker = await planWakerRemoval();
+  for (const msg of plan.messages) console.log(msg);
   for (const item of removal.linksToUnlink) console.log(`unlink: ${item.abs}`);
-  for (const [file, entry] of removal.fileChanges)
+  for (const [file, entry] of plan.changes)
     console.log(`${entry.content === null ? "remove" : "update"}: ${file}`);
+  if (waker) console.log(`remove waker unit: ${waker.path}`);
 
   if (opts.dry) {
     console.log("dry-run: no files changed");
-    process.exitCode = removal.conflicts.length ? 1 : 0;
-    return;
-  }
-
-  const appliedFiles = [];
-  const unlinked = [];
-  try {
-    for (const item of removal.linksToUnlink) {
-      fs.unlinkSync(item.abs);
-      unlinked.push(item);
-    }
-    for (const [file, entry] of removal.fileChanges) {
-      const oldMode =
-        entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
-      if (entry.content === null) fs.unlinkSync(file);
-      else atomicWrite(file, entry.content, oldMode);
-      appliedFiles.push({ file, before: entry.before, mode: oldMode });
-    }
-  } catch (error) {
-    const failures = [];
-    for (const old of appliedFiles.reverse()) {
-      attemptUndo(failures, () => {
-        if (old.before === null) fs.rmSync(old.file, { force: true });
-        else atomicWrite(old.file, old.before, old.mode);
-      });
-    }
-    for (const item of unlinked.reverse())
-      attemptUndo(failures, () => atomicSymlink(item.abs, item.target));
-    throw rollbackFailure(error, failures);
-  }
-  for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
-  for (const [file, entry] of removal.fileChanges) {
-    if (entry.content === null) pruneEmptyParents(opts.target, file);
-  }
-  if (opts.global) {
-    opts.codexHome = safeGlobalRoot(opts.codexHome);
+  } else {
+    const unlinked = [];
+    let undoFiles;
     try {
-      ({ parse: parseToml } = await import("smol-toml"));
-    } catch {
-      throw new Error(
-        `installer dependency missing; run CI=true pnpm install --frozen-lockfile in ${source}, then rerun`,
-      );
+      for (const item of removal.linksToUnlink) {
+        safeAncestors(opts.target, item.rel);
+        if (fs.readlinkSync(item.abs) !== item.target)
+          throw new Error(`link changed during preflight: ${item.abs}`);
+        fs.unlinkSync(item.abs);
+        unlinked.push(item);
+      }
+      undoFiles = plan.apply();
+      for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
+      waker?.remove();
+    } catch (error) {
+      const failures = undoFiles ? undoFiles() : [];
+      for (const item of unlinked.reverse())
+        attemptUndo(failures, () => atomicSymlink(item.abs, item.target));
+      throw rollbackFailure(error, failures);
     }
-    const plan = new Plan(opts);
-    const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
-    globalScope(plan, opts, version, "unknown");
-    plan.apply();
+    console.log(
+      "removed linked Squad artifacts; link root, room data and machine-wide CLI links remain",
+    );
   }
-  await wakerUnit(opts);
-  console.log(
-    "removed linked Squad artifacts; link root, room data and machine-wide CLI links remain",
-  );
-  process.exitCode = removal.conflicts.length ? 1 : 0;
+  process.exitCode = plan.conflicts.length ? 1 : 0;
 }
 
 function linkedCheck(opts, meta, overrides = {}) {
@@ -2893,6 +2845,36 @@ async function switchLinkedToCopy(opts, oldMeta) {
   }
 }
 
+function wakerServiceDeps(platform) {
+  const deps = { platform, home: process.env.HOME || homedir() };
+  if (process.env.SQUAD_WAKER_NO_SERVICE === "1") deps.run = () => ({ status: 0, stdout: "" });
+  return deps;
+}
+
+// A source-only checkout can unlink a consumer without any built runtime.
+// Probe the platform's unit location before loading the service manager helper.
+async function planWakerRemoval() {
+  const unitFiles = {
+    darwin: "Library/LaunchAgents/com.rjwalters.squad-waker.plist",
+    linux: ".config/systemd/user/squad-waker.service",
+  };
+  const relativePath = unitFiles[process.platform];
+  if (!relativePath) {
+    console.error(`waker: unsupported platform ${process.platform}; unit not removed`);
+    return null;
+  }
+  const deps = wakerServiceDeps(process.platform);
+  const path = join(deps.home, relativePath);
+  const stat = fs.statSync(path, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`expected a waker unit file at ${path}`);
+  const helper = join(source, "dist/waker-unit.js");
+  if (!fs.existsSync(helper))
+    throw new Error(`removing the waker unit at ${path} requires ${helper}; rerun uninstall from a built Squad installation`);
+  const unit = await import(helper);
+  return { path, remove: () => unit.uninstallWakerUnit(deps) };
+}
+
 /**
  * Opt-in waker service unit (#175). Only `--waker` ever installs it; `--no-waker`
  * and uninstall remove it. The unit runs this source checkout's built
@@ -2901,21 +2883,19 @@ async function switchLinkedToCopy(opts, oldMeta) {
  * writes/removes the unit file but skips launchctl/systemctl (tests).
  */
 async function wakerUnit(opts, transactional = false) {
-  const removing = opts.action === "uninstall" || opts.waker === false;
-  if (!removing && opts.waker !== true) return;
+  if (opts.action === "uninstall" || opts.waker === false) {
+    const removal = await planWakerRemoval();
+    if (removal?.remove().removed) console.log(`removed waker unit: ${removal.path}`);
+    return;
+  }
+  if (opts.waker !== true) return;
   const unit = await import(join(source, "dist/waker-unit.js"));
   const platform = unit.supportedPlatform();
   if (!platform) {
-    console.error(`waker: unsupported platform ${process.platform}; unit not ${removing ? "removed" : "installed"}`);
+    console.error(`waker: unsupported platform ${process.platform}; unit not installed`);
     return;
   }
-  const deps = { platform, home: process.env.HOME || undefined };
-  if (process.env.SQUAD_WAKER_NO_SERVICE === "1") deps.run = () => ({ status: 0, stdout: "" });
-  if (removing) {
-    const r = unit.uninstallWakerUnit(deps);
-    if (r.removed) console.log(`removed waker unit: ${r.path}`);
-    return;
-  }
+  const deps = wakerServiceDeps(platform);
   const squadDir = join(opts.target, ".squad");
   const spec = {
     node: process.execPath,
@@ -3193,7 +3173,16 @@ function gitignore(scope) {
       next += (next && !next.endsWith("\n") ? "\n" : "") + line + "\n";
   scope.plan.change(path, next);
 }
-function globalScope(plan, opts, version, commit) {
+async function globalScope(plan, opts, version, commit) {
+  let parseToml;
+  opts.codexHome = safeGlobalRoot(opts.codexHome);
+  try {
+    ({ parse: parseToml } = await import("smol-toml"));
+  } catch {
+    throw new Error(
+      `installer dependency missing; run CI=true pnpm install --frozen-lockfile in ${source}, then rerun (no target files changed)`,
+    );
+  }
   const artifacts = new Map(
     workflows.map((name) => [
       `prompts/squad-${name}.md`,

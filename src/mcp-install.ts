@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { codexConfigPath, codexSquadTable } from "./codex-config.js";
@@ -9,6 +9,8 @@ export interface McpInstallEntry {
   source: string;
   /** Absolute path of the configured `dist/index.js`. */
   runtime: string;
+  /** The linked launcher the configured command must load before the runtime. */
+  launcher?: string;
 }
 
 export interface McpInstallCheck {
@@ -48,7 +50,6 @@ export function configuredEntries(
   if (existsSync(mcpPath)) {
     try {
       const server = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad;
-      const runtime = server?.env?.SQUAD_RUNTIME;
       const launcher = server?.args?.[0];
       const linkedChannel =
         (server?.command === "node" || server?.command === "sh") &&
@@ -57,12 +58,13 @@ export function configuredEntries(
         typeof server.args[3] === "string"
           ? server.args[3]
           : null;
-      if (linkedChannel && !runtime && !env.SQUAD_RUNTIME) {
+      const linkedLauncher = linkedChannel ? join(linkedChannel, "hooks/squad-mcp.mjs") : undefined;
+      const runtime = server?.env?.SQUAD_RUNTIME || (linkedLauncher && env.SQUAD_RUNTIME);
+      if (linkedLauncher && !runtime) {
         entries.push({
           source: mcpPath,
-          runtime:
-            siblingRuntime(join(linkedChannel, "hooks/squad-mcp.mjs")) ||
-            join(linkedChannel, "dist/index.js"),
+          launcher: linkedLauncher,
+          runtime: siblingRuntime(linkedLauncher) || resolve(dirname(linkedLauncher), "../dist/index.js"),
         });
       } else if (
         server &&
@@ -89,6 +91,7 @@ export function configuredEntries(
         const primaryPath = primary ? resolve(primary, runtime) : null;
         entries.push({
           source: mcpPath,
+          ...(linkedLauncher && { launcher: linkedLauncher }),
           runtime: primaryPath && existsSync(primaryPath) ? primaryPath : own,
         });
       }
@@ -125,7 +128,16 @@ export function checkMcpInstall(entries: McpInstallEntry[]): McpInstallCheck {
     return { name, ok: true, detail: "no configured squad MCP entry found (.mcp.json SQUAD_RUNTIME, Codex config.toml)" };
   const problems: string[] = [];
   const warnings: string[] = [];
-  for (const { source, runtime } of entries) {
+  for (const { source, runtime, launcher } of entries) {
+    if (launcher) {
+      try {
+        accessSync(launcher, constants.R_OK);
+        if (!statSync(launcher).isFile()) throw new Error("not a file");
+      } catch {
+        problems.push(`${source}: linked MCP launcher ${launcher} is missing or unreadable`);
+        continue;
+      }
+    }
     if (!existsSync(runtime)) {
       problems.push(`${source}: runtime ${runtime} does not exist`);
       continue;

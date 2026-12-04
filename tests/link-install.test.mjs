@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -632,6 +632,100 @@ test("L7 uninstall preserves sibling files and user config and never touches lin
   assert.equal(existsSync(join(consumer, ".claude/squad-install-metadata.json")), false);
   assert.equal(existsSync(join(consumer, ".claude/hooks/squad")), false);
   assert.equal(existsSync(join(consumer, ".opencode/commands/squad")), false);
+});
+
+test("linked global uninstall preflights invalid TOML before changing the consumer", () => {
+  const target = initGitRepo("invalid-global-uninstall");
+  const codexHome = join(scratch, "invalid-global");
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "config.toml"), "[invalid");
+  const env = { ...baseEnv, CODEX_HOME: codexHome };
+  run("bash", [installSh, "--link", "--root", linkRoot, target], { env });
+  const before = snapshot(target);
+  for (const flags of [["--dry-run"], []]) {
+    const result = run("bash", [uninstallSh, "--global", "-y", ...flags, target], { env, code: 1 });
+    assert.match(result.stderr, /TOML/i);
+    assert.equal(snapshot(target), before);
+    assert.equal(readFileSync(join(codexHome, "config.toml"), "utf8"), "[invalid");
+  }
+});
+
+test("linked global uninstall previews removals and preserves edited prompts with a conflict status", () => {
+  const target = initGitRepo("global-uninstall-conflict");
+  const codexHome = join(scratch, "global-conflict");
+  const env = { ...baseEnv, CODEX_HOME: codexHome };
+  run("bash", [installSh, "--no-link", "-y", target], { env });
+  run("bash", [installSh, "--link", "--root", linkRoot, target], { env });
+  const edited = join(codexHome, "prompts/squad-join.md");
+  const owned = join(codexHome, "prompts/squad-wait.md");
+  writeFileSync(edited, "my prompt");
+  const before = [snapshot(target), snapshot(codexHome)];
+  const args = [uninstallSh, "--global", "-y", target];
+  const preview = run("bash", [...args, "--dry-run"], { env, code: 1 });
+  assert.deepEqual([snapshot(target), snapshot(codexHome)], before);
+  const applied = run("bash", args, { env, code: 1 });
+  for (const { stdout } of [preview, applied]) {
+    assert.ok(stdout.split("\n").some(line => line.startsWith("preserved:") && line.includes(edited)), stdout);
+    assert.ok(stdout.includes("remove: " + owned), stdout);
+  }
+  assert.equal(readFileSync(edited, "utf8"), "my prompt");
+  assert.equal(existsSync(owned), false);
+  assert.equal(existsSync(join(target, ".claude/squad-install-metadata.json")), false);
+});
+
+test("a global removal write failure restores local links, metadata and global files", {
+  skip: process.getuid?.() === 0,
+}, () => {
+  const target = initGitRepo("global-uninstall-rollback");
+  const codexHome = join(scratch, "global-rollback");
+  const env = { ...baseEnv, CODEX_HOME: codexHome };
+  run("bash", [installSh, "--no-link", "-y", target], { env });
+  run("bash", [installSh, "--link", "--root", linkRoot, target], { env });
+  const before = [layout(target), layout(codexHome)];
+  // Prompts can be removed, but the later config and receipt writes fail.
+  chmodSync(codexHome, 0o555);
+  try {
+    const result = run("bash", [uninstallSh, "--global", "-y", target], { env, code: 1 });
+    assert.match(result.stderr, /EACCES/);
+  } finally {
+    chmodSync(codexHome, 0o755);
+  }
+  assert.deepEqual([layout(target), layout(codexHome)], before);
+});
+
+test("linked uninstall from an unbuilt checkout only needs the waker helper for an installed unit", {
+  skip: !["linux", "darwin"].includes(process.platform),
+}, async () => {
+  const { wakerUnitPath } = await import("../dist/waker-unit.js");
+  const checkout = join(scratch, "unbuilt");
+  mkdirSync(checkout);
+  for (const path of ["scripts", "install.sh", "uninstall.sh", "VERSION"])
+    cpSync(join(repoRoot, path), join(checkout, path), { recursive: true });
+  const target = initGitRepo("unbuilt-uninstall");
+  const env = { ...baseEnv, HOME: join(scratch, "unbuilt-home"), SQUAD_WAKER_NO_SERVICE: "1" };
+  run("bash", [join(checkout, "install.sh"), "--link", "--root", linkRoot, target], { env });
+  const unit = wakerUnitPath(process.platform, env.HOME);
+  mkdirSync(dirname(unit), { recursive: true });
+  writeFileSync(unit, "installed unit");
+  const before = snapshot(target);
+  const args = [join(checkout, "uninstall.sh"), target];
+  for (const flags of [["--dry-run"], []]) {
+    const result = run("bash", [...args, ...flags], { env, code: 1 });
+    assert.match(result.stderr, /waker-unit/);
+    assert.equal(snapshot(target), before);
+    assert.equal(readFileSync(unit, "utf8"), "installed unit");
+  }
+  rmSync(unit);
+  run("bash", args, { env });
+  assert.deepEqual(readdirSync(target).sort(), [".git", ".gitignore"]);
+
+  // A built installation can also preview and remove the actual service.
+  run("bash", [installSh, "--link", "--waker", "--root", linkRoot, target], { env });
+  const preview = run("bash", [uninstallSh, "--dry-run", target], { env });
+  assert.ok(preview.stdout.includes(unit), preview.stdout);
+  assert.ok(existsSync(unit));
+  run("bash", [uninstallSh, target], { env });
+  assert.equal(existsSync(unit), false);
 });
 
 test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, opt-in hooks, and siblings", () => {

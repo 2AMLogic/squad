@@ -160,6 +160,22 @@ test(".mcp.json squad server without SQUAD_RUNTIME resolves the launcher's own t
   ]);
 });
 
+test("a linked channel with a runtime still needs its configured MCP launcher", (t) => {
+  const f = fixture(t);
+  const channel = join(f.root, "channel");
+  install(channel);
+  writeFileSync(join(f.cwd, ".mcp.json"), JSON.stringify({
+    mcpServers: { squad: { command: "node", args: ["-e", "", "squad-mcp", channel] } },
+  }));
+  const check = () => checkMcpInstall(configuredEntries(f.cwd, f.env));
+  const missing = check();
+  assert.equal(missing.ok, false);
+  assert.ok(missing.detail.includes(join(channel, "hooks/squad-mcp.mjs")), missing.detail);
+  mkdirSync(join(channel, "hooks"));
+  writeFileSync(join(channel, "hooks/squad-mcp.mjs"), "");
+  assert.equal(check().ok, true);
+});
+
 test("unparseable .mcp.json yields no entry and does not throw", (t) => {
   const f = fixture(t);
   writeFileSync(join(f.cwd, ".mcp.json"), "{ not json");
