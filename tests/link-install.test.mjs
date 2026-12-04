@@ -920,3 +920,126 @@ test("install and check require runnable host entry points and enabled OpenCode 
     chmodSync(entry, mode);
   }
 });
+
+// Paths only: modification times change when a rollback rewrites a file.
+function layout(dir) {
+  const out = [];
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
+      const p = join(d, entry.name);
+      const st = lstatSync(p);
+      out.push(
+        st.isSymbolicLink()
+          ? `${p} -> ${readlinkSync(p)}`
+          : st.isDirectory()
+            ? `${p}/`
+            : `${p} ${readFileSync(p, "utf8")}`,
+      );
+      if (st.isDirectory()) walk(p);
+    }
+  };
+  walk(dir);
+  return out.join("\n");
+}
+
+test("a failing merged-file write restores the previous install for link, uninstall and switch", { skip: process.getuid?.() === 0 }, () => {
+  const copyArgs = [installSh, "-y", "--no-codex", "--no-link"];
+  const linkArgs = [installSh, "--link", "--root", linkRoot];
+  for (const operation of ["link", "uninstall", "switch"]) {
+    const consumer = initGitRepo(`failing-write-${operation}`);
+    if (operation === "link") run("bash", [...copyArgs, consumer]);
+    else run("bash", [...linkArgs, consumer]);
+    const before = layout(consumer);
+    // New files in the root fail; existing subdirectories stay writable.
+    chmodSync(consumer, 0o555);
+    try {
+      const args =
+        operation === "link"
+          ? [...linkArgs, consumer]
+          : operation === "uninstall"
+            ? [uninstallSh, consumer]
+            : [installSh, "--no-codex", consumer];
+      const result = run("bash", args, { code: 1 });
+      assert.match(result.stderr, /EACCES/);
+    } finally {
+      chmodSync(consumer, 0o755);
+    }
+    assert.equal(layout(consumer), before, operation);
+    assert.equal(
+      existsSync(join(consumer, ".claude/squad-install-metadata.json")),
+      operation !== "link",
+    );
+  }
+});
+
+test("Claude servers and hooks that use removed files or launcher metadata stop the change before writing", () => {
+  const env = { ...baseEnv, SQUAD_CLAUDE_PERSONA: "wrapped" };
+  const copyArgs = [installSh, "-y", "--no-codex", "--no-link", "--reentry", "--inbox"];
+  const linkArgs = [installSh, "--link", "--root", linkRoot, "--reentry", "--inbox"];
+  const edit = (consumer, file, change) => {
+    const path = join(consumer, file);
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    change(cfg);
+    writeFileSync(path, JSON.stringify(cfg));
+  };
+
+  // Copy to linked: a flag before the launcher, a second server and wrapped hooks.
+  for (const [label, change, file, pattern] of [
+    ["flag", cfg => cfg.mcpServers.squad.args.unshift("--no-warnings"), ".mcp.json", /mcpServers\/squad still uses/],
+    ["second server", cfg => { cfg.mcpServers.other = { ...cfg.mcpServers.squad, env: {} }; }, ".mcp.json", /mcpServers\/other still uses/],
+    ["hooks", cfg => {
+      for (const groups of Object.values(cfg.hooks))
+        for (const group of groups)
+          for (const hook of group.hooks) hook.command = `bash "${hook.command}"`;
+    }, ".claude/settings.json", /hooks\/\w+ still uses/],
+  ]) {
+    const consumer = initGitRepo(`copy-references-${label.replace(" ", "-")}`);
+    run("bash", [...copyArgs, consumer], { env });
+    edit(consumer, file, change);
+    const before = layout(consumer);
+    const result = run("bash", [...linkArgs, consumer], { env, code: 1 });
+    assert.match(result.stderr, pattern, label);
+    assert.equal(layout(consumer), before, label);
+  }
+
+  // Linked to uninstall, copy mode or another channel: a second launcher user.
+  const otherChannel = join(linkRoot, "squad", "other");
+  for (const operation of ["uninstall", "switch", "relink"]) {
+    const consumer = initGitRepo(`linked-references-${operation}`);
+    run("bash", [...linkArgs, consumer], { env });
+    edit(consumer, ".mcp.json", cfg => {
+      cfg.mcpServers.other = { ...cfg.mcpServers.squad, env: {} };
+    });
+    if (operation === "relink") {
+      rmSync(otherChannel, { force: true });
+      symlinkSync(versionTree, otherChannel);
+    }
+    const before = layout(consumer);
+    const args =
+      operation === "uninstall"
+        ? [uninstallSh, consumer]
+        : operation === "switch"
+          ? [installSh, "--no-codex", consumer]
+          : [installSh, "--link=other", "--root", linkRoot, consumer];
+    const result = run("bash", args, { env, code: 1 });
+    assert.match(result.stderr, /mcpServers\/other still uses/, operation);
+    assert.equal(layout(consumer), before, operation);
+  }
+});
+
+test("a consumer destination inside the shared host tree is rejected before writing", () => {
+  const before = layout(linkRoot);
+  for (const target of [stableChannel, versionTree]) {
+    const result = run("bash", [installSh, "--link", "--root", linkRoot, target], { code: 1 });
+    assert.match(result.stderr, /shared Squad host tree/);
+    assert.equal(layout(linkRoot), before);
+  }
+  const fromChannel = run("bash", [join(stableChannel, "install.sh"), "--link", "--root", linkRoot], {
+    cwd: stableChannel,
+    code: 1,
+  });
+  assert.match(fromChannel.stderr, /shared Squad host tree/);
+  assert.equal(layout(linkRoot), before);
+});

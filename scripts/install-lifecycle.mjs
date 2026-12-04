@@ -335,23 +335,26 @@ class Plan {
     const applied = [];
     const createdDirs = [];
     const undo = () => {
+      const failures = [];
       for (const old of applied.reverse()) {
-        if (old.before === null) fs.rmSync(old.file, { force: true });
-        else atomicWrite(old.file, old.before, old.mode);
+        attemptUndo(failures, () => {
+          if (old.before === null) fs.rmSync(old.file, { force: true });
+          else atomicWrite(old.file, old.before, old.mode);
+        });
       }
-      removeCreatedDirs(createdDirs);
+      attemptUndo(failures, () => removeCreatedDirs(createdDirs));
+      return failures;
     };
     try {
       for (const [file, entry] of this.changes) {
         const oldMode =
           entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
-        applied.push({ file, before: entry.before, mode: oldMode });
         if (entry.content === null) fs.unlinkSync(file);
         else atomicWrite(file, entry.content, entry.mode ?? oldMode, createdDirs);
+        applied.push({ file, before: entry.before, mode: oldMode });
       }
     } catch (error) {
-      undo();
-      throw error;
+      throw rollbackFailure(error, undo());
     }
     if (this.opts.action === "uninstall") {
       const dirs = [...this.changes.keys()].flatMap((file) => {
@@ -379,6 +382,23 @@ class Plan {
     }
     return undo;
   }
+}
+
+// Rollback is best-effort per step: one step that cannot be undone must not
+// strand the steps recorded before it. Only mutations that completed are
+// recorded, so a failed write is never "restored" over itself.
+function attemptUndo(failures, step) {
+  try {
+    step();
+  } catch (error) {
+    failures.push(error.message);
+  }
+}
+
+function rollbackFailure(error, failures) {
+  if (failures.length)
+    error.message += `; rollback incomplete: ${failures.join("; ")}`;
+  return error;
 }
 
 function ensureParent(file, createdDirs) {
@@ -1220,8 +1240,7 @@ async function copyLifecycle(opts, linkedMeta = null) {
     try {
       await wakerUnit(opts, true);
     } catch (error) {
-      undoCopy();
-      throw error;
+      throw rollbackFailure(error, undoCopy());
     }
   }
   if (opts.action === "install" && opts.link) {
@@ -1486,6 +1505,48 @@ function opencodeLauncherConflicts(target, launcher, canRewriteSquad) {
       if (writable && key === "squad" && canRewriteSquad(server)) continue;
       if (args.some(arg => typeof arg === "string" && resolve(target, arg) === launcherPath))
         conflicts.push(`${name}:mcp/${key} still uses ${launcher}. Move the managed entry into a strict JSON opencode.json or update the reference before retrying.`);
+    }
+  }
+  return conflicts;
+}
+
+// Any Claude MCP server or hook command can name a file this installer is
+// about to remove, or run the linked launcher whose metadata it is about to
+// remove or change. Report each one the installer will not migrate itself.
+function claudeReferenceConflicts(target, { removed = [], linkedChannelRoot = null, rewriteMcp, rewriteHook }) {
+  const conflicts = [];
+  const names = (value) => (typeof value === "string" ? [value] : []);
+  const refersTo = (text) =>
+    removed.find(path => text.includes(path) || resolve(target, text) === resolve(target, path)) ??
+    (linkedChannelRoot && (text === linkedChannelRoot || text.includes("startLinkedMcp"))
+      ? linkedChannelRoot
+      : undefined);
+  const mcpPath = safePath(target, ".mcp.json");
+  const mcpText = read(mcpPath);
+  if (mcpText !== null) {
+    const servers = parseJson(mcpText, mcpPath).mcpServers;
+    for (const [key, server] of Object.entries(object(servers) ? servers : {})) {
+      if (!object(server) || rewriteMcp(key, server)) continue;
+      const hit = [...names(server.command), ...(Array.isArray(server.args) ? server.args.flatMap(names) : [])]
+        .map(refersTo).find(Boolean);
+      if (hit)
+        conflicts.push(`${mcpPath}:mcpServers/${key} still uses ${hit}. Move it to a launcher Squad does not manage, or update the reference, then retry.`);
+    }
+  }
+  for (const rel of [".claude/settings.json", ".claude/settings.local.json"]) {
+    const file = safePath(target, rel);
+    const text = read(file);
+    if (text === null) continue;
+    const hooks = parseJson(text, file).hooks;
+    for (const [event, groups] of Object.entries(object(hooks) ? hooks : {})) {
+      for (const group of Array.isArray(groups) ? groups : []) {
+        for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
+          if (hook?.type !== "command" || typeof hook.command !== "string" || rewriteHook(hook.command)) continue;
+          const hit = refersTo(hook.command);
+          if (hit)
+            conflicts.push(`${file}:hooks/${event} still uses ${hit}. Update the hook command, then retry.`);
+        }
+      }
     }
   }
   return conflicts;
@@ -1824,6 +1885,20 @@ async function linkedInstall(opts) {
     );
   }
 
+  // The host tree is shared and immutable; a consumer destination that
+  // resolves into it (directly or through the channel symlink) is never valid.
+  const hostTree = join(linkRoot, "squad");
+  let realHostTree = hostTree;
+  try {
+    realHostTree = fs.realpathSync(hostTree);
+  } catch {}
+  for (const tree of new Set([hostTree, realHostTree])) {
+    if (opts.target === tree || opts.target.startsWith(tree + sep))
+      throw new Error(
+        `refusing to link into the shared Squad host tree ${hostTree} (target ${opts.target}); pass the consumer repository as the target`,
+      );
+  }
+
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
   if (opts.inbox && !process.env.SQUAD_CLAUDE_PERSONA)
@@ -2144,10 +2219,12 @@ async function linkedInstall(opts) {
     },
   ];
   const originalSettings = json(settingsCfg);
+  const allManagedHooks = new Set();
   for (const spec of hookSpecs) {
     const command = linkedHookCommand(linkRoot, channel, spec.script);
     const managed = [command, `\${CLAUDE_PROJECT_DIR}/.claude/hooks/${spec.script}`];
     if (oldMeta) managed.push(linkedHookCommand(oldMeta.link_root, oldMeta.channel, spec.script));
+    for (const item of managed) allManagedHooks.add(item);
     const missingEvents = [];
     for (const event of spec.events) {
       const list = settingsCfg.hooks?.[event];
@@ -2167,6 +2244,18 @@ async function linkedInstall(opts) {
   const nextSettings = json(settingsCfg);
   if (nextSettings !== originalSettings)
     stageFile(settingsPath, settingsBefore, nextSettings);
+
+  // The copy files being removed and the old channel's metadata are still
+  // named by any Claude server or hook command the steps above did not migrate.
+  refusals.push(...claudeReferenceConflicts(opts.target, {
+    removed: [
+      ...filesToRemove.flatMap(item => [item.rel, item.abs]),
+      ...dirsToRemove.flatMap(item => [`${item.rel}/`, `${item.abs}/`]),
+    ],
+    linkedChannelRoot: oldChannelRoot && oldChannelRoot !== channelRoot ? oldChannelRoot : null,
+    rewriteMcp: key => key === "squad" && mcpOwnedBySquad,
+    rewriteHook: command => allManagedHooks.has(command),
+  }));
 
   // 4. CLAUDE.md and AGENTS.md
   const instructionsBody =
@@ -2261,26 +2350,33 @@ async function linkedInstall(opts) {
     for (const [file, entry] of fileChanges) {
       const oldMode =
         entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
-      writtenFiles.push({ file, before: entry.before, mode: oldMode });
       if (entry.content === null) fs.unlinkSync(file);
       else atomicWrite(file, entry.content, entry.mode ?? oldMode, createdDirs);
+      writtenFiles.push({ file, before: entry.before, mode: oldMode });
     }
     await wakerUnit(opts, true);
   } catch (error) {
+    const failures = [];
     for (const old of writtenFiles.reverse()) {
-      if (old.before === null) fs.rmSync(old.file, { force: true });
-      else atomicWrite(old.file, old.before, old.mode);
+      attemptUndo(failures, () => {
+        if (old.before === null) fs.rmSync(old.file, { force: true });
+        else atomicWrite(old.file, old.before, old.mode);
+      });
     }
     for (const item of writtenLinks.reverse()) {
-      if (item.before === null) fs.rmSync(item.abs, { force: true });
-      else atomicSymlink(item.abs, item.before);
+      attemptUndo(failures, () => {
+        if (item.before === null) fs.rmSync(item.abs, { force: true });
+        else atomicSymlink(item.abs, item.before);
+      });
     }
-    removeCreatedDirs(createdDirs);
+    attemptUndo(failures, () => removeCreatedDirs(createdDirs));
     for (const item of tempBackups.reverse()) {
-      if (item.kind === "dir") fs.renameSync(item.stash, item.abs);
-      else atomicWrite(item.abs, item.before, item.mode);
+      attemptUndo(failures, () => {
+        if (item.kind === "dir") fs.renameSync(item.stash, item.abs);
+        else atomicWrite(item.abs, item.before, item.mode);
+      });
     }
-    throw error;
+    throw rollbackFailure(error, failures);
   }
   for (const item of tempBackups) {
     if (item.kind === "dir") fs.rmSync(item.stash, { recursive: true, force: true });
@@ -2444,6 +2540,15 @@ function planLinkedUninstall(opts, oldMeta) {
     }
   }
 
+  // Another Claude server that runs the linked launcher would lose its
+  // consumer metadata with this change.
+  const claudeRefs = claudeReferenceConflicts(target, {
+    linkedChannelRoot: oldChannelRoot,
+    rewriteMcp: key => key === "squad",
+    rewriteHook: () => true,
+  });
+  if (claudeRefs.length) throw new Error(claudeRefs.join("\n"));
+
   // CLAUDE.md and AGENTS.md
   const knownBlocks = knownSquadBlocks(oldChannelRoot, null);
   for (const name of ["CLAUDE.md", "AGENTS.md"]) {
@@ -2493,18 +2598,21 @@ async function linkedUninstall(opts, oldMeta) {
     for (const [file, entry] of removal.fileChanges) {
       const oldMode =
         entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
-      appliedFiles.push({ file, before: entry.before, mode: oldMode });
       if (entry.content === null) fs.unlinkSync(file);
       else atomicWrite(file, entry.content, oldMode);
+      appliedFiles.push({ file, before: entry.before, mode: oldMode });
     }
   } catch (error) {
+    const failures = [];
     for (const old of appliedFiles.reverse()) {
-      if (old.before === null) fs.rmSync(old.file, { force: true });
-      else atomicWrite(old.file, old.before, old.mode);
+      attemptUndo(failures, () => {
+        if (old.before === null) fs.rmSync(old.file, { force: true });
+        else atomicWrite(old.file, old.before, old.mode);
+      });
     }
     for (const item of unlinked.reverse())
-      atomicSymlink(item.abs, item.target);
-    throw error;
+      attemptUndo(failures, () => atomicSymlink(item.abs, item.target));
+    throw rollbackFailure(error, failures);
   }
   for (const item of unlinked) pruneEmptyParents(opts.target, item.abs);
   for (const [file, entry] of removal.fileChanges) {
@@ -2660,11 +2768,16 @@ async function switchLinkedToCopy(opts, oldMeta) {
     opencode: process.env.SQUAD_OPENCODE_PERSONA,
   };
   const restore = () => {
+    const failures = [];
     for (const old of savedFiles.reverse()) {
-      if (old.before === null) fs.rmSync(old.file, { force: true });
-      else atomicWrite(old.file, old.before, old.mode);
+      attemptUndo(failures, () => {
+        if (old.before === null) fs.rmSync(old.file, { force: true });
+        else atomicWrite(old.file, old.before, old.mode);
+      });
     }
-    for (const item of unlinked.reverse()) atomicSymlink(item.abs, item.target);
+    for (const item of unlinked.reverse())
+      attemptUndo(failures, () => atomicSymlink(item.abs, item.target));
+    return failures;
   };
   try {
     for (const item of removal.linksToUnlink) {
@@ -2674,9 +2787,9 @@ async function switchLinkedToCopy(opts, oldMeta) {
     for (const [file, entry] of removal.fileChanges) {
       const oldMode =
         entry.before === null ? 0o644 : fs.statSync(file).mode & 0o777;
-      savedFiles.push({ file, before: entry.before, mode: oldMode });
       if (entry.content === null) fs.unlinkSync(file);
       else atomicWrite(file, entry.content, oldMode);
+      savedFiles.push({ file, before: entry.before, mode: oldMode });
     }
     // Carry forward consumer persona and opt-in hook selections across the mode switch.
     if (!process.env.SQUAD_CLAUDE_PERSONA && removal.preserved.claudePersona)
@@ -2690,8 +2803,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
     };
     await copyLifecycle(copyOpts, oldMeta);
   } catch (error) {
-    restore();
-    throw error;
+    throw rollbackFailure(error, restore());
   } finally {
     if (envBackup.claude === undefined) delete process.env.SQUAD_CLAUDE_PERSONA;
     else process.env.SQUAD_CLAUDE_PERSONA = envBackup.claude;
