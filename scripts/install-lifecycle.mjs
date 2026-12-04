@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { resolve, basename, dirname, join, relative, sep, isAbsolute } from "node:path";
+import { resolve, basename, dirname, join, relative, sep, isAbsolute, matchesGlob } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -1569,6 +1569,70 @@ function hasLinkedOpenCode(target, meta) {
   });
 }
 
+const quoteGlob = text => text.replace(/[[*?{(]/g, "[$&]");
+
+// Preserve which wildcard characters were unquoted. Shell quotes around
+// just the directory prefix still allow the rest of a word to be a pattern.
+function hookWord(raw, cwd, target) {
+  let value = "";
+  let pattern = "";
+  let hasGlob = false;
+  const expand = text => text.replace(/\$\{(CLAUDE_PROJECT_DIR|PWD)\}|\$(CLAUDE_PROJECT_DIR|PWD)\b/g,
+    (_, braced, bare) => (braced ?? bare) === "PWD" ? cwd : target);
+  const fragments = /'([^']*)'|"((?:\\.|[^"\\])*)"|\\([\s\S])|([^'"\\]+)/g;
+  for (const [, single, double, escaped, plain] of raw.matchAll(fragments)) {
+    const part = single ?? escaped ?? expand(double?.replace(/\\(["\\$\x60])/g, "$1") ?? plain);
+    value += part;
+    pattern += plain === undefined ? quoteGlob(part) : part;
+    if (plain !== undefined && /[*?\[]/.test(plain)) hasGlob = true;
+  }
+  return { value, pattern: hasGlob ? resolve(quoteGlob(cwd), pattern) : null };
+}
+
+// Read path operands without running consumer code. A literal cd takes
+// effect in the next command and is local to its subshell.
+function hookPaths(command, target, matchPaths) {
+  const paths = [];
+  const subshells = [];
+  let cwd = target;
+  let nextCwd = cwd;
+  let firstWord = true;
+  let expectCdOperand = false;
+  const tokens = command.match(/#[^\n]*|(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[\s\S]|[^\s'"\\;&|()<>\x60])+|&&|\|\||[;&|()<>\n\x60]/g) ?? [];
+  for (const token of tokens) {
+    if (token.startsWith("#")) continue;
+    if (/^[;&|()\n\x60]+$/.test(token)) {
+      if (token === "(") subshells.push(cwd);
+      if (token === ")") cwd = subshells.pop() ?? target;
+      else if (token !== "|" && token !== "&") cwd = nextCwd;
+      nextCwd = cwd;
+      firstWord = true;
+      expectCdOperand = false;
+      continue;
+    }
+    if (token === "<" || token === ">") continue;
+
+    // Inspect assignment/option values as well as standalone operands.
+    const word = token.replace(/^(?:\w+|--[\w-]+)=/, "");
+    const { value, pattern } = hookWord(word, cwd, target);
+    const candidates = pattern ? matchPaths(pattern) : [resolve(cwd, value)];
+    // After cd, utility names, flags and other ordinary arguments are also
+    // relative words. Only an existing operand can lose a working dependency.
+    for (const path of candidates)
+      if (cwd === target || fs.existsSync(path)) paths.push(path);
+    if (expectCdOperand && !["--", "-P", "-L"].includes(value)) {
+      if (candidates.length === 1 && fs.statSync(candidates[0], { throwIfNoEntry: false })?.isDirectory())
+        nextCwd = candidates[0];
+      expectCdOperand = false;
+    }
+    if (firstWord && word === token && !["{", "!", "if", "then", "elif", "else", "while", "until", "do"].includes(token)) {
+      expectCdOperand = value === "cd";
+      firstWord = false;
+    }
+  }
+  return paths;
+}
+
 // Check the configuration that will survive the plan. This includes local
 // hooks and JSONC, which neither writer edits. A migrated command is already
 // gone from its specific file and event, so it needs no ownership exemption.
@@ -1583,6 +1647,21 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
   const removedFiles = new Set(files.map(rel => resolve(target, rel)));
   const removedDirs = directories.map(rel => resolve(target, rel));
   const writtenFiles = [...fileChanges.keys()].filter(file => fileChanges.get(file).content !== null);
+  function matchPaths(pattern) {
+    const matches = [...removedFiles].filter(file => matchesGlob(file, pattern));
+    const parts = pattern.split(sep);
+    // Expand only below links this plan removes. A broad hook pattern need
+    // never enumerate the rest of the consumer or the host filesystem.
+    for (const dir of removedDirs) {
+      const depth = dir.split(sep).length;
+      if (!matchesGlob(dir, parts.slice(0, depth).join(sep))) continue;
+      const rest = parts.slice(depth).join(sep);
+      if (rest) {
+        for (const entry of fs.globSync(rest, { cwd: dir })) matches.push(join(dir, entry));
+      } else matches.push(dir);
+    }
+    return matches;
+  }
   function referencedPaths(value) {
     if (typeof value !== "string") return [];
     // Check argv verbatim. For wrapped commands, also join adjacent literal
@@ -1596,8 +1675,9 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
     });
   }
   function check(location, command, environment) {
-    const values = [...command, ...Object.values(environment ?? {})];
-    const paths = new Set(values.flatMap(referencedPaths));
+    const paths = new Set(typeof command === "string"
+      ? hookPaths(command, target, matchPaths)
+      : [...command, ...Object.values(environment ?? {})].flatMap(referencedPaths));
     for (const absolute of paths) {
       // The copy plan recreates both the files it writes and their parent directories.
       const lostWithLink = removedDirs.some(dir => absolute === dir || absolute.startsWith(dir + sep)) &&
@@ -1638,7 +1718,8 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
     for (const [event, groups] of Object.entries(cfg.hooks ?? {})) {
       for (const group of Array.isArray(groups) ? groups : []) {
         for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
-          if (hook?.type === "command") check(`${name}:hooks/${event}`, [hook.command]);
+          if (hook?.type === "command" && typeof hook.command === "string")
+            check(`${name}:hooks/${event}`, hook.command);
         }
       }
     }

@@ -1719,6 +1719,52 @@ test("linked and copy installs preserve a consumer hook that reads shared payloa
   }
 });
 
+for (const [name, shared, lost, missing] of [
+  [
+    "paths relative to cd",
+    "(cd .claude/skills/squad && cat SKILL.md) && cd .agents/skills/squad && cat references/conventions.md",
+    "cd .agents/skills/squad && cat instructions.md",
+    ".agents/skills/squad/instructions.md",
+  ],
+  [
+    "wildcard matches",
+    'cat .claude/commands/squad/*.md "$PWD/.claude/skills/squad/references/"*.md && cd .agents/skills/squad && cat references/*.md',
+    'cat "$PWD/.claude/skills/squad/"*.md',
+    ".claude/skills/squad/instructions.md",
+  ],
+]) {
+  test(`linked-to-copy preflight checks hook ${name}`, () => {
+    const consumer = initGitRepo("[consumer] " + name);
+    const link = [installSh, "--link", "--root", linkRoot, consumer];
+    const copy = [installSh, "--no-codex", "--no-link", consumer];
+    run("bash", link);
+    const settings = join(consumer, ".claude/settings.local.json");
+    const enable = command => writeFileSync(settings, JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command }] }] },
+    }));
+    const invoke = command => run("sh", ["-c", command], { cwd: consumer }).stdout;
+
+    enable(shared);
+    const expected = invoke(shared);
+    assert.ok(expected.length > 0);
+    for (const args of [copy, link]) {
+      run("bash", args);
+      const installed = JSON.parse(readFileSync(settings)).hooks.SessionStart[0].hooks[0].command;
+      assert.equal(installed, shared);
+      assert.equal(invoke(installed), expected);
+    }
+
+    enable(lost);
+    assert.ok(invoke(lost).length > 0);
+    const before = snapshot(consumer);
+    for (const args of [[...copy, "--dry-run"], copy]) {
+      const refusal = run("bash", args, { code: 1 });
+      assert.ok(refusal.stderr.includes("settings.local.json:hooks/SessionStart still uses " + missing), refusal.stderr);
+      assert.equal(snapshot(consumer), before);
+    }
+  });
+}
+
 test("linked removal refuses before deleting surviving server and hook dependencies", () => {
   const consumer = initGitRepo("team's linked commands");
   run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
