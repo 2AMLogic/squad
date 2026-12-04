@@ -181,21 +181,16 @@ function compareSemver(a, b) {
  * the host channel is older than the repository requires.
  */
 function checkLinkedMinVersion() {
-  let meta = null;
-  for (const root of [consumer, primaryRoot]) {
-    try {
-      const parsed = JSON.parse(
-        readFileSync(join(root, ".claude/squad-install-metadata.json"), "utf8"),
-      );
-      if (parsed && typeof parsed === "object" && parsed.mode === "linked") {
-        meta = parsed;
-        break;
-      }
-    } catch {
-      // copy-mode consumer or unreadable metadata
-    }
+  // Each Git worktree can have its own install mode and minimum version.
+  let meta;
+  try {
+    meta = JSON.parse(
+      readFileSync(join(consumer, ".claude/squad-install-metadata.json"), "utf8"),
+    );
+  } catch {
+    return;
   }
-  if (!meta || typeof meta.min_version !== "string" || !meta.min_version.trim())
+  if (meta?.mode !== "linked" || typeof meta.min_version !== "string" || !meta.min_version.trim())
     return;
   const linkRoot =
     typeof meta.link_root === "string" && meta.link_root

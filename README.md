@@ -429,8 +429,9 @@ channel is absent:
   channel is missing (Squad ships no safety guards).
 - Before starting the channel launcher, both MCP configurations compare the
   channel’s `VERSION` with the consumer’s `min_version`. An older channel stops
-  startup with a recovery command. Re-linking the same channel preserves the
-  recorded minimum.
+  startup with a recovery command. The first linked install records the
+  minimum. Refreshing the install or switching channels or roots preserves it.
+  The installer rejects an older destination before changing any consumer files.
 
 **Resync, uninstall and mode switching (`L7`):**
 - Reached through the skill link, `.claude/skills/squad/scripts/resync-installed.sh`

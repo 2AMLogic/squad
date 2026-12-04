@@ -2058,9 +2058,9 @@ async function linkedInstall(opts) {
     );
   }
 
-  const keepExistingMin = oldMeta?.link_root === linkRoot && oldMeta.channel === channel;
-  if (keepExistingMin && (compareSemver(channelVersion, oldMeta.min_version) ?? -1) < 0)
-    throw new Error(`channel version ${channelVersion} does not satisfy min_version ${oldMeta.min_version}`);
+  const minVersion = oldMeta?.min_version ?? channelVersion;
+  if (oldMeta && (compareSemver(channelVersion, minVersion) ?? -1) < 0)
+    throw new Error(`channel version ${channelVersion} at ${channelRoot} does not satisfy min_version ${minVersion}`);
 
   // Preflight: pins, destination ancestry, target directory contents, and
   // any copy-mode flat files that must be removed so no mix remains.
@@ -2393,7 +2393,7 @@ async function linkedInstall(opts) {
     link_root: linkRoot,
     channel,
     layout_version: channelLayout,
-    min_version: keepExistingMin ? oldMeta.min_version : channelVersion,
+    min_version: minVersion,
     ...(!opts.opencode && { opencode: false }),
   };
   stageFile(metaPath, metaBefore, json(linkedMeta));

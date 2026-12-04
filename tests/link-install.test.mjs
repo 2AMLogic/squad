@@ -1372,6 +1372,73 @@ test("Claude servers and hooks that use removed files or launcher metadata stop 
   }
 });
 
+test("retargeting a channel or root preserves the repository minimum version", () => {
+  const destinationTree = join(scratch, "retarget-version-tree");
+  cpSync(versionTree, destinationTree, { recursive: true, verbatimSymlinks: true });
+  symlinkSync(destinationTree, join(toolRoot, "retarget-version"));
+  const otherRoot = join(scratch, "retarget-root");
+  mkdirSync(join(otherRoot, "squad"), { recursive: true });
+  symlinkSync(destinationTree, join(otherRoot, "squad/stable"));
+
+  for (const [root, channel] of [
+    [linkRoot, "retarget-version"],
+    [otherRoot, "stable"],
+  ]) {
+    const target = initGitRepo("version-floor-" + channel);
+    run("bash", [installSh, "--link", "--root", linkRoot, target]);
+    const metaPath = join(target, ".claude/squad-install-metadata.json");
+    const original = JSON.parse(readFileSync(metaPath, "utf8"));
+    assert.equal(original.min_version, version);
+    const retarget = [installSh, "--link=" + channel, "--root", root, target];
+    const before = snapshot(target);
+
+    writeFileSync(join(destinationTree, "VERSION"), "0.0.1\n");
+    const refused = run("bash", retarget, { code: 1 });
+    assert.ok(refused.stderr.includes("min_version " + version), refused.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(metaPath, "utf8")), original);
+    assert.equal(snapshot(target), before);
+    run("bash", [installSh, "--check", target]);
+
+    writeFileSync(join(destinationTree, "VERSION"), "99.0.0\n");
+    run("bash", retarget);
+    assert.deepEqual(JSON.parse(readFileSync(metaPath, "utf8")), {
+      ...original,
+      link_root: root,
+      channel,
+    });
+    run("bash", [installSh, "--check", target]);
+  }
+});
+
+test("a copy worktree starts its configured MCP server after the primary linked channel rolls back", async () => {
+  const primary = initGitRepo("mixed-mode-primary");
+  run("bash", [installSh, "--no-codex", "--no-link", primary]);
+  run("git", ["add", "-A"], { cwd: primary });
+  run("git", ["commit", "-qm", "copy install"], { cwd: primary });
+  const copy = join(scratch, "mixed-mode-copy");
+  run("git", ["worktree", "add", "--detach", copy], { cwd: primary });
+
+  const newerTree = join(scratch, "mixed-mode-newer");
+  cpSync(versionTree, newerTree, { recursive: true, verbatimSymlinks: true });
+  writeFileSync(join(newerTree, "VERSION"), "99.0.0\n");
+  const channel = join(toolRoot, "mixed-mode");
+  symlinkSync(newerTree, channel);
+  run("bash", [installSh, "--link=mixed-mode", "--root", linkRoot, primary]);
+  rmSync(channel);
+  symlinkSync(versionTree, channel);
+
+  const linked = JSON.parse(readFileSync(join(primary, ".mcp.json"), "utf8")).mcpServers.squad;
+  const refused = run(linked.command, linked.args, {
+    cwd: primary,
+    env: { ...baseEnv, ...linked.env },
+    code: 1,
+  });
+  assert.match(refused.stderr, /older than min_version 99\.0\.0/);
+  assert.equal(existsSync(join(copy, ".claude/squad-install-metadata.json")), false);
+  const joined = await joinViaMcpJson(copy);
+  assert.equal(joined.db, join(primary, ".squad/squad.db"));
+});
+
 test("linked consumers can retarget their managed launchers and hooks to another channel", () => {
   const canary = join(toolRoot, "retarget-canary");
   symlinkSync(versionTree, canary);
