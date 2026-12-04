@@ -752,13 +752,86 @@ test("copy-to-linked refuses edited tracked metadata and local receipts before w
   edit(receipt, { project: "keep this" });
   refused([receipt]);
 
-  // Clones have only the tracked metadata. Recognize the shipped format there,
-  // and preserve unknown fields when there is no independent hash.
   rmSync(join(target, receipt));
   for (const rel of tracked) edit(rel, { project: "keep this too" });
   refused(tracked);
+  for (const rel of tracked) edit(rel, { commit: "project revision" });
+  refused(tracked);
   for (const rel of tracked) writeFileSync(join(target, rel), originals.get(rel));
   run("bash", link);
+});
+
+test("receipt-free clones protect edits to either copy of tracked metadata", () => {
+  const seed = initGitRepo("copy-metadata-seed");
+  run("bash", [installSh, "--no-codex", "--no-link", seed]);
+  run("git", ["add", "-A"], { cwd: seed });
+  run("git", ["commit", "-qm", "copy install"], { cwd: seed });
+  const target = join(scratch, "copy-metadata-clone");
+  run("git", ["clone", "-q", seed, target]);
+  assert.equal(existsSync(join(target, ".claude/skills/squad/.install-local.json")), false);
+
+  const link = ["--link", "--root", linkRoot, target];
+  const tracked = [".claude", ".agents"].map(dir => dir + "/skills/squad/install-metadata.json");
+  const refused = paths => {
+    const before = snapshot(target);
+    const result = run("bash", [installSh, ...link], { code: 1 });
+    for (const rel of paths) assert.ok(result.stderr.includes(rel), result.stderr);
+    assert.equal(snapshot(target), before);
+  };
+  for (const paths of [[tracked[0]], [tracked[1]], tracked]) {
+    for (const rel of paths) {
+      const file = join(target, rel);
+      const meta = JSON.parse(readFileSync(file, "utf8"));
+      meta.commit = "project revision";
+      writeFileSync(file, JSON.stringify(meta, null, 2) + "\n");
+    }
+    if (paths.length === 2) {
+      run("git", ["add", "--", ...paths], { cwd: target });
+      refused(paths);
+      run("git", ["restore", "--source=HEAD", "--worktree", "--", ...paths], { cwd: target });
+    }
+    refused(paths);
+    run("git", ["restore", "--source=HEAD", "--staged", "--worktree", "--", ...paths], { cwd: target });
+  }
+
+  const before = snapshot(target);
+  const hosted = run("bash", [join(stableChannel, "install.sh"), ...link], { code: 1 });
+  assert.match(hosted.stderr, /original Squad checkout/);
+  assert.equal(snapshot(target), before);
+  run("bash", [installSh, ...link]);
+  run("bash", [installSh, ...link, "--check"]);
+});
+
+test("copy-to-linked accepts clean CRLF payloads and preserves edits in fresh clones", () => {
+  for (const useAttributes of [true, false]) {
+    const seed = initGitRepo("copy-eol-seed-" + useAttributes);
+    if (useAttributes) writeFileSync(join(seed, ".gitattributes"), "*.md text eol=crlf\n");
+    run("bash", [installSh, "--no-codex", "--no-link", seed]);
+    run("git", ["add", "-A"], { cwd: seed });
+    run("git", ["commit", "-qm", "copy install"], { cwd: seed });
+    const target = join(scratch, "copy-eol-clone-" + useAttributes);
+    run("git", ["clone", "-q", "-c", "core.autocrlf=" + !useAttributes, seed, target]);
+    assert.equal(run("git", ["status", "--porcelain"], { cwd: target }).stdout, "");
+    const link = [installSh, "--link", "--root", linkRoot, target];
+    const paths = [".agents/skills/squad/SKILL.md", ".opencode/commands/squad-join.md"];
+    if (!useAttributes) paths.push(".claude/hooks/squad-mcp.mjs");
+    for (const rel of paths) {
+      const file = join(target, rel);
+      const content = readFileSync(file, "utf8");
+      assert.match(content, /\r\n/);
+      writeFileSync(file, content + "local edit\r\n");
+    }
+    const edited = snapshot(target);
+    const refusal = run("bash", link, { code: 1 });
+    for (const rel of paths) assert.ok(refusal.stderr.includes(rel), refusal.stderr);
+    assert.equal(snapshot(target), edited);
+
+    run("git", ["restore", "--", ...paths], { cwd: target });
+    run("bash", link);
+    run("bash", [...link, "--check"]);
+    assert.ok(lstatSync(join(target, ".agents/skills/squad")).isSymbolicLink());
+    assert.equal(existsSync(join(target, ".opencode/commands/squad-join.md")), false);
+  }
 });
 
 test("L7 copy -> linked -> copy switching leaves no mix and preserves persona, opt-in hooks, and siblings", () => {

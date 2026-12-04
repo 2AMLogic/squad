@@ -765,6 +765,72 @@ async function main() {
   return copyLifecycle(opts);
 }
 
+function readCopySource(opencodeOn) {
+  const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
+  if (!version) throw new Error("VERSION is empty");
+  // A release dir has no .git; release-install.sh records the commit in COMMIT.
+  let commit = "";
+  try {
+    commit = fs.readFileSync(join(source, "COMMIT"), "utf8").trim();
+  } catch {}
+  if (!commit) {
+    const commitResult = spawnSync(
+      "git",
+      ["-C", source, "rev-parse", "--short", "HEAD"],
+      { encoding: "utf8" },
+    );
+    commit = commitResult.status === 0 ? commitResult.stdout.trim() : "unknown";
+  }
+  const artifacts = new Map();
+  for (const runtime of [".claude", ".agents"]) {
+    artifacts.set(
+      `${runtime}/skills/squad/SKILL.md`,
+      fs.readFileSync(join(source, "skills/squad/SKILL.md"), "utf8"),
+    );
+    for (const name of fs
+      .readdirSync(join(source, "skills/squad/references"))
+      .filter((name) => name.endsWith(".md")))
+      artifacts.set(
+        `${runtime}/skills/squad/references/${name}`,
+        fs.readFileSync(join(source, "skills/squad/references", name), "utf8"),
+      );
+  }
+  for (const name of workflows)
+    artifacts.set(
+      `.claude/commands/squad/${name}.md`,
+      fs.readFileSync(join(source, `commands/squad/${name}.md`), "utf8"),
+    );
+  if (opencodeOn)
+    for (const name of workflows)
+      artifacts.set(
+        `.opencode/commands/squad-${name}.md`,
+        fs.readFileSync(join(source, `opencode/commands/squad-${name}.md`), "utf8"),
+      );
+  // The project MCP launcher .mcp.json names instead of the runtime itself, so
+  // that a linked git worktree can spawn the server at all: a worktree checkout
+  // has this repository-relative file, but not the sibling squad checkout a
+  // runtime-relative path would need (#95). It is byte-identical in every
+  // consumer on every machine — the machine-local runtime path travels in
+  // .mcp.json's SQUAD_RUNTIME — so it is an ordinary tracked artifact.
+  artifacts.set(
+    copyLauncherRel,
+    fs.readFileSync(join(source, "hooks/squad-mcp.mjs"), "utf8"),
+  );
+  return { version, commit, artifacts };
+}
+
+function copyMetadata({ version, commit, artifacts }) {
+  return json({
+    package: "@rjwalters/squad",
+    version,
+    commit,
+    layout_version: 2,
+    artifacts: Object.fromEntries(
+      [...artifacts].map(([rel, body]) => [rel, hash(body)]),
+    ),
+  });
+}
+
 async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   if (opts.reentry && !process.env.SQUAD_CLAUDE_PERSONA)
     throw new Error("--reentry requires SQUAD_CLAUDE_PERSONA=<unique-name>");
@@ -790,21 +856,12 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
       );
   }
   const plan = new Plan(opts, removal);
-  const version = fs.readFileSync(join(source, "VERSION"), "utf8").trim();
-  if (!version) throw new Error("VERSION is empty");
-  // A release dir has no .git; release-install.sh records the commit in COMMIT.
-  let commit = "";
-  try {
-    commit = fs.readFileSync(join(source, "COMMIT"), "utf8").trim();
-  } catch {}
-  if (!commit) {
-    const commitResult = spawnSync(
-      "git",
-      ["-C", source, "rev-parse", "--short", "HEAD"],
-      { encoding: "utf8" },
-    );
-    commit = commitResult.status === 0 ? commitResult.stdout.trim() : "unknown";
-  }
+  // opencode commands. `--no-opencode` only stops adding/updating them: files
+  // an earlier install already owns stay owned (like --no-reentry); uninstall
+  // always removes them.
+  const opencodeRels = workflows.map((n) => `.opencode/commands/squad-${n}.md`);
+  const opencodeOn = opts.opencode || opts.action === "uninstall";
+  const { version, commit, artifacts } = readCopySource(opencodeOn);
   if (
     opts.action === "install" &&
     !process.env.SQUAD_DEV &&
@@ -813,46 +870,6 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     plan.note(
       "note: installing from a development clone; agents' squad MCP will break when it is cleaned or switched. Use scripts/release-install.sh and install from its 'current' path (SQUAD_DEV=1 silences this)",
     );
-  const artifacts = new Map();
-  for (const runtime of [".claude", ".agents"]) {
-    artifacts.set(
-      `${runtime}/skills/squad/SKILL.md`,
-      fs.readFileSync(join(source, "skills/squad/SKILL.md"), "utf8"),
-    );
-    for (const name of fs
-      .readdirSync(join(source, "skills/squad/references"))
-      .filter((name) => name.endsWith(".md")))
-      artifacts.set(
-        `${runtime}/skills/squad/references/${name}`,
-        fs.readFileSync(join(source, "skills/squad/references", name), "utf8"),
-      );
-  }
-  for (const name of workflows)
-    artifacts.set(
-      `.claude/commands/squad/${name}.md`,
-      fs.readFileSync(join(source, `commands/squad/${name}.md`), "utf8"),
-    );
-  // opencode commands. `--no-opencode` only stops adding/updating them: files
-  // an earlier install already owns stay owned (like --no-reentry); uninstall
-  // always removes them.
-  const opencodeRels = workflows.map((n) => `.opencode/commands/squad-${n}.md`);
-  const opencodeOn = opts.opencode || opts.action === "uninstall";
-  if (opencodeOn)
-    for (const name of workflows)
-      artifacts.set(
-        `.opencode/commands/squad-${name}.md`,
-        fs.readFileSync(join(source, `opencode/commands/squad-${name}.md`), "utf8"),
-      );
-  // The project MCP launcher .mcp.json names instead of the runtime itself, so
-  // that a linked git worktree can spawn the server at all: a worktree checkout
-  // has this repository-relative file, but not the sibling squad checkout a
-  // runtime-relative path would need (#95). It is byte-identical in every
-  // consumer on every machine — the machine-local runtime path travels in
-  // .mcp.json's SQUAD_RUNTIME — so it is an ordinary tracked artifact.
-  artifacts.set(
-    copyLauncherRel,
-    fs.readFileSync(join(source, "hooks/squad-mcp.mjs"), "utf8"),
-  );
   const hookRel = ".claude/hooks/squad-reentry.sh";
   const inboxRel = ".claude/hooks/squad-inbox.sh";
   const allowed = new Set([...artifacts.keys(), ...opencodeRels, ...metaPaths, hookRel, inboxRel]);
@@ -1168,15 +1185,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     scope.file(hook.rel, fs.readFileSync(join(source, hook.source), "utf8"), 0o755);
   }
   gitignore(scope);
-  const metadata = {
-    package: "@rjwalters/squad",
-    version,
-    commit,
-    layout_version: 2,
-    artifacts: Object.fromEntries(
-      [...artifacts].map(([rel, body]) => [rel, hash(body)]),
-    ),
-  };
+  const metadata = copyMetadata({ version, commit, artifacts });
   for (const rel of selectedMetaPaths) {
     // v1 metadata is recognized, but does not confer ownership on payloads.
     const file = plan.path(opts.target, rel),
@@ -1193,7 +1202,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
       )
         scope.old.files = { ...scope.old.files, [rel]: hash(existing) };
     }
-    scope.file(rel, json(metadata));
+    scope.file(rel, metadata);
   }
   scope.finish(version, commit);
   if ((opts.action === "install" && opts.codex) || opts.global)
@@ -1478,7 +1487,11 @@ function linkedServerEnv(existing = {}, persona, target, runtimeReceipt) {
     const runtime = env.SQUAD_RUNTIME;
     if (!equal(runtime, runtimeReceipt?.installed) &&
         !(typeof runtime === "string" && resolve(target, runtime) === join(source, "dist/index.js"))) {
-      throw new Error("custom SQUAD_RUNTIME conflicts with the linked channel; resolve it before linking");
+      throw new Error(
+        "custom SQUAD_RUNTIME conflicts with the linked channel. If a development checkout generated this path, " +
+        "rerun install.sh from the original Squad checkout with the same --link channel, --root and consumer path. " +
+        "Otherwise resolve the custom runtime before linking.",
+      );
     }
     delete env.SQUAD_RUNTIME;
   }
@@ -1730,6 +1743,28 @@ function readPins(absFile) {
     .filter((line) => line && !line.startsWith("#"));
 }
 
+// Copy manifests record the bytes the installer wrote. A Git checkout can
+// change line endings, but only accept the alternate digest for committed
+// text that Git itself considers unchanged at this path.
+function matchesCopyFile(root, rel, text, hashes) {
+  if (!hashes) return false;
+  if (hashes.has(hash(text))) return true;
+  const lf = normalizeLineEndings(text);
+  const crlf = lf.replaceAll("\n", "\r\n");
+  if (text !== lf && text !== crlf) return false;
+  if (!hashes.has(hash(text === lf ? crlf : lf))) return false;
+  const committed = spawnSync("git", ["-C", root, "rev-parse", "--verify", `HEAD:./${rel}`], {
+    encoding: "utf8",
+  });
+  if (committed.status !== 0) return false;
+  // hash-object applies this path's clean conversion without updating the index.
+  const cleaned = spawnSync("git", ["-C", root, "hash-object", `--path=${rel}`, "--stdin"], {
+    input: text,
+    encoding: "utf8",
+  });
+  return cleaned.status === 0 && cleaned.stdout === committed.stdout;
+}
+
 /**
  * Inspect any existing copy-mode ownership state in `root` so `copy -> linked`
  * can verify that every file inside target directories (and every flat copy
@@ -1795,14 +1830,38 @@ function inspectCopyInstall(root, channelRoot) {
   for (const [rel, digests] of Object.entries(legacy.files)) {
     for (const digest of digests) addHash(rel, digest);
   }
+  let sourceManifests;
   for (const rel of metaPaths) {
     const stat = fs.lstatSync(join(root, rel), { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
     try {
-      const text = fs.readFileSync(join(root, rel), "utf8");
-      const digest = hash(text);
-      // Modified metadata cannot grant ownership to itself or its payloads.
-      if (own(recordedFiles, rel) && recordedFiles[rel] !== digest) continue;
+      let text;
+      if (own(recordedFiles, rel)) {
+        text = fs.readFileSync(join(root, rel), "utf8");
+        if (!matchesCopyFile(root, rel, text, ownedHashes.get(rel))) continue;
+      } else {
+        // A fresh clone has no machine-local receipt. Read the manifest from
+        // HEAD so neither staged nor unstaged edits can grant ownership.
+        const blob = spawnSync("git", ["-C", root, "cat-file", "blob", `HEAD:./${rel}`], {
+          encoding: "utf8",
+        });
+        if (blob.status === 0) {
+          // Also protect an edit staged in the index if the working copy was
+          // subsequently restored to the committed bytes.
+          const staged = spawnSync("git", [
+            "-C", root, "diff-index", "--quiet", "--cached", "HEAD", "--", rel,
+          ], { stdio: "ignore" });
+          if (staged.status !== 0) continue;
+          text = blob.stdout;
+        } else {
+          // An uncommitted install can still be verified against the exact
+          // manifests this source writes, with and without OpenCode.
+          sourceManifests ??= [true, false].map(opencode => copyMetadata(readCopySource(opencode)));
+          text = fs.readFileSync(join(root, rel), "utf8");
+          if (!sourceManifests.includes(text)) continue;
+        }
+      }
+      const digest = recordedFiles[rel] ?? hash(text);
       const parsed = parseJson(text, rel);
       if (
         parsed.layout_version === 2 &&
@@ -2092,9 +2151,11 @@ async function linkedInstall(opts) {
         dirClean = false;
         continue; // already reported above as pin refusal
       }
-      const digest = hash(fs.readFileSync(join(opts.target, fileRel), "utf8"));
       const known = copyInfo.ownedHashes.get(fileRel);
-      if (known?.has(digest)) continue;
+      if (known) {
+        const text = fs.readFileSync(join(opts.target, fileRel), "utf8");
+        if (matchesCopyFile(opts.target, fileRel, text, known)) continue;
+      }
       dirClean = false;
       refusals.push(
         known
@@ -2135,9 +2196,8 @@ async function linkedInstall(opts) {
       continue;
     }
     const content = fs.readFileSync(abs, "utf8");
-    const digest = hash(content);
     const known = copyInfo.ownedHashes.get(rel);
-    if (known?.has(digest)) {
+    if (matchesCopyFile(opts.target, rel, content, known)) {
       filesToRemove.push({ rel, abs, before: content, mode: stat.mode & 0o777 });
     } else {
       refusals.push(
