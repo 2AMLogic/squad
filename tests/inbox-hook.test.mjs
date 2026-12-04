@@ -161,7 +161,9 @@ test("decideInbox reports a pending review once and prunes closed ones", () => {
     "2026-10-01T00:00:00.000Z",
   );
   assert.match(first.notice, /1 pending review/);
-  assert.match(first.notice, /squad_review open/);
+  assert.match(first.notice, /#3 from codex \(high\)/);
+  assert.match(first.notice, /run squad_check to read and act on it\.$/);
+  assert.doesNotMatch(first.notice, /squad_review/);
   assert.deepEqual(first.nextState.notifiedReviewIds, [3]);
 
   const again = decideInbox(

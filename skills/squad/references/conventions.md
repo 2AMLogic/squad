@@ -78,7 +78,7 @@ hatches (`SQUAD_REENTRY_TTL_MINUTES`, `SQUAD_REENTRY_STOP`).
 If it was installed with `./install.sh --inbox`, a second Claude Code hook
 (`PostToolUse`/`UserPromptSubmit`) may inject a `📬 squad:` line into your
 context mid-task. That is a *notice*, not a delivery: nothing was consumed, so
-run `squad_check` (and `squad_review open`/`squad review list --to <you>` for a
+run `squad_check` (and `squad review list --to <you>` for a
 pending review) to read and act on it. It only fires for work aimed at you —
 an `@mention`, a directed review request, or an `@repo` broadcast.
 

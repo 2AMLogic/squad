@@ -6,6 +6,7 @@ import {
   writeFileSync,
   chmodSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -63,4 +64,23 @@ test("writes a COMMIT file into the staged release, omitted when HEAD is unresol
   const text = readFileSync(script, "utf8");
   assert.match(text, /rev-parse --short HEAD[\s\S]*?>"\$stage\/COMMIT"/);
   assert.match(text, /if commit="\$\(git -C "\$CLONE" rev-parse --short HEAD/);
+});
+
+test("sourced by the host install it exposes build_stage and swap_link and installs nothing", () => {
+  const home = join(scratch, "sourced-home");
+  mkdirSync(home, { recursive: true });
+  const result = spawnSync(
+    "bash",
+    [
+      "-c",
+      `source '${script}'; declare -F build_stage swap_link; echo "version=$VERSION"; echo "clone=$CLONE"`,
+    ],
+    { env: { ...process.env, HOME: home }, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split("\n");
+  assert.deepEqual(lines.slice(0, 2), ["build_stage", "swap_link"]);
+  assert.match(lines[2], /^version=\d+\.\d+\.\d+$/);
+  assert.equal(lines[3], `clone=${resolve(".")}`);
+  assert.deepEqual(readdirSync(home), []);
 });
