@@ -59,7 +59,10 @@ test("every adapter's run resolves the exit code under SQUAD_REENTRY_SUPERVISOR=
   const stderr = process.stderr.write.bind(process.stderr);
   process.stdout.write = () => true;
   process.stderr.write = (chunk) => {
-    lines.push(String(chunk));
+    const text = String(chunk);
+    // Node 22 emits an ExperimentalWarning (and a --trace-warnings hint) the first time
+    // node:sqlite loads; that is runtime noise, not adapter output.
+    if (!/ExperimentalWarning|--trace-warnings/.test(text)) lines.push(text);
     return true;
   };
   try {
