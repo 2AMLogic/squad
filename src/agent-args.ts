@@ -1,11 +1,13 @@
 /**
- * The one flag/env parser every `squad agent <runtime>` adapter shares (#261).
+ * The code every `squad agent <runtime>` adapter shares (#261): the one
+ * flag/env parser and the supervised child-process launcher (#391).
  *
  * An adapter supplies only what differs — default persona, the bin env var,
  * the bin flag name and its usage string — via `AgentArgSpec`. Lives apart
  * from `agent.ts` so adapters can import it without a circular import
  * (`agent.ts` imports every adapter).
  */
+import { spawn } from "node:child_process";
 import { envMinutes } from "./db.js";
 import type { AgentOptions } from "./agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "./reentry.js";
@@ -83,4 +85,38 @@ export function parseAgentArgs(rest: string[], spec: AgentArgSpec): AgentOptions
     }
   }
   return opts;
+}
+
+/**
+ * Launch one supervised run: every adapter's `AgentAdapter.run` is this call
+ * (#391). The child always sees `SQUAD_REENTRY_SUPERVISOR=1`; its stdout is
+ * piped to `onStdout` when given, else inherited. Resolves with the child's
+ * exit code, or `null` when it could not be spawned — after writing
+ * `<label>: failed to launch <bin>: <message>` to stderr and handing the
+ * error to `onSpawnError` (best-effort: a throwing callback is swallowed).
+ */
+export function spawnSupervised(
+  label: string,
+  bin: string,
+  args: string[],
+  onSpawnError?: (err: NodeJS.ErrnoException) => void,
+  { onStdout }: { onStdout?: (chunk: Buffer) => void } = {},
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      stdio: onStdout ? ["inherit", "pipe", "inherit"] : "inherit",
+      env: { ...process.env, SQUAD_REENTRY_SUPERVISOR: "1" },
+    });
+    if (onStdout) child.stdout?.on("data", onStdout);
+    child.on("error", (err) => {
+      process.stderr.write(`${label}: failed to launch ${bin}: ${err.message}\n`);
+      try {
+        onSpawnError?.(err);
+      } catch {
+        // best-effort announcement
+      }
+      resolve(null);
+    });
+    child.on("close", (code) => resolve(code));
+  });
 }

@@ -1,6 +1,9 @@
 import { test, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
-import { parseAgentArgs, envCount } from "../dist/agent-args.js";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { envCount, parseAgentArgs, spawnSupervised } from "../dist/agent-args.js";
 import { parseOpencodeAgentArgs } from "../dist/opencode-agent.js";
 import { parseClaudeArgs } from "../dist/claude-reentry-driver.js";
 import { parseCodexReentryArgs } from "../dist/codex-reentry-driver.js";
@@ -211,3 +214,79 @@ for (const a of ADAPTERS) {
     assert.throws(() => a.parse(["--ttl-minutes", "-1"]), /needs a non-negative number/);
   });
 }
+
+function writeShim(dir, body) {
+  const shim = join(dir, "agent");
+  writeFileSync(shim, `#!/bin/sh\n${body}\n`);
+  chmodSync(shim, 0o755);
+  return shim;
+}
+
+test("spawnSupervised: resolves the exit code and the child always sees SQUAD_REENTRY_SUPERVISOR=1", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-supervised-"));
+  const prev = process.env.SQUAD_REENTRY_SUPERVISOR;
+  process.env.SQUAD_REENTRY_SUPERVISOR = "0";
+  try {
+    const shim = writeShim(dir, 'printf %s "$SQUAD_REENTRY_SUPERVISOR" > "$0.env"\nexit 3');
+    assert.equal(await spawnSupervised("squad agent fake", shim, []), 3);
+    assert.equal(readFileSync(`${shim}.env`, "utf8"), "1");
+  } finally {
+    if (prev === undefined) delete process.env.SQUAD_REENTRY_SUPERVISOR;
+    else process.env.SQUAD_REENTRY_SUPERVISOR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnSupervised: onStdout receives the child's stdout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-supervised-"));
+  try {
+    let out = "";
+    const code = await spawnSupervised("squad agent fake", writeShim(dir, "printf hello\nexit 0"), [], undefined, {
+      onStdout: (chunk) => {
+        out += chunk.toString();
+      },
+    });
+    assert.equal(code, 0);
+    assert.equal(out, "hello");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnSupervised: a missing binary resolves null, reports the label on stderr and hands the error over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-supervised-"));
+  const bin = join(dir, "no-such-agent");
+  const lines = [];
+  const seen = [];
+  const stderr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => {
+    lines.push(String(chunk));
+    return true;
+  };
+  try {
+    assert.equal(await spawnSupervised("squad agent fake", bin, ["--x"], (err) => seen.push(err.code)), null);
+  } finally {
+    process.stderr.write = stderr;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(lines, [`squad agent fake: failed to launch ${bin}: spawn ${bin} ENOENT\n`]);
+  assert.deepEqual(seen, ["ENOENT"]);
+});
+
+test("spawnSupervised: a throwing onSpawnError is swallowed and the run still resolves null", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-supervised-"));
+  const stderr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = () => true;
+  try {
+    const bin = join(dir, "no-such-agent");
+    assert.equal(
+      await spawnSupervised("squad agent fake", bin, [], () => {
+        throw new Error("room unreachable");
+      }),
+      null,
+    );
+  } finally {
+    process.stderr.write = stderr;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -14,7 +14,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { findRepoRoot, openDb } from "./db.js";
-import type { AgentAdapter } from "./agent.js";
+import type { AgentAdapter, AgentOptions } from "./agent.js";
 import {
   FALLBACK_JOIN_PROMPT,
   NATIVE_JOIN_PROMPT,
@@ -24,7 +24,7 @@ import {
   resumePrompt,
   type RolloutOutcome,
 } from "./codex-reentry.js";
-import { parseAgentArgs } from "./agent-args.js";
+import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
 import { codexSessionFromRollout, upsertWakeHandle } from "./wake-handles.js";
 
 export const CODEX_REENTRY_USAGE =
@@ -190,29 +190,6 @@ export function joinPromptText(repoRoot: string | null = findRepoRoot(process.cw
   return FALLBACK_JOIN_PROMPT;
 }
 
-function runCodexProcess(
-  bin: string,
-  args: string[],
-  onSpawnError?: (err: NodeJS.ErrnoException) => void,
-): Promise<number | null> {
-  return new Promise((resolve) => {
-    const child = spawn(bin, args, {
-      stdio: "inherit",
-      env: { ...process.env, SQUAD_REENTRY_SUPERVISOR: "1" },
-    });
-    child.on("error", (err) => {
-      process.stderr.write(`squad codex-reentry: failed to launch ${bin}: ${err.message}\n`);
-      try {
-        onSpawnError?.(err);
-      } catch {
-        // best-effort announcement
-      }
-      resolve(null);
-    });
-    child.on("close", (code) => resolve(code));
-  });
-}
-
 /**
  * Probe whether the local `codex` supports `exec resume` rather than
  * assuming it: the subcommand surface has changed across Codex releases, and
@@ -228,16 +205,7 @@ export function probeResumeSupport(bin: string): Promise<boolean> {
   });
 }
 
-export interface CodexReentryOptions {
-  persona: string;
-  bin: string;
-  prompt?: string;
-  ttlMinutes: number;
-  maxAttempts: number;
-  allowResume: boolean;
-  extraArgs: string[];
-  minRunIntervalMs?: number;
-}
+export type CodexReentryOptions = AgentOptions;
 
 export function parseCodexReentryArgs(rest: string[]): CodexReentryOptions {
   return parseAgentArgs(rest, {
@@ -258,7 +226,7 @@ export const codexAdapter: AgentAdapter = {
   launch: (prompt, extraArgs) => buildCodexArgs({ mode: "fresh", prompt, extraArgs }),
   resume: (prompt, extraArgs) => buildCodexArgs({ mode: "resume", prompt, extraArgs }),
   supportsResume: probeResumeSupport,
-  run: runCodexProcess,
+  run: (bin, args, onSpawnError) => spawnSupervised("squad codex-reentry", bin, args, onSpawnError),
   detectTurnEnd: async (startedAtMs) => classifyRunFromLogs(startedAtMs),
   recordWakeHandle: recordCodexWakeHandle,
   classifyRun: async (persona, startedAtMs) => classifyCodexRun(persona, startedAtMs),
