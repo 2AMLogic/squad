@@ -376,7 +376,90 @@ never installs into a consumer, prompts, or runs `sudo` — when the root is
 missing or unwritable it prints the command an administrator runs once.
 The host installer uses Perl's `flock` to keep pruning from removing a tree
 while a channel is being set. Activating the previous version is the rollback.
-Consumer-side links are not part of this step yet (#357).
+
+### Linking a consumer repository (linked mode, consumer side)
+
+Once a channel is installed on the host, `install.sh --link` wires a consumer
+repository to `<root>/squad/<channel>/` with committed directory symlinks
+(`INSTALLER-CONTRACT.md` `L3`, `L5`–`L8`; copy mode remains the default):
+
+```bash
+install.sh --link ~/projects/my-repo                     # default channel: stable, --root /opt/2amlogic
+install.sh --link=canary --root /opt/2amlogic ~/projects/my-repo
+install.sh --link --dry-run ~/projects/my-repo           # preflight without writing
+uninstall.sh ~/projects/my-repo                          # remove links & Squad config entries; never touches <root>
+```
+
+**Link layout (`layout_version = 1`: 5 directory symlinks, or 4 with `--no-opencode`):**
+
+| Consumer path | Target through channel |
+|---|---|
+| `.claude/skills/squad` | `<root>/squad/<channel>/skills/squad` |
+| `.agents/skills/squad` | `<root>/squad/<channel>/skills/squad` |
+| `.claude/commands/squad` | `<root>/squad/<channel>/commands/squad` |
+| `.claude/hooks/squad` | `<root>/squad/<channel>/hooks` |
+| `.opencode/commands/squad` | `<root>/squad/<channel>/opencode/commands` *(omitted with `--no-opencode`)* |
+
+OpenCode recursively scans subdirectories under `.opencode/commands/` and honors
+YAML frontmatter `name: squad-<workflow>`, so one directory symlink preserves
+the existing `/squad-join`, `/squad-wait`, and other `/squad-*` command names.
+`install.sh --link` skips machine-wide `npm link` and `squad heal`, and refuses
+before writing — naming every offending file or pin — if any target directory
+contains files Squad did not ship, modified Squad files, or a `resync-ignore`
+pin file.
+
+**Tracked metadata (`L5`):** Linked installs write repo-owned metadata at
+`.claude/squad-install-metadata.json` containing `mode` (`"linked"`),
+`link_root`, `channel`, `layout_version`, and `min_version` (no `version`, no
+`commit`, and no `.install-local.json` C6 sidecar). A four-link install also
+records `"opencode": false` so refresh and uninstall preserve the
+consumer’s OpenCode files, even when they point at the same channel.
+Each installed instruction block in `AGENTS.md` and `CLAUDE.md` carries its
+own content hash. This lets a later release update or remove that block and
+detect edits inside it.
+
+**Missing channel and minimum version (`L6`):** `.mcp.json`, `opencode.json`,
+and `.claude/settings.json` wire version-independent paths through
+`<root>/squad/<channel>/` with a consumer-local check that still runs if the
+channel is absent:
+- If the channel is missing, MCP startup fails closed on stderr naming the link
+  root and the recovery command
+  (`install.sh --host --root <root> --channel <channel>`).
+- Optional notification hooks (`--reentry`, `--inbox`) exit `0` when the
+  channel is missing (Squad ships no safety guards).
+- Before starting the channel launcher, both MCP configurations compare the
+  channel’s `VERSION` with the consumer’s `min_version`. An older channel stops
+  startup with a recovery command. The first linked install records the
+  minimum. Refreshing the install or switching channels or roots preserves it.
+  The installer rejects an older destination before changing any consumer files.
+
+**Resync, uninstall and mode switching (`L7`):**
+- Reached through the skill link, `.claude/skills/squad/scripts/resync-installed.sh`
+  compares consumer `layout_version` with `<root>/squad/<channel>/layout_version`,
+  exiting `0` (`linked: nothing to refresh`) on match and `2` naming the
+  difference otherwise, without writing anything. Re-link with `install.sh --link`.
+- `uninstall.sh <consumer>` unlinks only Squad-owned symlinks (including
+  dangling links), removes Squad's merged-file entries and
+  `.claude/squad-install-metadata.json`, preserves sibling files and user
+  config, and never touches `<root>`. If the Squad MCP server has extra settings
+  such as a timeout or custom environment variables, uninstall names the config
+  and stops before writing. Save or move those settings before retrying.
+- Running `install.sh --link <consumer>` on a copy-mode repo or `install.sh <consumer>`
+  on a linked repo switches modes cleanly and leaves no mix of copied and linked
+  payload behind. If an existing install manages OpenCode, omit `--no-opencode`
+  when switching to linked mode so Squad can migrate its commands and server.
+  If a commented OpenCode config uses the old launcher, move the managed entry
+  into a strict JSON `opencode.json` so Squad can update it during the switch.
+
+**What stays in the consumer (`L8`):**
+- **Merged files** (`.mcp.json`, `opencode.json`, `.claude/settings.json` when
+  opt-in hooks are enabled, `<!-- BEGIN SQUAD -->` blocks in `CLAUDE.md` and
+  `AGENTS.md`, and `.squad/` in `.gitignore`) stay consumer-owned and state no
+  Squad version.
+- **Tracked linked metadata:** `.claude/squad-install-metadata.json`.
+- **Runtime room state:** `.squad/` (local, gitignored). Rooms and personas
+  stay per-consumer; nothing is ever written under `<root>`.
+- **CI workflows:** Squad ships no consumer CI workflows.
 
 ### Healing rooms earlier versions left untracked
 

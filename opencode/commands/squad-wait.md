@@ -1,4 +1,5 @@
 ---
+name: squad-wait
 description: Stay in the squad room loop — run squad wait, do what its next line says, repeat
 ---
 

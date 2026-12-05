@@ -25,6 +25,7 @@ test("packed release ships the installer inputs", () => {
     "dist/index.js",
     "hooks/squad-mcp.mjs",
     "skills/squad/SKILL.md",
+    "skills/squad/scripts/resync-installed.sh",
     "commands/squad/card.md",
     "codex/prompts/squad-card.md",
   ]) {
