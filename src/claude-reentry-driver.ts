@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { openDb } from "./db.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { FALLBACK_JOIN_PROMPT, resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
-import { parseAgentArgs } from "./agent-args.js";
+import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
 import { upsertWakeHandle } from "./wake-handles.js";
 
 export const CLAUDE_REENTRY_USAGE =
@@ -114,31 +114,17 @@ function runClaudeProcess(
   onSpawnError?: (err: NodeJS.ErrnoException) => void,
 ): Promise<number | null> {
   lastResult = { outcome: "missing", sessionId: null };
-  return new Promise((resolve) => {
-    let captured = "";
-    const child = spawn(bin, args, {
-      stdio: ["inherit", "pipe", "inherit"],
-      env: { ...process.env, SQUAD_REENTRY_SUPERVISOR: "1" },
-    });
-    child.stdout.on("data", (chunk: Buffer) => {
+  let captured = "";
+  return spawnSupervised("squad agent claude", bin, args, onSpawnError, {
+    onStdout: (chunk) => {
       process.stdout.write(chunk);
       captured += chunk.toString("utf8");
       if (captured.length > MAX_CAPTURE_CHARS) captured = captured.slice(-MAX_CAPTURE_CHARS);
-    });
-    child.on("error", (err) => {
-      process.stderr.write(`squad agent claude: failed to launch ${bin}: ${err.message}\n`);
-      try {
-        onSpawnError?.(err);
-      } catch {
-        // best-effort announcement
-      }
-      resolve(null);
-    });
-    child.on("close", (code) => {
-      lastResult = parseClaudeResult(captured);
-      if (lastResult.sessionId) resumeSessionId = lastResult.sessionId;
-      resolve(code);
-    });
+    },
+  }).then((code) => {
+    lastResult = parseClaudeResult(captured);
+    if (lastResult.sessionId) resumeSessionId = lastResult.sessionId;
+    return code;
   });
 }
 
