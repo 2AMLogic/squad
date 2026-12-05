@@ -36,7 +36,7 @@ export const SCHEMA_VERSION = 11;
  * Parses an env var as a non-negative minute count, falling back to
  * `fallback` when the var is unset, empty, negative, or not a finite
  * number. Shared by presence timing (`staleMinutes()`/`idleMinutes()` in
- * src/core.ts) and the reentry-hook TTL (`SQUAD_REENTRY_TTL_MINUTES` in
+ * src/presence.ts) and the reentry-hook TTL (`SQUAD_REENTRY_TTL_MINUTES` in
  * src/reentry-hook.ts) so the two domains don't reimplement the same
  * parsing rule.
  */
