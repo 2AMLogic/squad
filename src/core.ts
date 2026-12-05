@@ -24,7 +24,9 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { canonicalRoomDir, envMinutes, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
+import { canonicalRoomDir, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
+import * as board from "./board.js";
+import type { Claim, ClaimView, Goal } from "./board.js";
 import * as cards from "./cards.js";
 import type {
   Card,
@@ -35,6 +37,7 @@ import type {
   CardUpdateFields,
   EvidenceType,
 } from "./cards.js";
+import { presenceState, staleMinutes, type PresenceState } from "./presence.js";
 import * as diverge from "./diverge.js";
 import type { DivergenceRound, DivergenceStatus, DivergenceSubmission } from "./diverge.js";
 import * as reviews from "./reviews.js";
@@ -278,23 +281,6 @@ export function receiveCrossRoomRequest(
   });
 }
 
-export interface Goal {
-  id: number;
-  body: string;
-  status: "open" | "done";
-  created_by: string;
-  created_ts: string;
-  done_by: string | null;
-  done_ts: string | null;
-}
-
-/**
- * Derived presence, never stored: `active` = touched the room within the idle
- * window (taking a turn right now), `idle` = quiet but its lease is still
- * good (a deliberate pause), `stale` = the lease expired (treat as gone).
- */
-export type PresenceState = "active" | "idle" | "stale";
-
 /**
  * One connection's presence lease. A row per *session* (an MCP server process,
  * a CLI invocation), not per persona: the same persona can legitimately be in
@@ -361,24 +347,6 @@ export const SHORT_SESSION_ID_LENGTH = 8;
  */
 export function shortSessionId(sessionId: string): string {
   return sessionId.slice(0, SHORT_SESSION_ID_LENGTH);
-}
-
-/** An advisory claim on a file path (or freeform label). Never a lock. */
-export interface Claim {
-  id: number;
-  path: string;
-  persona: string;
-  created_ts: string;
-}
-
-/** A claim as listed: annotated with its holder's presence so peers can judge it. */
-export interface ClaimView extends Claim {
-  /** Holder's last_seen, or null when the holder has no live session. */
-  last_seen: string | null;
-  /** The holder's presence, from the same lease signal `members()` reports. */
-  holder_state: PresenceState;
-  /** True when the holder's lease has expired — i.e. holder_state is stale. */
-  stale: boolean;
 }
 
 /** What `leave()` did: the sessions it ended, or an empty result for a no-op. */
@@ -502,49 +470,17 @@ export type {
   ClaimKind,
   EvidenceType,
 } from "./cards.js";
+export type { Claim, ClaimView, Goal } from "./board.js";
+export {
+  DEFAULT_IDLE_MINUTES,
+  DEFAULT_STALE_MINUTES,
+  idleMinutes,
+  presenceState,
+  staleMinutes,
+  type PresenceState,
+} from "./presence.js";
 
 const now = () => new Date().toISOString();
-
-/**
- * The presence lease: every operation renews it for this many minutes. Once a
- * persona's lease has expired it reads as `stale` — and so do its advisory
- * claims, so a peer can take them over explicitly. Advisory only — nothing
- * expires or is enforced, the state is just visible.
- */
-export const DEFAULT_STALE_MINUTES = 30;
-
-/**
- * How long after its last touch a persona still counts as `active` (mid-turn)
- * rather than `idle`. Shorter than the lease: idle is the honest answer for a
- * deliberate pause, stale is the honest answer for a dead session.
- */
-export const DEFAULT_IDLE_MINUTES = 5;
-
-function staleMinutes(): number {
-  return envMinutes("SQUAD_STALE_MINUTES", DEFAULT_STALE_MINUTES);
-}
-
-/** Never longer than the lease itself, so the three states stay ordered. */
-function idleMinutes(): number {
-  return Math.min(envMinutes("SQUAD_IDLE_MINUTES", DEFAULT_IDLE_MINUTES), staleMinutes());
-}
-
-/**
- * The single presence rule, shared by peer state and claim staleness so the two
- * can never disagree: the stored lease decides stale, the idle window decides
- * active. No live session at all (never joined, or left explicitly) is stale.
- */
-export function presenceState(
-  lastSeen: string | null,
-  leaseExpiresAt: string | null,
-  nowMs: number = Date.now(),
-): PresenceState {
-  if (!lastSeen) return "stale";
-  const seen = Date.parse(lastSeen);
-  const expires = leaseExpiresAt ? Date.parse(leaseExpiresAt) : seen + staleMinutes() * 60_000;
-  if (nowMs >= expires) return "stale";
-  return nowMs < seen + idleMinutes() * 60_000 ? "active" : "idle";
-}
 
 /**
  * Session rows older than this are swept on join: a session nobody has touched
@@ -1406,137 +1342,43 @@ export class Squad {
 
   goals(includeDone = false): Goal[] {
     this.touch();
-    const sql = includeDone
-      ? "SELECT * FROM goals ORDER BY id ASC"
-      : "SELECT * FROM goals WHERE status = 'open' ORDER BY id ASC";
-    return this.db.prepare(sql).all() as unknown as Goal[];
+    return board.goals(this.boardContext(), includeDone);
   }
 
-  /** Adds a goal and announces it in chat as a system message. */
+  /** Adds a goal and announces it in chat as a system message; see `board.goalAdd`. */
   goalAdd(body: string): Goal {
     this.touch();
-    const ts = now();
-    const { lastInsertRowid } = this.db
-      .prepare("INSERT INTO goals (body, created_by, created_ts) VALUES (?, ?, ?)")
-      .run(body, this.persona, ts);
-    const id = Number(lastInsertRowid);
-    this.send(`${this.persona} added goal #${id}: ${body}`, "system");
-    return {
-      id,
-      body,
-      status: "open",
-      created_by: this.persona,
-      created_ts: ts,
-      done_by: null,
-      done_ts: null,
-    };
+    return board.goalAdd(this.boardContext(), body);
   }
 
-  /** Marks a goal done and announces it in chat as a system message. */
+  /** Marks a goal done and announces it in chat as a system message; see `board.goalDone`. */
   goalDone(id: number): Goal {
     this.touch();
-    const goal = this.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-      | unknown
-      | undefined;
-    if (!goal) throw new Error(`no goal with id ${id}`);
-    if ((goal as Goal).status === "done") return goal as Goal;
-    const ts = now();
-    this.db
-      .prepare("UPDATE goals SET status = 'done', done_by = ?, done_ts = ? WHERE id = ?")
-      .run(this.persona, ts, id);
-    this.send(`${this.persona} marked goal #${id} done: ${(goal as Goal).body}`, "system");
-    return { ...(goal as Goal), status: "done", done_by: this.persona, done_ts: ts };
+    return board.goalDone(this.boardContext(), id);
   }
 
-  /** Reopens a done goal (undoes goalDone) and announces it in chat as a system message. */
+  /** Reopens a done goal and announces it in chat as a system message; see `board.goalReopen`. */
   goalReopen(id: number): Goal {
     this.touch();
-    const goal = this.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-      | unknown
-      | undefined;
-    if (!goal) throw new Error(`no goal with id ${id}`);
-    if ((goal as Goal).status === "open") return goal as Goal;
-    this.db
-      .prepare("UPDATE goals SET status = 'open', done_by = NULL, done_ts = NULL WHERE id = ?")
-      .run(id);
-    this.send(`${this.persona} reopened goal #${id}: ${(goal as Goal).body}`, "system");
-    return { ...(goal as Goal), status: "open", done_by: null, done_ts: null };
+    return board.goalReopen(this.boardContext(), id);
   }
 
-  /**
-   * Current advisory claims, oldest first, each annotated with its holder's
-   * presence. Staleness comes from the holder's *lease* — the same signal
-   * members() reports — so a claim and its holder can never disagree about
-   * whether they are stale.
-   */
+  /** Current advisory claims, each annotated with its holder's presence; see `board.claims`. */
   claims(): ClaimView[] {
     this.touch();
-    const rows = this.db
-      .prepare(
-        `SELECT c.id, c.path, c.persona, c.created_ts,
-                (SELECT MAX(s.last_seen) FROM sessions s
-                  WHERE s.persona = c.persona AND s.left_ts IS NULL) AS last_seen,
-                (SELECT MAX(s.lease_expires_at) FROM sessions s
-                  WHERE s.persona = c.persona AND s.left_ts IS NULL) AS lease_expires_at
-           FROM claims c
-          ORDER BY c.id ASC`,
-      )
-      .all() as unknown as Array<
-      Claim & { last_seen: string | null; lease_expires_at: string | null }
-    >;
-    const nowMs = Date.now();
-    return rows.map(({ lease_expires_at, ...r }) => {
-      // No live session means the holder left or never came back — stale.
-      const holder_state = presenceState(r.last_seen, lease_expires_at, nowMs);
-      return { ...r, holder_state, stale: holder_state === "stale" };
-    });
+    return board.claims(this.boardContext());
   }
 
-  /**
-   * Stake an advisory claim on a path and announce it in chat as a system
-   * message. Idempotent for your own claim. Claiming a path a teammate already
-   * holds is allowed — this is visibility, not a lock — but the announcement
-   * names the existing holders so the conflict is impossible to miss.
-   */
+  /** Stakes an advisory claim on a path and announces it in chat; see `board.claim`. */
   claim(path: string): Claim {
     this.touch();
-    const existing = this.db
-      .prepare("SELECT * FROM claims WHERE path = ? ORDER BY id ASC")
-      .all(path) as unknown as Claim[];
-    const mine = existing.find((c) => c.persona === this.persona);
-    if (mine) return mine;
-    const ts = now();
-    const { lastInsertRowid } = this.db
-      .prepare("INSERT INTO claims (path, persona, created_ts) VALUES (?, ?, ?)")
-      .run(path, this.persona, ts);
-    const others = existing.map((c) => c.persona);
-    const note = others.length
-      ? ` — already claimed by ${others.join(", ")}; claims are advisory, coordinate in chat`
-      : "";
-    this.send(`${this.persona} claimed ${path}${note}`, "system");
-    return { id: Number(lastInsertRowid), path, persona: this.persona, created_ts: ts };
+    return board.claim(this.boardContext(), path);
   }
 
-  /**
-   * Drop claims on a path and announce it. Releases your own claim; if you hold
-   * none, releases the peers' claims on that path (the explicit takeover path
-   * for a stale claim left by a departed teammate). A no-op returning [] when
-   * nothing is claimed on that path.
-   */
+  /** Drops claims on a path and announces it in chat as a system message; see `board.release`. */
   release(path: string): Claim[] {
     this.touch();
-    const rows = this.db
-      .prepare("SELECT * FROM claims WHERE path = ? ORDER BY id ASC")
-      .all(path) as unknown as Claim[];
-    if (rows.length === 0) return [];
-    const mine = rows.filter((c) => c.persona === this.persona);
-    const released = mine.length > 0 ? mine : rows;
-    const del = this.db.prepare("DELETE FROM claims WHERE id = ?");
-    for (const c of released) del.run(c.id);
-    const owners = [...new Set(released.map((c) => c.persona))].filter((p) => p !== this.persona);
-    const note = owners.length ? ` (held by ${owners.join(", ")})` : "";
-    this.send(`${this.persona} released ${path}${note}`, "system");
-    return released;
+    return board.release(this.boardContext(), path);
   }
 
   /**
@@ -2007,6 +1849,10 @@ export class Squad {
   }
 
   private cardContext(): cards.CardContext {
+    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
+  }
+
+  private boardContext(): board.BoardContext {
     return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
   }
 
