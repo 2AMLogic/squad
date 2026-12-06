@@ -4,6 +4,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.51
+
+- `hooks/squad-mcp.mjs`, `hooks/squad-reentry.sh` and `hooks/squad-inbox.sh` are consumer-independent and
+  install verbatim: the launcher finds the consumer from `CLAUDE_PROJECT_DIR` or the working directory
+  (never from its own location) and runs the `dist/index.js` shipped beside it when nothing is recorded;
+  the hooks resolve their persona from `SQUAD_PERSONA`, else `.mcp.json`, and their `dist/` payload at run
+  time, so `install.sh` no longer renders per-consumer values into the hook copies. `squad doctor`
+  validates a launcher reached through a directory link by that sibling payload. Groundwork for the
+  linked install mode (#357, #358).
+
+## 0.19.50
+
+- Research-node revisions no longer embed a card's complete evidence and transition lists. A
+  revision stores the card fields, the node metadata and the evidence/transition ids reached, so a
+  card's history grows linearly instead of quadratically, and `squad join`, `squad_join`, node
+  reads and integration binding no longer load stored snapshots: a room whose history had grown to
+  gigabytes opens again under the default heap (#378).
+- `squad_node_get` and `squad node show` list revisions as metadata (`revision`, `actor`,
+  `session_id`, `ts`, `origin`). A revision's original content is read with the new
+  `squad_node_revision` (`id`, `revision`) or `squad node revision <id> <revision>`.
+- New `squad node compact` rewrites the full snapshots earlier builds stored into the compact form
+  with bounded memory and returns the freed disk space; it is safe to interrupt and rerun. The
+  outline version now covers revision metadata rather than every historical snapshot, so an
+  outline published by an earlier build reads as not fresh until it is published again (#378).
+
+## 0.19.40
+
+- The `squad_claims` MCP tool now hides stale claims by default and returns `{ claims, stale_omitted }`
+  instead of a bare array, where `stale_omitted` counts the stale claims left out of the result.
+  Optional `include_stale: true` lists stale claims too (e.g. to take one over), and `path_prefix`
+  restricts the result to claims whose path starts with it (#321).
+
+## 0.19.39
+
+- The repo-scoped `opencode.json` the installer creates now ships `$schema: "https://opencode.ai/config.json"`. A pre-existing `$schema` value is preserved on merge, and uninstall still restores the original file (#317).
+
+## 0.19.38
+
+- The MCP launcher (`hooks/squad-mcp.mjs`) now prints one startup diagnostic line on stderr (runtime
+  path, Node version, resolved `SQUAD_DIR`) and reports a failed runtime import as
+  `squad: failed to load MCP runtime <path>: <message>` with exit 1. `squad doctor` resolves a
+  relative `SQUAD_RUNTIME` primary-clone-first, matching the launcher. README gains an
+  "MCP server unavailable?" fallback note (#296).
+
 ## 0.19.37
 
 - `squad review request` is now accepted as an alias of `squad review open` (#295).

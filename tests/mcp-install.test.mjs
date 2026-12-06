@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configuredEntries, checkMcpInstall, RUNTIME_PACKAGES } from "../dist/mcp-install.js";
@@ -50,6 +50,31 @@ test("an args line belonging to a later section is not picked up", (t) => {
   assert.deepEqual(configuredEntries(f.cwd, f.env), []);
 });
 
+test("lines inside multiline Codex strings do not end the Squad table or supply its args", (t) => {
+  const f = fixture(t);
+  for (const delimiter of ['"""', "'''"]) {
+    f.toml([
+      "[mcp_servers.squad]",
+      'command = "node"',
+      `env.OPTIONS = ${delimiter}`,
+      '  ["one", "two"]',
+      "[mcp_servers.other]",
+      'args = ["/inside-string.js"]',
+      delimiter,
+      'args = ["/abs/dist/index.js"]',
+    ].join("\n"));
+    assert.deepEqual(configuredEntries(f.cwd, f.env), [
+      { source: f.tomlPath, runtime: "/abs/dist/index.js" },
+    ]);
+  }
+});
+
+test("a Squad header inside a multiline string does not configure a server", (t) => {
+  const f = fixture(t);
+  f.toml('description = """\n[mcp_servers.squad]\nargs = ["/inside-string.js"]\n"""\n');
+  assert.deepEqual(configuredEntries(f.cwd, f.env), []);
+});
+
 test("escaped backslashes and quotes in the codex arg are unescaped", (t) => {
   const f = fixture(t);
   // TOML text: "/tmp/a\\b/index.js" -> /tmp/a\b/index.js (absolute on POSIX)
@@ -72,6 +97,83 @@ test(".mcp.json relative SQUAD_RUNTIME resolves against the .mcp.json directory"
   assert.deepEqual(configuredEntries(f.cwd, f.env), [
     { source: mcp, runtime: join(f.cwd, "rt/dist/index.js") },
   ]);
+});
+
+test(".mcp.json squad server without SQUAD_RUNTIME yields the release default entry (#347)", (t) => {
+  const f = fixture(t);
+  const mcp = join(f.cwd, ".mcp.json");
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_DIR: ".squad" } } } }),
+  );
+  const home = join(f.root, "squad-home");
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: join(home, "current/dist/index.js") },
+  ]);
+  // An env-level runtime means the launcher will not use the default.
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home, SQUAD_RUNTIME: "/x/index.js" }), []);
+  // A server that is not the managed launcher is not given a default.
+  writeFileSync(mcp, JSON.stringify({ mcpServers: { squad: { command: "node", args: ["/other/server.js"] } } }));
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), []);
+  // No squad server at all: nothing to validate.
+  writeFileSync(mcp, JSON.stringify({ mcpServers: { other: {} } }));
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), []);
+});
+
+test(".mcp.json squad server without SQUAD_RUNTIME resolves the launcher's own tree before the release default (#357)", (t) => {
+  const f = fixture(t);
+  const mcp = join(f.cwd, ".mcp.json");
+  const home = join(f.root, "squad-home");
+  // A linked consumer: .claude/hooks is a directory link into a version tree.
+  const tree = join(f.root, "tree");
+  mkdirSync(join(tree, "hooks"), { recursive: true });
+  mkdirSync(join(tree, "dist"), { recursive: true });
+  writeFileSync(join(tree, "hooks/squad-mcp.mjs"), "");
+  writeFileSync(join(tree, "dist/index.js"), "");
+  mkdirSync(join(f.cwd, ".claude"));
+  symlinkSync(join(tree, "hooks"), join(f.cwd, ".claude/hooks"), "dir");
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_DIR: ".squad" } } } }),
+  );
+  const sibling = join(realpathSync(tree), "dist/index.js");
+  // The payload beside the launcher, as the launcher itself resolves it.
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: sibling },
+  ]);
+  // A recorded runtime still comes first.
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_RUNTIME: "/a/dist/index.js" } } } }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: "/a/dist/index.js" },
+  ]);
+  // A tree without its build has nothing beside the launcher: the release default.
+  rmSync(sibling);
+  writeFileSync(
+    mcp,
+    JSON.stringify({ mcpServers: { squad: { command: "node", args: [".claude/hooks/squad-mcp.mjs"], env: { SQUAD_DIR: ".squad" } } } }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: mcp, runtime: join(home, "current/dist/index.js") },
+  ]);
+});
+
+test("a linked channel with a runtime still needs its configured MCP launcher", (t) => {
+  const f = fixture(t);
+  const channel = join(f.root, "channel");
+  install(channel);
+  writeFileSync(join(f.cwd, ".mcp.json"), JSON.stringify({
+    mcpServers: { squad: { command: "node", args: ["-e", "", "squad-mcp", channel] } },
+  }));
+  const check = () => checkMcpInstall(configuredEntries(f.cwd, f.env));
+  const missing = check();
+  assert.equal(missing.ok, false);
+  assert.ok(missing.detail.includes(join(channel, "hooks/squad-mcp.mjs")), missing.detail);
+  mkdirSync(join(channel, "hooks"));
+  writeFileSync(join(channel, "hooks/squad-mcp.mjs"), "");
+  assert.equal(check().ok, true);
 });
 
 test("unparseable .mcp.json yields no entry and does not throw", (t) => {

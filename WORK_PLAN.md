@@ -3,6 +3,7 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
+_Generated: 2026-11-25T10:57:39Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — only a human merge decision is missing.
@@ -25,7 +26,7 @@ _None._
 
 Human-approved issues ready for implementation (`loom:issue`).
 
-_None._
+- **#295**: squad review request is not a verb; point users at review open
 
 ## In Progress
 
@@ -49,7 +50,8 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#78**: Research integration: Validate a second research room for one week *(curated)*
+- **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
+- **#295**: squad review request is not a verb; point users at review open *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -66,11 +68,11 @@ _None._
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 0 |
-| Ready (`loom:issue`) | 0 |
+| Ready (`loom:issue`) | 1 |
 | In Progress (`loom:building`) | 0 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

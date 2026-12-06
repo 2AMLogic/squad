@@ -1,6 +1,9 @@
 {
   "version": "2",
   "offlineMode": false,
+  "clean": {
+    "keepBuildArtifacts": true
+  },
   "forge": {
     "type": "auto",
     "gitea": {

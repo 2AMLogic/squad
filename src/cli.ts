@@ -118,6 +118,8 @@ const SUB_USAGE: Record<string, string> = {
   "review resolve": "usage: squad review resolve <id> [note...]",
   "review cancel": "usage: squad review cancel <id> [reason...]",
   "node create": "usage: squad node create --json '<fields>'",
+  "node revision": "usage: squad node revision <id> <revision>",
+  "node compact": "usage: squad node compact",
   "send --reply": "usage: squad send --reply <message-id> <text...>",
   "send --retry": "usage: squad send --retry <delivery-id>",
 };
@@ -157,7 +159,7 @@ const COMMAND_USAGE: Record<string, string> = {
   integration:
     "usage: squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)",
   leave: "usage: squad leave (end this persona's presence lease(s) and announce the departure)",
-  node: "usage: squad node create|list|show|update|submit|claim|review (see squad help)",
+  node: "usage: squad node create|list|show|update|submit|claim|review|revision|compact (see squad help)",
   outline:
     "usage: squad outline render|status [path]|publish <request-key> [path] [--build-timeout-ms N]",
   path: "usage: squad path (print the database path)",
@@ -250,6 +252,13 @@ Human CLI usage:
   squad node review <request-id> '<request_key, attempt_id, verdict, rationale JSON>'
   squad node submit <id> <expected-revision> <request-key> <config-revision>
                                Bind declared artifacts to a pending bank attempt
+  squad node revision <id> <revision>
+                               Read one stored revision's original content: the
+                               card as of that revision with the evidence and
+                               transitions it had then
+  squad node compact           Rewrite the full snapshots older builds stored for
+                               each revision into the compact form and return the
+                               freed disk space; safe to interrupt and rerun
   squad card create [--title <text>] [--claim-kind empirical|formal] <question...>
                                Open a Science Card in the QUESTION phase
   squad card list [--all]     Show cards (active only; --all also shows
@@ -1182,7 +1191,11 @@ export async function runCli(argv: string[]): Promise<void> {
           args[2]!,
           Number(args[3]),
         );
-      } else
+      } else if (action === "revision" && args.length === 2)
+        result = squad.nodeRevision(integer(args[0]), integer(args[1]));
+      else if (action === "compact" && !args.length)
+        result = squad.nodeCompactRevisions();
+      else
         throw new Error(COMMAND_USAGE.node);
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -1758,45 +1771,12 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 }
 
+const COMMANDS_WITHOUT_USAGE = ["agent", "codex-reentry", "relay", "waker", "nuke", "help", "--help", "-h"];
+
 export function knownCommand(cmd: string | undefined): boolean {
   return (
     cmd !== undefined &&
-    [
-      "steward",
-      "outline",
-      "node",
-      "bank",
-      "integration",
-      "send",
-      "read",
-      "tail",
-      "goals",
-      "claims",
-      "claim",
-      "release",
-      "diverge",
-      "review",
-      "card",
-      "who",
-      "leave",
-      "clear",
-      "export",
-      "import",
-      "nuke",
-      "path",
-      "doctor",
-      "heal",
-      "wake-handle",
-      "waker",
-      "codex-reentry",
-      "agent",
-      "relay",
-      "wait",
-      "join",
-      "help",
-      "--help",
-      "-h",
-    ].includes(cmd)
+    (Object.hasOwn(COMMAND_USAGE, cmd) || COMMANDS_WITHOUT_USAGE.includes(cmd))
   );
 }
 

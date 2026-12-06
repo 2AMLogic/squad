@@ -1,12 +1,16 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { codexConfigPath, codexSquadTable } from "./codex-config.js";
+import { mainWorktreeRoot } from "./db.js";
 
 export interface McpInstallEntry {
   /** Where the configured runtime was found, for the report. */
   source: string;
   /** Absolute path of the configured `dist/index.js`. */
   runtime: string;
+  /** The linked launcher the configured command must load before the runtime. */
+  launcher?: string;
 }
 
 export interface McpInstallCheck {
@@ -18,6 +22,24 @@ export interface McpInstallCheck {
 /** Packages mcp.ts imports at startup; a configured install must resolve all of them. */
 export const RUNTIME_PACKAGES = ["@modelcontextprotocol/sdk", "zod"];
 
+/** Release install's runtime, the launcher's default when no SQUAD_RUNTIME is recorded (#347). */
+export function defaultRuntime(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.SQUAD_HOME || join(homedir(), ".local/share/squad"), "current/dist/index.js");
+}
+
+/**
+ * The runtime shipped beside the launcher at `launcher` — `<dir>/../dist/index.js` —
+ * when the launcher is reached through a directory link into a version tree and
+ * that payload exists (#357); null otherwise. Found from the launcher's real
+ * location, as hooks/squad-mcp.mjs finds it: `..` folded into the link's own
+ * path textually names the consumer's `.claude/`, not the tree.
+ */
+function siblingRuntime(launcher: string): string | null {
+  if (!existsSync(launcher)) return null;
+  const runtime = resolve(dirname(realpathSync(launcher)), "../dist/index.js");
+  return existsSync(runtime) ? runtime : null;
+}
+
 /** Project `.mcp.json` SQUAD_RUNTIME and the Codex `[mcp_servers.squad]` entry. */
 export function configuredEntries(
   cwd: string,
@@ -27,25 +49,60 @@ export function configuredEntries(
   const mcpPath = join(cwd, ".mcp.json");
   if (existsSync(mcpPath)) {
     try {
-      const runtime = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad?.env?.SQUAD_RUNTIME;
-      if (typeof runtime === "string" && runtime)
-        entries.push({ source: mcpPath, runtime: resolve(dirname(mcpPath), runtime) });
+      const server = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad;
+      const launcher = server?.args?.[0];
+      const linkedChannel =
+        (server?.command === "node" || server?.command === "sh") &&
+        Array.isArray(server.args) &&
+        server.args[2] === "squad-mcp" &&
+        typeof server.args[3] === "string"
+          ? server.args[3]
+          : null;
+      const linkedLauncher = linkedChannel ? join(linkedChannel, "hooks/squad-mcp.mjs") : undefined;
+      const runtime = server?.env?.SQUAD_RUNTIME || (linkedLauncher && env.SQUAD_RUNTIME);
+      if (linkedLauncher && !runtime) {
+        entries.push({
+          source: mcpPath,
+          launcher: linkedLauncher,
+          runtime: siblingRuntime(linkedLauncher) || resolve(dirname(linkedLauncher), "../dist/index.js"),
+        });
+      } else if (
+        server &&
+        typeof server === "object" &&
+        !runtime &&
+        !env.SQUAD_RUNTIME &&
+        (typeof launcher !== "string" || launcher.endsWith("squad-mcp.mjs"))
+      ) {
+        // No path recorded: the managed launcher runs the payload shipped beside
+        // it when there is one, and otherwise falls back to the release
+        // install, so validate whichever it is rather than reporting nothing.
+        entries.push({
+          source: mcpPath,
+          runtime:
+            (typeof launcher === "string" &&
+              siblingRuntime(resolve(dirname(mcpPath), launcher))) ||
+            defaultRuntime(env),
+        });
+      } else if (typeof runtime === "string" && runtime) {
+        // Same order as hooks/squad-mcp.mjs: a relative path was recorded against
+        // the primary clone, so from a linked worktree look there first.
+        const own = resolve(dirname(mcpPath), runtime);
+        const primary = isAbsolute(runtime) ? null : mainWorktreeRoot(dirname(mcpPath));
+        const primaryPath = primary ? resolve(primary, runtime) : null;
+        entries.push({
+          source: mcpPath,
+          ...(linkedLauncher && { launcher: linkedLauncher }),
+          runtime: primaryPath && existsSync(primaryPath) ? primaryPath : own,
+        });
+      }
     } catch {
       /* unparseable config is not this check's finding */
     }
   }
-  const codexPath = join(env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
+  const codexPath = codexConfigPath(env);
   if (existsSync(codexPath)) {
-    const section = readFileSync(codexPath, "utf8").match(/^\[mcp_servers\.squad\]\s*\n((?:(?!\[).*\n?)*)/m);
-    const arg = section?.[1]?.match(/^args\s*=\s*\[\s*"((?:[^"\\]|\\.)*)"/m)?.[1];
-    if (arg) {
-      try {
-        const runtime = JSON.parse(`"${arg}"`) as string;
-        if (isAbsolute(runtime)) entries.push({ source: codexPath, runtime });
-      } catch {
-        /* a TOML escape that is not valid JSON: skip it, like an unparseable .mcp.json */
-      }
-    }
+    const runtime = codexSquadTable(readFileSync(codexPath, "utf8"))?.firstArg;
+    if (runtime && isAbsolute(runtime)) entries.push({ source: codexPath, runtime });
   }
   return entries;
 }
@@ -71,7 +128,16 @@ export function checkMcpInstall(entries: McpInstallEntry[]): McpInstallCheck {
     return { name, ok: true, detail: "no configured squad MCP entry found (.mcp.json SQUAD_RUNTIME, Codex config.toml)" };
   const problems: string[] = [];
   const warnings: string[] = [];
-  for (const { source, runtime } of entries) {
+  for (const { source, runtime, launcher } of entries) {
+    if (launcher) {
+      try {
+        accessSync(launcher, constants.R_OK);
+        if (!statSync(launcher).isFile()) throw new Error("not a file");
+      } catch {
+        problems.push(`${source}: linked MCP launcher ${launcher} is missing or unreadable`);
+        continue;
+      }
+    }
     if (!existsSync(runtime)) {
       problems.push(`${source}: runtime ${runtime} does not exist`);
       continue;

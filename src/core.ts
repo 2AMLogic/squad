@@ -5,9 +5,9 @@ import {
   validateOutlinePath,
   type OutlinePublishOptions,
 } from "./outline.js";
-import { rebuildNode } from "./node-review-executor.js";
 import { buildRoomDoctorReport, commitExistsLocally, type RoomReviewRow } from "./room-doctor.js";
-import { nodeMetadata, nodeRevisions, recordNodeRevision, validateNodeMetadata, writeNodeMetadata, bindNodes, type NodeMetadata } from "./nodes.js";
+import * as nodes from "./nodes.js";
+import { recordNodeRevision, bindNodes, type NodeMetadata } from "./nodes.js";
 import { executeIntegration, type BankOptions } from "./integration-executor.js";
 import { IntegrationLedger, type IntegrationSubmission, type IntegrationFilter } from "./integration-ledger.js";
 import { resolveIntegration, validateIntegration, type IntegrationInput, type IntegrationState } from "./integration.js";
@@ -24,9 +24,25 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { canonicalRoomDir, envMinutes, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
+import { canonicalRoomDir, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
+import * as board from "./board.js";
+import type { Claim, ClaimView, Goal } from "./board.js";
+import * as cards from "./cards.js";
+import type {
+  Card,
+  CardCreateFields,
+  CardDetail,
+  CardEvidence,
+  CardPhase,
+  CardUpdateFields,
+  EvidenceType,
+} from "./cards.js";
+import { presenceState, staleMinutes, type PresenceState } from "./presence.js";
+import * as diverge from "./diverge.js";
+import type { DivergenceRound, DivergenceStatus, DivergenceSubmission } from "./diverge.js";
 import * as reviews from "./reviews.js";
-import type { ReviewPriority, ReviewRequestView, ReviewRow, ReviewStatus } from "./reviews.js";
+import * as steward from "./steward.js";
+import type { ReviewPriority, ReviewRequestView, ReviewStatus } from "./reviews.js";
 import { assertInboundAllowed, assertReplyAllowed, roomLabel } from "./routing.js";
 
 export interface Message {
@@ -265,23 +281,6 @@ export function receiveCrossRoomRequest(
   });
 }
 
-export interface Goal {
-  id: number;
-  body: string;
-  status: "open" | "done";
-  created_by: string;
-  created_ts: string;
-  done_by: string | null;
-  done_ts: string | null;
-}
-
-/**
- * Derived presence, never stored: `active` = touched the room within the idle
- * window (taking a turn right now), `idle` = quiet but its lease is still
- * good (a deliberate pause), `stale` = the lease expired (treat as gone).
- */
-export type PresenceState = "active" | "idle" | "stale";
-
 /**
  * One connection's presence lease. A row per *session* (an MCP server process,
  * a CLI invocation), not per persona: the same persona can legitimately be in
@@ -348,24 +347,6 @@ export const SHORT_SESSION_ID_LENGTH = 8;
  */
 export function shortSessionId(sessionId: string): string {
   return sessionId.slice(0, SHORT_SESSION_ID_LENGTH);
-}
-
-/** An advisory claim on a file path (or freeform label). Never a lock. */
-export interface Claim {
-  id: number;
-  path: string;
-  persona: string;
-  created_ts: string;
-}
-
-/** A claim as listed: annotated with its holder's presence so peers can judge it. */
-export interface ClaimView extends Claim {
-  /** Holder's last_seen, or null when the holder has no live session. */
-  last_seen: string | null;
-  /** The holder's presence, from the same lease signal `members()` reports. */
-  holder_state: PresenceState;
-  /** True when the holder's lease has expired — i.e. holder_state is stale. */
-  stale: boolean;
 }
 
 /** What `leave()` did: the sessions it ended, or an empty result for a no-op. */
@@ -470,345 +451,36 @@ export {
   type ReviewRequestView,
   type ReviewStatus,
 } from "./reviews.js";
-/**
- * A bounded window where each participant submits independently. Nobody's
- * submission is visible to anyone else (including the submitter checking
- * others') until the round closes — either explicitly via divergeClose or
- * automatically once every persona in expected_participants has submitted.
- */
-export interface DivergenceRound {
-  id: number;
-  /** Optional Science Card this round belongs to. Nullable, no enforced FK. */
-  card_id: number | null;
-  topic: string;
-  opened_by: string;
-  opened_ts: string;
-  /** Personas expected to submit; null means only an explicit close ends the round. */
-  expected_participants: string[] | null;
-  status: "open" | "closed";
-  closed_by: string | null;
-  closed_ts: string | null;
-}
+export type { DivergenceRound, DivergenceStatus, DivergenceSubmission } from "./diverge.js";
 
-/** One persona's independent entry in a divergence round. */
-export interface DivergenceSubmission {
-  id: number;
-  round_id: number;
-  persona: string;
-  body: string;
-  submitted_ts: string;
-}
-
-/**
- * The caller's view of a round: metadata that is always safe to reveal (who
- * has submitted, never what) plus the caller's own submission. `submissions`
- * is null while the round is open — no one, not even the submitter, can read
- * a full list of bodies before close — and becomes the full list once closed.
- */
-export interface DivergenceStatus {
-  round: DivergenceRound;
-  submitted_personas: string[];
-  mine: DivergenceSubmission | null;
-  submissions: DivergenceSubmission[] | null;
-}
-
-/**
- * Science Card phases. QUESTION..REPLICATE is the main investigative chain;
- * LEARN/PIVOT is a reflection loop reachable from most active phases and
- * feeding back into the chain; SUPPORTED/FALSIFIED/INCONCLUSIVE are the
- * chain's terminal outcomes; ABANDONED is an escape hatch reachable from any
- * non-terminal phase. See TRANSITIONS below for the exact allowed graph.
- */
-export type CardPhase =
-  | "QUESTION"
-  | "DIVERGE"
-  | "ORIENT"
-  | "HYPOTHESIZE"
-  | "DERIVE"
-  | "ATTACK"
-  | "SIMULATE"
-  | "EXPERIMENT"
-  | "REPLICATE"
-  | "LEARN"
-  | "PIVOT"
-  | "SUPPORTED"
-  | "FALSIFIED"
-  | "INCONCLUSIVE"
-  | "ABANDONED";
-
-/**
- * Whether a card's claim requires empirical evidence to be SUPPORTED.
- * `empirical` (the default) means a `formal-check`/`derivation`/`simulation`/
- * `literature` item alone can never satisfy SUPPORTED — an `experiment` or
- * `observation` item is required. `formal` cards (pure math/logic claims) can
- * be SUPPORTED on formal evidence alone. This keeps "evidence item verified"
- * distinct from "card scientifically SUPPORTED".
- */
-export type ClaimKind = "empirical" | "formal";
-
-export type EvidenceType =
-  | "derivation"
-  | "formal-check"
-  | "simulation"
-  | "experiment"
-  | "literature"
-  | "observation";
-
-export const EVIDENCE_TYPES: readonly EvidenceType[] = [
-  "derivation",
-  "formal-check",
-  "simulation",
-  "experiment",
-  "literature",
-  "observation",
-];
-
-/**
- * Explicit allowed-transition graph for Science Cards. A transition not
- * listed for the card's current phase is rejected. Terminal phases
- * (SUPPORTED/FALSIFIED/INCONCLUSIVE/ABANDONED) only permit looping back
- * through LEARN, except ABANDONED which has no way out.
- */
-const TRANSITIONS: Record<CardPhase, readonly CardPhase[]> = {
-  QUESTION: ["DIVERGE", "ABANDONED"],
-  DIVERGE: ["ORIENT", "LEARN", "ABANDONED"],
-  ORIENT: ["HYPOTHESIZE", "LEARN", "ABANDONED"],
-  HYPOTHESIZE: ["DERIVE", "LEARN", "ABANDONED"],
-  DERIVE: ["ATTACK", "LEARN", "ABANDONED"],
-  ATTACK: ["SIMULATE", "LEARN", "ABANDONED"],
-  SIMULATE: ["EXPERIMENT", "LEARN", "ABANDONED"],
-  EXPERIMENT: ["REPLICATE", "LEARN", "ABANDONED"],
-  REPLICATE: ["SUPPORTED", "FALSIFIED", "INCONCLUSIVE", "LEARN", "ABANDONED"],
-  LEARN: ["PIVOT", "ABANDONED"],
-  PIVOT: ["DIVERGE", "ORIENT", "HYPOTHESIZE", "DERIVE", "ABANDONED"],
-  SUPPORTED: ["LEARN"],
-  FALSIFIED: ["LEARN"],
-  INCONCLUSIVE: ["LEARN"],
-  ABANDONED: [],
-};
-
-/**
- * Every `CardPhase` value, in the same order as the TRANSITIONS graph above.
- * The single runtime source of truth for the phase enum, so callers building
- * an input validator (e.g. an MCP tool's zod schema) or a CLI usage message
- * reuse this instead of re-declaring the 15-name list themselves.
- */
-export const CARD_PHASES: readonly CardPhase[] = Object.keys(TRANSITIONS) as CardPhase[];
-
-/**
- * The chain's terminal/outcome phases: a card here is "done" investigating
- * (barring a LEARN/PIVOT reopen). Used to give `cardList` callers a
- * `squad_goals`-style "active by default, opt in to also see done" view even
- * though `cardList` itself always returns every phase unless narrowed.
- */
-export const CARD_TERMINAL_PHASES: readonly CardPhase[] = [
-  "SUPPORTED",
-  "FALSIFIED",
-  "INCONCLUSIVE",
-  "ABANDONED",
-];
-
-/** Evidence types that count as "empirical" for the SUPPORTED gate. */
-const EMPIRICAL_EVIDENCE_TYPES: readonly EvidenceType[] = ["experiment", "observation"];
-
-export interface Card {
-  id: number;
-  title: string;
-  question: string;
-  phase: CardPhase;
-  claim_kind: ClaimKind;
-  origin_method: string | null;
-  origin_contributors: string[];
-  changed_assumptions: string[];
-  proposed_mechanism: string | null;
-  math_model: string | null;
-  standard_prediction: string | null;
-  discriminating_prediction: string | null;
-  decisive_falsifier: string | null;
-  cheapest_test: string | null;
-  prior_art_status: string | null;
-  confidence: number | null;
-  novelty: number | null;
-  attempts: string[];
-  attacks: string[];
-  insights: string[];
-  post_mortems: string[];
-  created_by: string;
-  created_ts: string;
-  updated_ts: string;
-}
-
-/** Fields accepted by `cardCreate`. Everything but `title`/`question` is optional. */
-export interface CardCreateFields {
-  title: string;
-  question: string;
-  claim_kind?: ClaimKind;
-  origin_method?: string | null;
-  origin_contributors?: string[];
-  changed_assumptions?: string[];
-  proposed_mechanism?: string | null;
-  math_model?: string | null;
-  standard_prediction?: string | null;
-  discriminating_prediction?: string | null;
-  decisive_falsifier?: string | null;
-  cheapest_test?: string | null;
-  prior_art_status?: string | null;
-  confidence?: number | null;
-  novelty?: number | null;
-  attempts?: string[];
-  attacks?: string[];
-  insights?: string[];
-  post_mortems?: string[];
-}
-
-/**
- * Fields `cardUpdate` may change: every field `cardCreate` accepts (the
- * fields set at creation time), all optional since an update only touches
- * what's supplied. Deliberately excludes `phase` (whose only legal path is
- * `cardTransition`, which also validates the transition graph and writes
- * `science_card_transitions` history) and evidence (only `cardEvidenceAdd`,
- * which writes `science_card_evidence`) — this is a plain field edit, never
- * a phase change or a history mutation.
- */
-export type CardUpdateFields = Partial<CardCreateFields>;
-
-/**
- * Runtime list of fields `cardUpdate` accepts, in the same order declared on
- * `CardCreateFields` — the single source of truth callers (CLI flag parsing,
- * an MCP zod schema) can iterate instead of re-declaring the field list.
- */
-export const CARD_UPDATE_FIELDS: readonly (keyof CardUpdateFields)[] = [
-  "title",
-  "question",
-  "claim_kind",
-  "origin_method",
-  "origin_contributors",
-  "changed_assumptions",
-  "proposed_mechanism",
-  "math_model",
-  "standard_prediction",
-  "discriminating_prediction",
-  "decisive_falsifier",
-  "cheapest_test",
-  "prior_art_status",
-  "confidence",
-  "novelty",
-  "attempts",
-  "attacks",
-  "insights",
-  "post_mortems",
-];
-
-export interface CardEvidence {
-  id: number;
-  card_id: number;
-  type: EvidenceType;
-  provenance: string;
-  body: string | null;
-  persona: string;
-  ts: string;
-}
-
-export interface CardTransition {
-  id: number;
-  card_id: number;
-  from_phase: CardPhase;
-  to_phase: CardPhase;
-  persona: string;
-  ts: string;
-  note: string | null;
-}
-
-/** `cardGet` result: the card plus its full evidence and transition history. */
-export interface CardDetail extends Card {
-  evidence: CardEvidence[];
-  transitions: CardTransition[];
-}
-
-/** Raw `science_cards` row shape (JSON-array columns still string-encoded). */
-interface CardRow {
-  id: number;
-  title: string;
-  question: string;
-  phase: string;
-  claim_kind: string;
-  origin_method: string | null;
-  origin_contributors: string;
-  changed_assumptions: string;
-  proposed_mechanism: string | null;
-  math_model: string | null;
-  standard_prediction: string | null;
-  discriminating_prediction: string | null;
-  decisive_falsifier: string | null;
-  cheapest_test: string | null;
-  prior_art_status: string | null;
-  confidence: number | null;
-  novelty: number | null;
-  attempts: string;
-  attacks: string;
-  insights: string;
-  post_mortems: string;
-  created_by: string;
-  created_ts: string;
-  updated_ts: string;
-}
-
-function rowToCard(row: CardRow): Card {
-  return {
-    ...row,
-    phase: row.phase as CardPhase,
-    claim_kind: row.claim_kind as ClaimKind,
-    origin_contributors: JSON.parse(row.origin_contributors) as string[],
-    changed_assumptions: JSON.parse(row.changed_assumptions) as string[],
-    attempts: JSON.parse(row.attempts) as string[],
-    attacks: JSON.parse(row.attacks) as string[],
-    insights: JSON.parse(row.insights) as string[],
-    post_mortems: JSON.parse(row.post_mortems) as string[],
-  };
-}
+export {
+  CARD_PHASES,
+  CARD_TERMINAL_PHASES,
+  CARD_UPDATE_FIELDS,
+  EVIDENCE_TYPES,
+} from "./cards.js";
+export type {
+  Card,
+  CardCreateFields,
+  CardDetail,
+  CardEvidence,
+  CardPhase,
+  CardTransition,
+  CardUpdateFields,
+  ClaimKind,
+  EvidenceType,
+} from "./cards.js";
+export type { Claim, ClaimView, Goal } from "./board.js";
+export {
+  DEFAULT_IDLE_MINUTES,
+  DEFAULT_STALE_MINUTES,
+  idleMinutes,
+  presenceState,
+  staleMinutes,
+  type PresenceState,
+} from "./presence.js";
 
 const now = () => new Date().toISOString();
-
-/**
- * The presence lease: every operation renews it for this many minutes. Once a
- * persona's lease has expired it reads as `stale` — and so do its advisory
- * claims, so a peer can take them over explicitly. Advisory only — nothing
- * expires or is enforced, the state is just visible.
- */
-export const DEFAULT_STALE_MINUTES = 30;
-
-/**
- * How long after its last touch a persona still counts as `active` (mid-turn)
- * rather than `idle`. Shorter than the lease: idle is the honest answer for a
- * deliberate pause, stale is the honest answer for a dead session.
- */
-export const DEFAULT_IDLE_MINUTES = 5;
-
-function staleMinutes(): number {
-  return envMinutes("SQUAD_STALE_MINUTES", DEFAULT_STALE_MINUTES);
-}
-
-/** Never longer than the lease itself, so the three states stay ordered. */
-function idleMinutes(): number {
-  return Math.min(envMinutes("SQUAD_IDLE_MINUTES", DEFAULT_IDLE_MINUTES), staleMinutes());
-}
-
-/**
- * The single presence rule, shared by peer state and claim staleness so the two
- * can never disagree: the stored lease decides stale, the idle window decides
- * active. No live session at all (never joined, or left explicitly) is stale.
- */
-export function presenceState(
-  lastSeen: string | null,
-  leaseExpiresAt: string | null,
-  nowMs: number = Date.now(),
-): PresenceState {
-  if (!lastSeen) return "stale";
-  const seen = Date.parse(lastSeen);
-  const expires = leaseExpiresAt ? Date.parse(leaseExpiresAt) : seen + staleMinutes() * 60_000;
-  if (nowMs >= expires) return "stale";
-  return nowMs < seen + idleMinutes() * 60_000 ? "active" : "idle";
-}
 
 /**
  * Session rows older than this are swept on join: a session nobody has touched
@@ -970,22 +642,7 @@ export class Squad {
   }
 
   nodeCreate(fields: CardCreateFields & Partial<NodeMetadata>) {
-    return this.nodeTransaction(() => {
-      const metadata = validateNodeMetadata(this.db, null, {
-        dependencies: fields.dependencies ?? [],
-        artifacts: fields.artifacts ?? [],
-      });
-      const card = this.cardCreateRaw(fields);
-      writeNodeMetadata(this.db, card.id, metadata);
-      recordNodeRevision(
-        this.db,
-        card.id,
-        this.persona,
-        this.sessionId,
-        "created",
-      );
-      return this.nodeGet(card.id);
-    });
+    return nodes.nodeCreate(this.nodeContext(), fields);
   }
 
   nodeUpdate(
@@ -993,196 +650,35 @@ export class Squad {
     expectedRevision: number,
     fields: Partial<NodeMetadata>,
   ) {
-    return this.nodeTransaction(() => {
-      const node = this.nodeGet(id);
-      if (node.revision !== expectedRevision)
-        throw new Error("node: content revision changed; read node again");
-      if (
-        Object.keys(fields).some(
-          (key) => key !== "dependencies" && key !== "artifacts",
-        ) ||
-        !Object.keys(fields).length
-      )
-        throw new Error(
-          "node: update requires dependencies or artifacts; use card edit for research fields",
-        );
-      const metadata = validateNodeMetadata(this.db, id, {
-        ...nodeMetadata(this.db, id),
-        ...fields,
-      });
-      this.touch();
-      writeNodeMetadata(this.db, id, metadata);
-      recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
-      const updated = this.nodeGet(id);
-      if (updated.revision !== node.revision)
-        this.send(
-          `${this.persona} updated research node #${id}: ${Object.keys(fields).join(", ")}`,
-          "system",
-        );
-      return updated;
-    });
+    return nodes.nodeUpdate(this.nodeContext(), id, expectedRevision, fields);
   }
 
   /** Pure read: presence, leases, cursor and node history are never changed. */
   nodeGet(id: number) {
-    return this.nodeTransaction(() => this.nodeGetSnapshot(id));
+    return nodes.nodeGet(this.nodeContext(), id);
   }
 
-  private nodeGetSnapshot(id: number) {
-    if (!Number.isSafeInteger(id) || id < 1)
-      throw new Error("node: invalid node ID");
-    const row = this.db
-      .prepare("SELECT * FROM science_cards WHERE id = ?")
-      .get(id) as CardRow | undefined;
-    if (!row) throw new Error(`node: no science card with id ${id}`);
-    const revisions = nodeRevisions(this.db, id),
-      revision = revisions.at(-1)?.revision ?? null;
-    const configuration = this.integrationGet();
-    const links = (
-      this.db
-        .prepare(
-          "SELECT revision, attempt_id FROM node_integrations WHERE card_id = ? ORDER BY attempt_id",
-        )
-        .all(id) as { revision: number; attempt_id: string }[]
-    ).map((link) => {
-      const attempt = this.integrationAttempt(link.attempt_id);
-      return {
-        ...link,
-        current: link.revision === revision,
-        status: attempt.status,
-        config_revision: attempt.config_revision,
-        current_configuration:
-          configuration.config !== null &&
-          configuration.revision === attempt.config_revision,
-        source_commits: attempt.commits,
-        selection: attempt.selection,
-        integrated:
-          attempt.evidence.filter((e) => e.event.kind === "verified").at(-1)
-            ?.event ?? null,
-      };
-    });
-    const reviews = (
-      this.db
-        .prepare(
-          "SELECT request_key, receipt_json FROM node_reviews WHERE card_id=? ORDER BY rowid",
-        )
-        .all(id) as { request_key: string; receipt_json: string }[]
-    ).map((row) => {
-      const receipt = JSON.parse(row.receipt_json);
-      return {
-        ...receipt,
-        request_key: row.request_key,
-        current:
-          receipt.revision === revision &&
-          receipt.config_revision === configuration.revision &&
-          configuration.config !== null,
-      };
-    });
-    return {
-      ...rowToCard(row),
-      ...nodeMetadata(this.db, id),
-      revision,
-      revisions,
-      evidence: this.db
-        .prepare(
-          "SELECT * FROM science_card_evidence WHERE card_id = ? ORDER BY id",
-        )
-        .all(id),
-      transitions: this.db
-        .prepare(
-          "SELECT * FROM science_card_transitions WHERE card_id = ? ORDER BY id",
-        )
-        .all(id),
-      integrations: links,
-      banked: links.some(
-        (link) =>
-          link.current &&
-          link.current_configuration &&
-          link.status === "verified",
-      ),
-      reviews,
-      review_builds: this.db
-        .prepare(
-          "SELECT b.review_id, b.build_json FROM node_review_builds b JOIN node_reviews r ON r.id=b.review_id WHERE r.card_id=? ORDER BY b.rowid",
-        )
-        .all(id)
-        .map((row) => ({
-          review_id: row.review_id,
-          build: JSON.parse(row.build_json as string),
-        })),
-      review_requests: this.db
-        .prepare(
-          "SELECT n.*, r.status, r.target, r.expires_ts FROM node_review_requests n JOIN review_requests r ON r.id=n.request_id WHERE n.card_id=? ORDER BY n.request_id",
-        )
-        .all(id),
-      review_status:
-        [...reviews]
-          .sort((a, b) => String(b.completed_ts ?? b.created_ts).localeCompare(String(a.completed_ts ?? a.created_ts)))
-          .find((r) => r.current && ["approved", "rejected"].includes(r.status))
-          ?.status ?? "unreviewed",
-    };
+  /** One revision's original content, including the evidence and transitions the card had reached; a pure read like `nodeGet`. */
+  nodeRevision(id: number, revision: number) {
+    return nodes.nodeRevision(this.nodeContext(), id, revision);
+  }
+
+  /** Rewrites the full snapshots older builds stored into the compact form and returns the freed space to the filesystem (#378). */
+  nodeCompactRevisions() {
+    return nodes.compactNodeRevisions(this.db);
   }
 
   nodeList() {
-    return this.nodeTransaction(() =>
-      (
-        this.db.prepare("SELECT id FROM science_cards ORDER BY id").all() as {
-          id: number;
-        }[]
-      ).map(({ id }) => {
-        const node = this.nodeGetSnapshot(id);
-        return {
-          id,
-          title: node.title,
-          question: node.question,
-          phase: node.phase,
-          revision: node.revision,
-          dependencies: node.dependencies,
-          artifacts: node.artifacts,
-          banked: node.banked,
-          review_status: node.review_status,
-        };
-      }),
-    );
+    return nodes.nodeList(this.nodeContext());
+  }
+
+  /** Every full node snapshot in ascending id order, one read inside the caller's transaction. */
+  private nodeSnapshots() {
+    return nodes.nodeSnapshots(this.nodeContext());
   }
 
   nodeClaim(id: number, expectedRevision: number, target?: string) {
-    return this.nodeTransaction(() => {
-      const node = this.nodeGet(id);
-      if (node.revision !== expectedRevision)
-        throw new Error(
-          "node: content revision changed; open a fresh revision request",
-        );
-      const reviewer = target ?? this.integrationGet().config?.steward;
-      if (typeof reviewer !== "string" || !reviewer.trim())
-        throw new Error("node: named reviewer or configured steward required");
-      const existing = this.db
-        .prepare(
-          `SELECT r.* FROM review_requests r JOIN node_review_requests n ON n.request_id=r.id WHERE n.card_id=? AND n.revision=? AND r.status IN ('pending','claimed') AND (r.expires_ts IS NULL OR r.expires_ts > ?) ORDER BY r.id LIMIT 1`,
-        )
-        .get(id, expectedRevision, now()) as ReviewRow | undefined;
-      if (existing && existing.target !== reviewer)
-        throw new Error(
-          "node: active review targets another reviewer; its requester or target must cancel it explicitly",
-        );
-      const review = existing
-        ? reviews.rowToReview(existing)
-        : this.reviewOpen(
-            reviewer,
-            `Independently review node #${id} revision ${expectedRevision}`,
-            { refs: [`node:${id}@${expectedRevision}`] },
-          );
-      if (!existing)
-        this.db
-          .prepare("INSERT INTO node_review_requests VALUES (?, ?, ?)")
-          .run(review.id, id, expectedRevision);
-      return {
-        claim: this.claim(`node:${id}`),
-        review,
-        node_id: id,
-        revision: expectedRevision,
-      };
-    });
+    return nodes.nodeClaim(this.nodeContext(), id, expectedRevision, target);
   }
 
   async nodeReview(
@@ -1195,475 +691,72 @@ export class Squad {
     },
     options: BankOptions = {},
   ) {
-    if (
-      !Number.isSafeInteger(requestId) ||
-      requestId < 1 ||
-      !input ||
-      Object.keys(input).some(
-        (k) =>
-          !["request_key", "attempt_id", "verdict", "rationale"].includes(k),
-      ) ||
-      !["approve", "reject"].includes(input.verdict) ||
-      [input.request_key, input.attempt_id, input.rationale].some(
-        (v) => typeof v !== "string" || !v.trim() || v.includes("\0"),
-      )
-    )
-      throw new Error("node review: invalid input");
-    const timeout = options.build_timeout_ms ?? 1_800_000;
-    if (
-      !Number.isSafeInteger(timeout) ||
-      timeout < 1000 ||
-      timeout > 86_400_000
-    )
-      throw new Error("node review: build_timeout_ms must be 1000..86400000");
-    const reviewer = this.persona;
-    const payload = JSON.stringify({
-      requestId,
-      reviewer,
-      request_key: input.request_key,
-      attempt_id: input.attempt_id,
-      verdict: input.verdict,
-      rationale: input.rationale,
-    });
-    const setup = this.nodeTransaction(() => {
-      const prior = this.db
-        .prepare("SELECT * FROM node_reviews WHERE request_key=?")
-        .get(input.request_key) as
-        | { payload_json: string; receipt_json: string; lease_expires: number }
-        | undefined;
-      if (prior) {
-        if (prior.payload_json !== payload)
-          throw new Error(
-            "node review: request_key already used with different actor or payload",
-          );
-        const receipt = JSON.parse(prior.receipt_json);
-        if (receipt.status !== "running") return { receipt };
-        if (prior.lease_expires > Date.now())
-          throw new Error("node review: verification already running");
-        // An interrupted process has no completed build proof. Retain that fact.
-        receipt.status = "failed";
-        receipt.error =
-          "verification interrupted before durable completion; use a fresh request key";
-        this.db
-          .prepare("UPDATE node_reviews SET receipt_json=? WHERE request_key=?")
-          .run(JSON.stringify(receipt), input.request_key);
-        return { receipt };
-      }
-      const request = this.reviewRow(requestId);
-      if (
-        request.status !== "claimed" ||
-        request.claimed_by !== reviewer ||
-        request.target !== reviewer
-      )
-        throw new Error(
-          "node review: only the claimed request's reviewer may verify",
-        );
-      const binding = this.db
-        .prepare(
-          "SELECT card_id, revision FROM node_review_requests WHERE request_id=?",
-        )
-        .get(requestId) as { card_id: number; revision: number } | undefined;
-      if (!binding)
-        throw new Error("node review: request is not bound to a node");
-      const node = this.nodeGet(binding.card_id);
-      if (node.revision !== binding.revision)
-        throw new Error(
-          "node review: stale content revision; open a fresh request",
-        );
-      const attempt = this.integrationAttempt(input.attempt_id);
-      const linked = node.integrations.find(
-        (link) =>
-          link.attempt_id === attempt.id && link.revision === binding.revision,
-      );
-      const verified = attempt.evidence
-        .map((e) => e.event)
-        .reverse()
-        .find((e) => e.kind === "verified");
-      if (
-        !linked ||
-        !linked.current_configuration ||
-        attempt.status !== "verified" ||
-        verified?.kind !== "verified"
-      )
-        throw new Error(
-          "node review: exact node revision requires a verified bank under current configuration",
-        );
-      if (
-        request.requested_by === reviewer ||
-        attempt.submitted_by === reviewer ||
-        node.created_by === reviewer ||
-        node.revisions.some(
-          (r) =>
-            r.actor === reviewer ||
-            (r.session_id !== null && r.session_id === this.sessionId),
-        )
-      )
-        throw new Error(
-          "node review: contributing author cannot independently review their own node",
-        );
-      this.touch();
-      const receipt = {
-        id: randomUUID(),
-        request_id: requestId,
-        request_created_ts: request.created_ts,
-        node_id: binding.card_id,
-        revision: binding.revision,
-        attempt_id: attempt.id,
-        config_revision: attempt.config_revision,
-        reviewer,
-        session_id: this.sessionId,
-        identity_id: this.identityId,
-        provider: this.automaticIdentity?.provider ?? null,
-        model: this.automaticIdentity?.model ?? null,
-        commit: verified.commit,
-        tree: verified.tree,
-        verdict: input.verdict,
-        rationale: input.rationale,
-        status: "running",
-        created_ts: now(),
-        completed_ts: null as string | null,
-        build: null as Awaited<ReturnType<typeof rebuildNode>> | null,
-      };
-      this.db
-        .prepare("INSERT INTO node_reviews VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(
-          receipt.id,
-          input.request_key,
-          requestId,
-          binding.card_id,
-          binding.revision,
-          payload,
-          JSON.stringify(receipt),
-          Date.now() + 120_000,
-        );
-      return { receipt, attempt };
-    });
-    if (!setup.attempt) return setup.receipt;
-    const { receipt, attempt } = setup;
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    options.signal?.addEventListener("abort", abort, { once: true });
-    if (options.signal?.aborted) controller.abort();
-    const timer = setInterval(() => {
-      try {
-        const changed = this.db
-          .prepare(
-            "UPDATE node_reviews SET lease_expires=? WHERE id=? AND lease_expires>? AND json_extract(receipt_json, '$.status')='running'",
-          )
-          .run(Date.now() + 120_000, receipt.id, Date.now());
-        if (!changed.changes) throw new Error("node review: runner lease lost");
-        this.touch();
-      } catch {
-        controller.abort();
-      }
-    }, 10_000);
-    try {
-      receipt.build = await rebuildNode(attempt, receipt.commit, receipt.tree, {
-        ...options,
-        signal: controller.signal,
-      });
-      return this.nodeTransaction(() => {
-        const stored = this.db
-          .prepare(
-            "SELECT receipt_json, lease_expires FROM node_reviews WHERE id=?",
-          )
-          .get(receipt.id) as
-          | { receipt_json: string; lease_expires: number }
-          | undefined;
-        if (!stored) return { ...receipt, status: "cancelled" };
-        this.db
-          .prepare("INSERT OR IGNORE INTO node_review_builds VALUES (?, ?)")
-          .run(receipt.id, JSON.stringify(receipt.build));
-        const prior = JSON.parse(stored.receipt_json);
-        if (prior.status !== "running") return prior;
-        const request = this.reviewRow(requestId),
-          node = this.nodeGet(receipt.node_id);
-        receipt.status =
-          stored.lease_expires <= Date.now() || controller.signal.aborted
-            ? "failed"
-            : request.status === "cancelled"
-              ? "cancelled"
-              : this.persona !== reviewer ||
-                  request.status !== "claimed" ||
-                  request.claimed_by !== reviewer ||
-                  request.target !== reviewer ||
-                  request.created_ts !== receipt.request_created_ts ||
-                  !node.integrations.some(
-                    (link) =>
-                      link.attempt_id === receipt.attempt_id &&
-                      link.revision === receipt.revision &&
-                      link.status === "verified" &&
-                      link.current_configuration,
-                  ) ||
-                  node.revision !== receipt.revision ||
-                  this.integrationGet().revision !== receipt.config_revision
-                ? "stale"
-                : receipt.build!.exit_code !== 0 || !receipt.build!.clean
-                  ? "failed"
-                  : input.verdict === "approve"
-                    ? "approved"
-                    : "rejected";
-        receipt.completed_ts = now();
-        this.db
-          .prepare(
-            "UPDATE node_reviews SET receipt_json=?, lease_expires=0 WHERE id=?",
-          )
-          .run(JSON.stringify(receipt), receipt.id);
-        if (receipt.status === "approved" || receipt.status === "rejected")
-          this.reviewResolve(requestId, input.rationale);
-        return receipt;
-      });
-    } finally {
-      clearInterval(timer);
-      options.signal?.removeEventListener("abort", abort);
-    }
+    return nodes.nodeReview(this.nodeContext(), requestId, input, options);
   }
+
   nodeSubmit(
     id: number,
     expectedRevision: number,
     requestKey: string,
     configRevision: number,
   ) {
-    const node = this.nodeGet(id);
-    if (node.revision !== expectedRevision)
-      throw new Error("node: content revision changed; read node again");
-    const commits = [...new Set(node.artifacts.map((a) => a.commit))];
-    if (commits.length !== 1)
-      throw new Error(
-        "node: submission requires artifacts from one source commit",
-      );
-    const theorems = [...new Set(node.artifacts.map((a) => a.theorem))];
-    return this.integrationSubmit({
-      request_key: requestKey,
-      config_revision: configRevision,
-      commits,
-      node_refs: [String(id)],
-      node_revisions: { [id]: expectedRevision },
-      selection: {
-        paths: node.artifacts.map((a) => a.path),
-        ...(theorems.length === 1 && theorems[0] !== undefined
-          ? { theorem: theorems[0] }
-          : {}),
-      },
-    });
+    return nodes.nodeSubmit(
+      this.nodeContext(),
+      id,
+      expectedRevision,
+      requestKey,
+      configRevision,
+    );
+  }
+
+  private nodeContext(): nodes.NodeContext {
+    return {
+      db: this.db,
+      persona: () => this.persona,
+      sessionId: () => this.sessionId,
+      identityId: this.identityId,
+      provider: this.automaticIdentity?.provider ?? null,
+      model: this.automaticIdentity?.model ?? null,
+      nodeTransaction: (fn) => this.nodeTransaction(fn),
+      touch: () => this.touch(),
+      send: (body, kind) => this.send(body, kind),
+      claim: (path) => this.claim(path),
+      cardContext: () => this.cardContext(),
+      reviewContext: () => this.reviewContext(),
+      reviewOpen: (target, body, opts) => this.reviewOpen(target, body, opts),
+      reviewResolve: (id, resolution) => this.reviewResolve(id, resolution),
+      integrationGet: () => this.integrationGet(),
+      integrationAttempt: (id) => this.integrationAttempt(id),
+      integrationSubmit: (input) => this.integrationSubmit(input),
+    };
   }
 
   /** Durable authoritative state, available to every identity without touching presence. */
   stewardStatus() {
-    return this.nodeTransaction(() => {
-      const configuration = this.integrationGet();
-      const observedMs = Date.now();
-      const nodes = this.nodeList().map((node) =>
-        this.nodeGetSnapshot(node.id),
-      );
-      const attempts = (
-        this.db
-          .prepare(
-            "SELECT id FROM integration_attempts ORDER BY created_ts, id",
-          )
-          .all() as { id: string }[]
-      ).map(({ id }) => this.integrationAttempt(id));
-      const claims = (
-        this.db
-          .prepare("SELECT * FROM claims ORDER BY id")
-          .all() as unknown as {
-          id: number;
-          path: string;
-          persona: string;
-          created_ts: string;
-        }[]
-      ).map((claim, _, all) => ({
-        ...claim,
-        stale_advisory: observedMs - Date.parse(claim.created_ts) >= 86400000,
-        conflicting_claim_ids: all
-          .filter(
-            (other) =>
-              other.id !== claim.id &&
-              other.persona !== claim.persona &&
-              (other.path === claim.path ||
-                other.path.startsWith(claim.path.replace(/\/$/, "") + "/") ||
-                claim.path.startsWith(other.path.replace(/\/$/, "") + "/")),
-          )
-          .map((other) => other.id),
-      }));
-      return {
-        configuration,
-        steward: configuration.config?.steward ?? null,
-        nodes,
-        attempts,
-        pending_attempt_ids: attempts
-          .filter((a) => a.status === "pending")
-          .map((a) => a.id),
-        failed_attempt_ids: attempts
-          .filter((a) => a.status === "failed")
-          .map((a) => a.id),
-        unbanked_declared_node_ids: nodes
-          .filter((n) => !n.banked && n.artifacts.length > 0)
-          .map((n) => n.id),
-        outline: this.outlineStatus(),
-        claims,
-        claim_policy:
-          "advisory only; claims older than 24 hours may still be intentional" as const,
-        local_work_visibility: "unobserved" as const,
-        reminders: this.db
-          .prepare("SELECT * FROM steward_reminders ORDER BY condition_key")
-          .all(),
-        reminder_policy: {
-          cadence_ms: 86400000,
-          max_per_condition_revision: 3,
-          max_per_tick: 5,
-        },
-      };
-    });
+    return steward.stewardStatus(this.stewardContext());
   }
 
   /** One explicitly invoked pass. No scheduler, automatic banking or science approval. */
   stewardTick() {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const status = this.stewardStatus();
-      if (!status.steward || status.steward !== this.persona)
-        throw new Error(
-          "steward: tick requires the configured steward identity",
-        );
-      const now = Date.now();
-      const conditions: {
-        condition: string;
-        object_id: string;
-        revision: string;
-        body: string;
-      }[] = [];
-      const add = (
-        condition: string,
-        object: string | number,
-        revision: string | number,
-        body: string,
-      ) =>
-        conditions.push({
-          condition,
-          object_id: String(object),
-          revision: `${status.configuration.revision}:${revision}`,
-          body,
-        });
-      for (const attempt of status.attempts) {
-        if (attempt.status !== "verified")
-          add(
-            `integration_${attempt.status}`,
-            attempt.id,
-            attempt.revision,
-            attempt.config_revision === status.configuration.revision
-              ? `@${attempt.submitted_by} integration ${attempt.id} is ${attempt.status}; inspect its durable evidence and resume this attempt with squad bank ${attempt.id}. Chat acknowledgment does not change integration state.`
-              : `@${attempt.submitted_by} integration ${attempt.id} belongs to retired configuration ${attempt.config_revision} and is ${attempt.status}. Preserve its evidence; inspect current configuration and explicitly submit still-needed work under the selected target. This old attempt cannot bank under the current configuration.`,
-          );
-      }
-      for (const node of status.nodes) {
-        if (
-          !node.banked &&
-          node.artifacts.length &&
-          !node.integrations.some(
-            (a) =>
-              a.current && a.current_configuration && a.status !== "verified",
-          )
-        )
-          add(
-            "unbanked_declared_work",
-            node.id,
-            node.revision ?? 0,
-            `Node ${node.id} revision ${node.revision} has declared unbanked artifacts. Use squad node submit ${node.id} ${node.revision} <request-key> ${status.configuration.revision}, then bank the returned attempt. Local work outside durable declarations is unobserved.`,
-          );
-        const open = node.review_requests.filter(
-          (r) =>
-            r.revision === node.revision &&
-            ["pending", "claimed"].includes(String(r.status)) &&
-            (r.expires_ts === null || Date.parse(String(r.expires_ts)) > now),
-        );
-        for (const request of open)
-          add(
-            "pending_review",
-            request.request_id as number,
-            node.revision ?? 0,
-            `@${request.target} review request ${request.request_id} for node ${node.id} revision ${node.revision} is ${request.status}. Inspect node history and inspect any recorded review request_key before resuming the existing request; an acknowledgment is not an independent review.`,
-          );
-        if (
-          node.review_status === "unreviewed" &&
-          !open.length &&
-          (node.banked || node.artifacts.length)
-        )
-          add(
-            "missing_review",
-            node.id,
-            node.revision ?? 0,
-            `Node ${node.id} revision ${node.revision} needs independent review. Use squad node claim ${node.id} ${node.revision} <independent-reviewer>; banking does not approve science.`,
-          );
-      }
-      if (!status.outline.fresh)
-        add(
-          "stale_outline",
-          status.outline.path,
-          status.outline.version,
-          "Shared outline differs from the latest recorded verified publication. Inspect squad outline status, resume a pending publication with its existing request key, or explicitly publish a new snapshot. Remote visibility is unobserved.",
-        );
-      for (const claim of status.claims)
-        if (claim.stale_advisory || claim.conflicting_claim_ids.length)
-          add(
-            "claim_hygiene",
-            claim.id,
-            claim.created_ts,
-            `@${claim.persona} claim ${claim.id} (${claim.path}) needs an advisory check: ${claim.stale_advisory ? "older than 24 hours" : "overlapping peer claim"}. Confirm ownership; only explicitly release claims that should end. No claim was removed.`,
-          );
-      const sent: { condition_key: string; message_id: number }[] = [];
-      for (const condition of conditions) {
-        if (sent.length >= status.reminder_policy.max_per_tick) break;
-        const key = JSON.stringify([
-          condition.condition,
-          condition.object_id,
-          condition.revision,
-        ]);
-        const prior = this.db
-          .prepare(
-            "SELECT sends, last_sent_ms FROM steward_reminders WHERE condition_key=?",
-          )
-          .get(key) as { sends: number; last_sent_ms: number } | undefined;
-        if (
-          prior &&
-          (prior.sends >= status.reminder_policy.max_per_condition_revision ||
-            now - prior.last_sent_ms < status.reminder_policy.cadence_ms)
-        )
-          continue;
-        // Every message row carries its posting session (#135). A tick from a
-        // fresh process has not opened one yet; open it here, inside the
-        // transaction, only once a reminder is actually going out.
+    return steward.stewardTick(this.stewardContext());
+  }
+
+  private stewardContext(): steward.StewardContext {
+    return {
+      db: this.db,
+      persona: this.persona,
+      nodeTransaction: (fn) => this.nodeTransaction(fn),
+      integrationGet: () => this.integrationGet(),
+      nodeSnapshots: () => this.nodeSnapshots(),
+      integrationAttempt: (id) => this.integrationAttempt(id),
+      outlineStatusFrom: (snapshot, configuration) =>
+        this.outlineStatusFrom(snapshot, configuration),
+      ensureSession: () => {
         if (!this._sessionId) this.touch();
-        const message = this.db
-          .prepare(
-            "INSERT INTO messages(sender, kind, body, ts, session_id) VALUES (?, 'chat', ?, ?, ?)",
-          )
-          .run(this.persona, condition.body, new Date(now).toISOString(), this._sessionId);
-        const message_id = Number(message.lastInsertRowid);
-        this.db
-          .prepare(
-            `INSERT INTO steward_reminders(condition_key, condition, object_id, revision, sends, last_sent_ms, message_id, actor)
-          VALUES (?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(condition_key) DO UPDATE SET sends=sends+1, last_sent_ms=excluded.last_sent_ms, message_id=excluded.message_id, actor=excluded.actor`,
-          )
-          .run(
-            key,
-            condition.condition,
-            condition.object_id,
-            condition.revision,
-            now,
-            message_id,
-            this.persona,
-          );
-        sent.push({ condition_key: key, message_id });
-      }
-      const result = { sent, status: this.stewardStatus() };
-      this.db.exec("COMMIT");
-      if (sent.length) this.messageInserted();
-      return result;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+        return this._sessionId!;
+      },
+      messageInserted: () => this.messageInserted(),
+    };
   }
 
   /**
@@ -1704,32 +797,36 @@ export class Squad {
 
   outlineRender() {
     return this.nodeTransaction(() =>
-      renderOutline(
-        this.integrationGet(),
-        this.nodeList().map((n) => this.nodeGetSnapshot(n.id)),
-      ),
+      renderOutline(this.integrationGet(), this.nodeSnapshots()),
     );
   }
   outlineStatus(path = "SQUAD_OUTLINE.md") {
     validateOutlinePath(path);
-    return this.nodeTransaction(() => {
-      const snapshot = this.outlineRender();
-      const publications = outlinePublications(this.db, this.persona, path);
-      const latest = [...publications]
-        .reverse()
-        .find(
-          (p) =>
-            p.attempt.status === "verified" &&
-            p.config_revision === this.integrationGet().revision,
-        );
-      return {
-        path,
-        version: snapshot.version,
-        fresh: latest?.version === snapshot.version,
-        remote_visibility: "unobserved" as const,
-        publications,
-      };
-    });
+    return this.nodeTransaction(() =>
+      this.outlineStatusFrom(this.outlineRender(), this.integrationGet(), path),
+    );
+  }
+  /** Freshness of an already-rendered outline against a configuration already read in the same transaction. */
+  private outlineStatusFrom(
+    snapshot: ReturnType<typeof renderOutline>,
+    configuration: IntegrationState,
+    path = "SQUAD_OUTLINE.md",
+  ) {
+    const publications = outlinePublications(this.db, this.persona, path);
+    const latest = [...publications]
+      .reverse()
+      .find(
+        (p) =>
+          p.attempt.status === "verified" &&
+          p.config_revision === configuration.revision,
+      );
+    return {
+      path,
+      version: snapshot.version,
+      fresh: latest?.version === snapshot.version,
+      remote_visibility: "unobserved" as const,
+      publications,
+    };
   }
   async outlinePublish(options: OutlinePublishOptions) {
     return publishOutline(
@@ -2245,137 +1342,43 @@ export class Squad {
 
   goals(includeDone = false): Goal[] {
     this.touch();
-    const sql = includeDone
-      ? "SELECT * FROM goals ORDER BY id ASC"
-      : "SELECT * FROM goals WHERE status = 'open' ORDER BY id ASC";
-    return this.db.prepare(sql).all() as unknown as Goal[];
+    return board.goals(this.boardContext(), includeDone);
   }
 
-  /** Adds a goal and announces it in chat as a system message. */
+  /** Adds a goal and announces it in chat as a system message; see `board.goalAdd`. */
   goalAdd(body: string): Goal {
     this.touch();
-    const ts = now();
-    const { lastInsertRowid } = this.db
-      .prepare("INSERT INTO goals (body, created_by, created_ts) VALUES (?, ?, ?)")
-      .run(body, this.persona, ts);
-    const id = Number(lastInsertRowid);
-    this.send(`${this.persona} added goal #${id}: ${body}`, "system");
-    return {
-      id,
-      body,
-      status: "open",
-      created_by: this.persona,
-      created_ts: ts,
-      done_by: null,
-      done_ts: null,
-    };
+    return board.goalAdd(this.boardContext(), body);
   }
 
-  /** Marks a goal done and announces it in chat as a system message. */
+  /** Marks a goal done and announces it in chat as a system message; see `board.goalDone`. */
   goalDone(id: number): Goal {
     this.touch();
-    const goal = this.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-      | unknown
-      | undefined;
-    if (!goal) throw new Error(`no goal with id ${id}`);
-    if ((goal as Goal).status === "done") return goal as Goal;
-    const ts = now();
-    this.db
-      .prepare("UPDATE goals SET status = 'done', done_by = ?, done_ts = ? WHERE id = ?")
-      .run(this.persona, ts, id);
-    this.send(`${this.persona} marked goal #${id} done: ${(goal as Goal).body}`, "system");
-    return { ...(goal as Goal), status: "done", done_by: this.persona, done_ts: ts };
+    return board.goalDone(this.boardContext(), id);
   }
 
-  /** Reopens a done goal (undoes goalDone) and announces it in chat as a system message. */
+  /** Reopens a done goal and announces it in chat as a system message; see `board.goalReopen`. */
   goalReopen(id: number): Goal {
     this.touch();
-    const goal = this.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-      | unknown
-      | undefined;
-    if (!goal) throw new Error(`no goal with id ${id}`);
-    if ((goal as Goal).status === "open") return goal as Goal;
-    this.db
-      .prepare("UPDATE goals SET status = 'open', done_by = NULL, done_ts = NULL WHERE id = ?")
-      .run(id);
-    this.send(`${this.persona} reopened goal #${id}: ${(goal as Goal).body}`, "system");
-    return { ...(goal as Goal), status: "open", done_by: null, done_ts: null };
+    return board.goalReopen(this.boardContext(), id);
   }
 
-  /**
-   * Current advisory claims, oldest first, each annotated with its holder's
-   * presence. Staleness comes from the holder's *lease* — the same signal
-   * members() reports — so a claim and its holder can never disagree about
-   * whether they are stale.
-   */
+  /** Current advisory claims, each annotated with its holder's presence; see `board.claims`. */
   claims(): ClaimView[] {
     this.touch();
-    const rows = this.db
-      .prepare(
-        `SELECT c.id, c.path, c.persona, c.created_ts,
-                (SELECT MAX(s.last_seen) FROM sessions s
-                  WHERE s.persona = c.persona AND s.left_ts IS NULL) AS last_seen,
-                (SELECT MAX(s.lease_expires_at) FROM sessions s
-                  WHERE s.persona = c.persona AND s.left_ts IS NULL) AS lease_expires_at
-           FROM claims c
-          ORDER BY c.id ASC`,
-      )
-      .all() as unknown as Array<
-      Claim & { last_seen: string | null; lease_expires_at: string | null }
-    >;
-    const nowMs = Date.now();
-    return rows.map(({ lease_expires_at, ...r }) => {
-      // No live session means the holder left or never came back — stale.
-      const holder_state = presenceState(r.last_seen, lease_expires_at, nowMs);
-      return { ...r, holder_state, stale: holder_state === "stale" };
-    });
+    return board.claims(this.boardContext());
   }
 
-  /**
-   * Stake an advisory claim on a path and announce it in chat as a system
-   * message. Idempotent for your own claim. Claiming a path a teammate already
-   * holds is allowed — this is visibility, not a lock — but the announcement
-   * names the existing holders so the conflict is impossible to miss.
-   */
+  /** Stakes an advisory claim on a path and announces it in chat; see `board.claim`. */
   claim(path: string): Claim {
     this.touch();
-    const existing = this.db
-      .prepare("SELECT * FROM claims WHERE path = ? ORDER BY id ASC")
-      .all(path) as unknown as Claim[];
-    const mine = existing.find((c) => c.persona === this.persona);
-    if (mine) return mine;
-    const ts = now();
-    const { lastInsertRowid } = this.db
-      .prepare("INSERT INTO claims (path, persona, created_ts) VALUES (?, ?, ?)")
-      .run(path, this.persona, ts);
-    const others = existing.map((c) => c.persona);
-    const note = others.length
-      ? ` — already claimed by ${others.join(", ")}; claims are advisory, coordinate in chat`
-      : "";
-    this.send(`${this.persona} claimed ${path}${note}`, "system");
-    return { id: Number(lastInsertRowid), path, persona: this.persona, created_ts: ts };
+    return board.claim(this.boardContext(), path);
   }
 
-  /**
-   * Drop claims on a path and announce it. Releases your own claim; if you hold
-   * none, releases the peers' claims on that path (the explicit takeover path
-   * for a stale claim left by a departed teammate). A no-op returning [] when
-   * nothing is claimed on that path.
-   */
+  /** Drops claims on a path and announces it in chat as a system message; see `board.release`. */
   release(path: string): Claim[] {
     this.touch();
-    const rows = this.db
-      .prepare("SELECT * FROM claims WHERE path = ? ORDER BY id ASC")
-      .all(path) as unknown as Claim[];
-    if (rows.length === 0) return [];
-    const mine = rows.filter((c) => c.persona === this.persona);
-    const released = mine.length > 0 ? mine : rows;
-    const del = this.db.prepare("DELETE FROM claims WHERE id = ?");
-    for (const c of released) del.run(c.id);
-    const owners = [...new Set(released.map((c) => c.persona))].filter((p) => p !== this.persona);
-    const note = owners.length ? ` (held by ${owners.join(", ")})` : "";
-    this.send(`${this.persona} released ${path}${note}`, "system");
-    return released;
+    return board.release(this.boardContext(), path);
   }
 
   /**
@@ -2783,363 +1786,74 @@ export class Squad {
 
   /**
    * Create a Science Card in the QUESTION phase and announce it in chat as a
-   * system message.
+   * system message; see `cards.cardCreate`.
    */
   cardCreate(fields: CardCreateFields): Card {
     return this.nodeTransaction(() => {
-      const result = this.cardCreateRaw(fields);
+      this.touch();
+      const result = cards.cardCreate(this.cardContext(), fields);
       recordNodeRevision(this.db, result.id, this.persona, this.sessionId, "created");
       return result;
     });
   }
 
-  private cardCreateRaw(fields: CardCreateFields): Card {
-    this.touch();
-    if (!fields.title?.trim()) throw new Error("card title is required");
-    if (!fields.question?.trim()) throw new Error("card question is required");
-    const claimKind: ClaimKind = fields.claim_kind ?? "empirical";
-    if (claimKind !== "empirical" && claimKind !== "formal") {
-      throw new Error(`invalid claim_kind "${claimKind}" (must be "empirical" or "formal")`);
-    }
-    const ts = now();
-    const row: CardRow = {
-      id: 0,
-      title: fields.title,
-      question: fields.question,
-      phase: "QUESTION",
-      claim_kind: claimKind,
-      origin_method: fields.origin_method ?? null,
-      origin_contributors: JSON.stringify(fields.origin_contributors ?? []),
-      changed_assumptions: JSON.stringify(fields.changed_assumptions ?? []),
-      proposed_mechanism: fields.proposed_mechanism ?? null,
-      math_model: fields.math_model ?? null,
-      standard_prediction: fields.standard_prediction ?? null,
-      discriminating_prediction: fields.discriminating_prediction ?? null,
-      decisive_falsifier: fields.decisive_falsifier ?? null,
-      cheapest_test: fields.cheapest_test ?? null,
-      prior_art_status: fields.prior_art_status ?? null,
-      confidence: fields.confidence ?? null,
-      novelty: fields.novelty ?? null,
-      attempts: JSON.stringify(fields.attempts ?? []),
-      attacks: JSON.stringify(fields.attacks ?? []),
-      insights: JSON.stringify(fields.insights ?? []),
-      post_mortems: JSON.stringify(fields.post_mortems ?? []),
-      created_by: this.persona,
-      created_ts: ts,
-      updated_ts: ts,
-    };
-    const { lastInsertRowid } = this.db
-      .prepare(
-        `INSERT INTO science_cards (
-           title, question, phase, claim_kind, origin_method, origin_contributors,
-           changed_assumptions, proposed_mechanism, math_model, standard_prediction,
-           discriminating_prediction, decisive_falsifier, cheapest_test, prior_art_status,
-           confidence, novelty, attempts, attacks, insights, post_mortems,
-           created_by, created_ts, updated_ts
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.title,
-        row.question,
-        row.phase,
-        row.claim_kind,
-        row.origin_method,
-        row.origin_contributors,
-        row.changed_assumptions,
-        row.proposed_mechanism,
-        row.math_model,
-        row.standard_prediction,
-        row.discriminating_prediction,
-        row.decisive_falsifier,
-        row.cheapest_test,
-        row.prior_art_status,
-        row.confidence,
-        row.novelty,
-        row.attempts,
-        row.attacks,
-        row.insights,
-        row.post_mortems,
-        row.created_by,
-        row.created_ts,
-        row.updated_ts,
-      );
-    row.id = Number(lastInsertRowid);
-    this.send(`${this.persona} opened science card #${row.id}: ${row.title}`, "system");
-    return rowToCard(row);
-  }
-
   /**
-   * Edit a card's fields set at creation time (title, confidence, novelty,
-   * prior-art status, etc.) and announce the change in chat as a system
-   * message. Never touches `phase` or history — moving phase is exclusively
-   * `cardTransition`'s job (it validates the transition graph and records
-   * `science_card_transitions`), and evidence is exclusively
-   * `cardEvidenceAdd`'s job — so neither `phase` nor evidence/transition
-   * history are among `CARD_UPDATE_FIELDS` and passing them here has no
-   * effect. Only fields actually present in `fields` change; omitted fields
-   * keep their current value. Requires at least one recognized field.
+   * Edit a card's fields set at creation time; see `cards.cardUpdate`. Never
+   * touches `phase` or history.
    */
   cardUpdate(id: number, fields: CardUpdateFields): Card {
     return this.nodeTransaction(() => {
-      const result = this.cardUpdateRaw(id, fields);
+      this.touch();
+      const result = cards.cardUpdate(this.cardContext(), id, fields);
       recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
       return result;
     });
   }
 
-  private cardUpdateRaw(id: number, fields: CardUpdateFields): Card {
-    this.touch();
-    const row = this.db.prepare("SELECT * FROM science_cards WHERE id = ?").get(id) as
-      | CardRow
-      | undefined;
-    if (!row) throw new Error(`no science card with id ${id}`);
-
-    const changedKeys = (Object.keys(fields) as (keyof CardUpdateFields)[]).filter(
-      (k) => fields[k] !== undefined && (CARD_UPDATE_FIELDS as readonly string[]).includes(k),
-    );
-    if (changedKeys.length === 0) {
-      throw new Error(
-        `card update requires at least one field to change (allowed: ${CARD_UPDATE_FIELDS.join(", ")})`,
-      );
-    }
-    if (fields.title !== undefined && !fields.title.trim()) {
-      throw new Error("card title cannot be empty");
-    }
-    if (fields.question !== undefined && !fields.question.trim()) {
-      throw new Error("card question cannot be empty");
-    }
-    if (
-      fields.claim_kind !== undefined &&
-      fields.claim_kind !== "empirical" &&
-      fields.claim_kind !== "formal"
-    ) {
-      throw new Error(`invalid claim_kind "${fields.claim_kind}" (must be "empirical" or "formal")`);
-    }
-
-    const ts = now();
-    const merged: CardRow = {
-      ...row,
-      title: fields.title ?? row.title,
-      question: fields.question ?? row.question,
-      claim_kind: fields.claim_kind ?? row.claim_kind,
-      origin_method: fields.origin_method !== undefined ? fields.origin_method : row.origin_method,
-      origin_contributors:
-        fields.origin_contributors !== undefined
-          ? JSON.stringify(fields.origin_contributors)
-          : row.origin_contributors,
-      changed_assumptions:
-        fields.changed_assumptions !== undefined
-          ? JSON.stringify(fields.changed_assumptions)
-          : row.changed_assumptions,
-      proposed_mechanism:
-        fields.proposed_mechanism !== undefined ? fields.proposed_mechanism : row.proposed_mechanism,
-      math_model: fields.math_model !== undefined ? fields.math_model : row.math_model,
-      standard_prediction:
-        fields.standard_prediction !== undefined ? fields.standard_prediction : row.standard_prediction,
-      discriminating_prediction:
-        fields.discriminating_prediction !== undefined
-          ? fields.discriminating_prediction
-          : row.discriminating_prediction,
-      decisive_falsifier:
-        fields.decisive_falsifier !== undefined ? fields.decisive_falsifier : row.decisive_falsifier,
-      cheapest_test: fields.cheapest_test !== undefined ? fields.cheapest_test : row.cheapest_test,
-      prior_art_status:
-        fields.prior_art_status !== undefined ? fields.prior_art_status : row.prior_art_status,
-      confidence: fields.confidence !== undefined ? fields.confidence : row.confidence,
-      novelty: fields.novelty !== undefined ? fields.novelty : row.novelty,
-      attempts: fields.attempts !== undefined ? JSON.stringify(fields.attempts) : row.attempts,
-      attacks: fields.attacks !== undefined ? JSON.stringify(fields.attacks) : row.attacks,
-      insights: fields.insights !== undefined ? JSON.stringify(fields.insights) : row.insights,
-      post_mortems:
-        fields.post_mortems !== undefined ? JSON.stringify(fields.post_mortems) : row.post_mortems,
-      updated_ts: ts,
-    };
-
-    this.db
-      .prepare(
-        `UPDATE science_cards SET
-           title = ?, question = ?, claim_kind = ?, origin_method = ?, origin_contributors = ?,
-           changed_assumptions = ?, proposed_mechanism = ?, math_model = ?, standard_prediction = ?,
-           discriminating_prediction = ?, decisive_falsifier = ?, cheapest_test = ?, prior_art_status = ?,
-           confidence = ?, novelty = ?, attempts = ?, attacks = ?, insights = ?, post_mortems = ?,
-           updated_ts = ?
-         WHERE id = ?`,
-      )
-      .run(
-        merged.title,
-        merged.question,
-        merged.claim_kind,
-        merged.origin_method,
-        merged.origin_contributors,
-        merged.changed_assumptions,
-        merged.proposed_mechanism,
-        merged.math_model,
-        merged.standard_prediction,
-        merged.discriminating_prediction,
-        merged.decisive_falsifier,
-        merged.cheapest_test,
-        merged.prior_art_status,
-        merged.confidence,
-        merged.novelty,
-        merged.attempts,
-        merged.attacks,
-        merged.insights,
-        merged.post_mortems,
-        merged.updated_ts,
-        id,
-      );
-
-    this.send(`${this.persona} updated card #${id}: ${changedKeys.join(", ")}`, "system");
-    return rowToCard(merged);
-  }
-
   /**
-   * Lists Science Cards. Unlike `goals()` (which hides done goals by
-   * default), `cardList` returns cards in **every** phase by default —
-   * FALSIFIED/ABANDONED/INCONCLUSIVE cards are never silently hidden, since
-   * negative outcomes must stay queryable. Pass `phase`/`phases` to narrow
-   * the listing to specific phase(s).
+   * Lists Science Cards in every phase unless narrowed by `phase`/`phases`;
+   * see `cards.cardList`.
    */
   cardList(opts: { phase?: CardPhase; phases?: CardPhase[] } = {}): Card[] {
     this.touch();
-    const phases = opts.phase ? [opts.phase] : opts.phases;
-    const rows =
-      phases && phases.length > 0
-        ? (this.db
-            .prepare(
-              `SELECT * FROM science_cards WHERE phase IN (${phases.map(() => "?").join(",")}) ORDER BY id ASC`,
-            )
-            .all(...phases) as unknown as CardRow[])
-        : (this.db.prepare("SELECT * FROM science_cards ORDER BY id ASC").all() as unknown as CardRow[]);
-    return rows.map(rowToCard);
+    return cards.cardList(this.cardContext(), opts);
   }
 
   /** Full card detail: the card plus its complete evidence and transition history. */
   cardGet(id: number): CardDetail {
     this.touch();
-    const row = this.db.prepare("SELECT * FROM science_cards WHERE id = ?").get(id) as
-      | CardRow
-      | undefined;
-    if (!row) throw new Error(`no science card with id ${id}`);
-    const evidence = this.db
-      .prepare("SELECT * FROM science_card_evidence WHERE card_id = ? ORDER BY id ASC")
-      .all(id) as unknown as CardEvidence[];
-    const transitions = this.db
-      .prepare("SELECT * FROM science_card_transitions WHERE card_id = ? ORDER BY id ASC")
-      .all(id) as unknown as CardTransition[];
-    return { ...rowToCard(row), evidence, transitions };
+    return cards.cardGet(this.cardContext(), id);
   }
 
   /**
-   * Moves a card to `toPhase`, validating against the explicit allowed-
-   * transition graph (TRANSITIONS) and rejecting illegal transitions (e.g.
-   * QUESTION -> SUPPORTED) with a clear error — nothing is written to
-   * `science_card_transitions` for a rejected attempt. An `empirical`-claim
-   * card additionally requires at least one `experiment`/`observation`
-   * evidence item before it can reach SUPPORTED — a `derivation`/
-   * `formal-check`/`simulation`/`literature` item alone is never enough,
-   * keeping "evidence verified" distinct from "card SUPPORTED". Legal
-   * transitions are announced in chat as a system message.
+   * Moves a card to `toPhase`, validating the transition graph and the
+   * SUPPORTED evidence gate; see `cards.cardTransition`.
    */
   cardTransition(id: number, toPhase: CardPhase, note?: string): Card {
     return this.nodeTransaction(() => {
-      const result = this.cardTransitionRaw(id, toPhase, note);
+      this.touch();
+      const result = cards.cardTransition(this.cardContext(), id, toPhase, note);
       recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
       return result;
     });
   }
 
-  private cardTransitionRaw(id: number, toPhase: CardPhase, note?: string): Card {
-    this.touch();
-    const row = this.db.prepare("SELECT * FROM science_cards WHERE id = ?").get(id) as
-      | CardRow
-      | undefined;
-    if (!row) throw new Error(`no science card with id ${id}`);
-    const fromPhase = row.phase as CardPhase;
-    const allowed = TRANSITIONS[fromPhase] ?? [];
-    if (!allowed.includes(toPhase)) {
-      throw new Error(
-        `illegal science card transition ${fromPhase} -> ${toPhase} for card ${id} ` +
-          `(allowed from ${fromPhase}: ${allowed.length ? allowed.join(", ") : "none — terminal phase"})`,
-      );
-    }
-    if (toPhase === "SUPPORTED" && row.claim_kind === "empirical") {
-      const evidenceRows = this.db
-        .prepare("SELECT type FROM science_card_evidence WHERE card_id = ?")
-        .all(id) as unknown as { type: string }[];
-      const hasEmpiricalEvidence = evidenceRows.some((e) =>
-        (EMPIRICAL_EVIDENCE_TYPES as readonly string[]).includes(e.type),
-      );
-      if (!hasEmpiricalEvidence) {
-        throw new Error(
-          `card ${id} declares an empirical claim and needs at least one experiment or ` +
-            `observation evidence item before it can be marked SUPPORTED ` +
-            `(derivation/formal-check/simulation/literature evidence alone is not sufficient)`,
-        );
-      }
-    }
-    const ts = now();
-    this.db
-      .prepare("UPDATE science_cards SET phase = ?, updated_ts = ? WHERE id = ?")
-      .run(toPhase, ts, id);
-    this.db
-      .prepare(
-        "INSERT INTO science_card_transitions (card_id, from_phase, to_phase, persona, ts, note) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(id, fromPhase, toPhase, this.persona, ts, note ?? null);
-    this.send(
-      `${this.persona} moved card #${id} ${fromPhase} -> ${toPhase}${note ? `: ${note}` : ""}`,
-      "system",
-    );
-    row.phase = toPhase;
-    row.updated_ts = ts;
-    return rowToCard(row);
-  }
-
-  /**
-   * Adds an evidence item to a card and announces it in chat as a system
-   * message. Requires a `type` from the fixed enum and non-empty
-   * `provenance`; rejects otherwise.
-   */
+  /** Adds an evidence item to a card; see `cards.cardEvidenceAdd`. */
   cardEvidenceAdd(cardId: number, type: EvidenceType, provenance: string, body?: string | null): CardEvidence {
     return this.nodeTransaction(() => {
-      const result = this.cardEvidenceAddRaw(cardId, type, provenance, body);
+      this.touch();
+      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body);
       recordNodeRevision(this.db, cardId, this.persona, this.sessionId, "edited");
       return result;
     });
   }
 
-  private cardEvidenceAddRaw(
-    cardId: number,
-    type: EvidenceType,
-    provenance: string,
-    body?: string | null,
-  ): CardEvidence {
-    this.touch();
-    if (!EVIDENCE_TYPES.includes(type)) {
-      throw new Error(`invalid evidence type "${type}" (must be one of ${EVIDENCE_TYPES.join(", ")})`);
-    }
-    if (!provenance?.trim()) {
-      throw new Error("evidence provenance is required");
-    }
-    const card = this.db.prepare("SELECT id FROM science_cards WHERE id = ?").get(cardId);
-    if (!card) throw new Error(`no science card with id ${cardId}`);
-    const ts = now();
-    const { lastInsertRowid } = this.db
-      .prepare(
-        "INSERT INTO science_card_evidence (card_id, type, provenance, body, persona, ts) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(cardId, type, provenance, body ?? null, this.persona, ts);
-    this.send(`${this.persona} added ${type} evidence to card #${cardId}: ${provenance}`, "system");
-    return {
-      id: Number(lastInsertRowid),
-      card_id: cardId,
-      type,
-      provenance,
-      body: body ?? null,
-      persona: this.persona,
-      ts,
-    };
+  private cardContext(): cards.CardContext {
+    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
+  }
+
+  private boardContext(): board.BoardContext {
+    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
   }
 
   /**
@@ -3280,159 +1994,35 @@ export class Squad {
     }
   }
 
-  private rowToDivergenceRound(row: {
-    id: number;
-    card_id: number | null;
-    topic: string;
-    opened_by: string;
-    opened_ts: string;
-    expected_participants: string | null;
-    status: string;
-    closed_by: string | null;
-    closed_ts: string | null;
-  }): DivergenceRound {
-    return {
-      id: row.id,
-      card_id: row.card_id,
-      topic: row.topic,
-      opened_by: row.opened_by,
-      opened_ts: row.opened_ts,
-      expected_participants: row.expected_participants ? JSON.parse(row.expected_participants) : null,
-      status: row.status === "closed" ? "closed" : "open",
-      closed_by: row.closed_by,
-      closed_ts: row.closed_ts,
-    };
-  }
-
-  private getDivergenceRound(roundId: number): DivergenceRound {
-    const row = this.db.prepare("SELECT * FROM divergence_rounds WHERE id = ?").get(roundId) as
-      | unknown
-      | undefined;
-    if (!row) throw new Error(`no divergence round with id ${roundId}`);
-    return this.rowToDivergenceRound(row as Parameters<typeof this.rowToDivergenceRound>[0]);
-  }
-
-  /**
-   * Open a divergence round and announce it to chat — the announcement
-   * carries only the topic, never a future submission body.
-   */
+  /** Open a divergence round; see `diverge.divergeOpen`. */
   divergeOpen(
     topic: string,
     opts: { cardId?: number; expectedParticipants?: string[] } = {},
   ): DivergenceRound {
     this.touch();
-    const ts = now();
-    const expected = opts.expectedParticipants ?? null;
-    const { lastInsertRowid } = this.db
-      .prepare(
-        `INSERT INTO divergence_rounds (card_id, topic, opened_by, opened_ts, expected_participants, status)
-         VALUES (?, ?, ?, ?, ?, 'open')`,
-      )
-      .run(opts.cardId ?? null, topic, this.persona, ts, expected ? JSON.stringify(expected) : null);
-    const id = Number(lastInsertRowid);
-    this.send(`${this.persona} opened divergence round #${id}: ${topic}`, "system");
-    return {
-      id,
-      card_id: opts.cardId ?? null,
-      topic,
-      opened_by: this.persona,
-      opened_ts: ts,
-      expected_participants: expected,
-      status: "open",
-      closed_by: null,
-      closed_ts: null,
-    };
+    return diverge.divergeOpen(this.divergeContext(), topic, opts);
   }
 
-  /**
-   * Record this persona's independent submission to an open round.
-   * Resubmission overwrites (idempotent per persona, no duplicate rows). The
-   * return value never includes another persona's submission.
-   */
+  /** Record this persona's independent submission; see `diverge.divergeSubmit`. */
   divergeSubmit(roundId: number, body: string): DivergenceSubmission {
     this.touch();
-    const round = this.getDivergenceRound(roundId);
-    if (round.status === "closed") {
-      throw new Error(`divergence round #${roundId} is already closed`);
-    }
-    const ts = now();
-    this.db
-      .prepare(
-        `INSERT INTO divergence_submissions (round_id, persona, body, submitted_ts) VALUES (?, ?, ?, ?)
-         ON CONFLICT(round_id, persona) DO UPDATE SET body = excluded.body, submitted_ts = excluded.submitted_ts`,
-      )
-      .run(roundId, this.persona, body, ts);
-    const mine = this.db
-      .prepare("SELECT * FROM divergence_submissions WHERE round_id = ? AND persona = ?")
-      .get(roundId, this.persona) as unknown as DivergenceSubmission;
-
-    // Auto-close once every expected participant has submitted. Only reads
-    // *who* has submitted (personas), never a submission body.
-    if (round.expected_participants && round.expected_participants.length > 0) {
-      const rows = this.db
-        .prepare("SELECT DISTINCT persona FROM divergence_submissions WHERE round_id = ?")
-        .all(roundId) as unknown as Array<{ persona: string }>;
-      const submitted = new Set(rows.map((r) => r.persona));
-      const allIn = round.expected_participants.every((p) => submitted.has(p));
-      if (allIn) this.closeDivergenceRound(round, this.persona, true);
-    }
-
-    return mine;
+    return diverge.divergeSubmit(this.divergeContext(), roundId, body);
   }
 
-  /**
-   * The caller's view of a round: while open, who has submitted (not what)
-   * plus the caller's own submission if made; while closed, every
-   * submission.
-   */
+  /** The caller's view of a round; see `diverge.divergeStatus`. */
   divergeStatus(roundId: number): DivergenceStatus {
     this.touch();
-    const round = this.getDivergenceRound(roundId);
-    const rows = this.db
-      .prepare("SELECT DISTINCT persona FROM divergence_submissions WHERE round_id = ?")
-      .all(roundId) as unknown as Array<{ persona: string }>;
-    const submitted_personas = rows.map((r) => r.persona);
-    const mineRow = this.db
-      .prepare("SELECT * FROM divergence_submissions WHERE round_id = ? AND persona = ?")
-      .get(roundId, this.persona) as unknown as DivergenceSubmission | undefined;
-    const mine = mineRow ?? null;
-
-    if (round.status !== "closed") {
-      return { round, submitted_personas, mine, submissions: null };
-    }
-    const submissions = this.db
-      .prepare("SELECT * FROM divergence_submissions WHERE round_id = ? ORDER BY id ASC")
-      .all(roundId) as unknown as DivergenceSubmission[];
-    return { round, submitted_personas, mine, submissions };
+    return diverge.divergeStatus(this.divergeContext(), roundId);
   }
 
-  private closeDivergenceRound(round: DivergenceRound, closedBy: string, auto: boolean): DivergenceRound {
-    const ts = now();
-    this.db
-      .prepare("UPDATE divergence_rounds SET status = 'closed', closed_by = ?, closed_ts = ? WHERE id = ?")
-      .run(closedBy, ts, round.id);
-    const { n: count } = this.db
-      .prepare("SELECT COUNT(*) AS n FROM divergence_submissions WHERE round_id = ?")
-      .get(round.id) as { n: number };
-    const how = auto ? "auto-closed (all expected participants submitted)" : "closed";
-    this.send(
-      `${closedBy} ${how} divergence round #${round.id}: ${round.topic} ` +
-        `(${count} submission${count === 1 ? "" : "s"} revealed)`,
-      "system",
-    );
-    return { ...round, status: "closed", closed_by: closedBy, closed_ts: ts };
-  }
-
-  /**
-   * Explicitly close a round: reveals every submission and announces the
-   * reveal to chat. Idempotent — a no-op returning the current state if the
-   * round is already closed.
-   */
+  /** Explicitly close a round; see `diverge.divergeClose`. */
   divergeClose(roundId: number): DivergenceRound {
     this.touch();
-    const round = this.getDivergenceRound(roundId);
-    if (round.status === "closed") return round;
-    return this.closeDivergenceRound(round, this.persona, false);
+    return diverge.divergeClose(this.divergeContext(), roundId);
+  }
+
+  private divergeContext(): diverge.DivergeContext {
+    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
   }
 
   /** One review request with its derived expiry. */
@@ -3496,9 +2086,5 @@ export class Squad {
 
   private reviewContext(): reviews.ReviewContext {
     return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
-  }
-
-  private reviewRow(id: number): ReviewRow {
-    return reviews.reviewRow(this.reviewContext(), id);
   }
 }

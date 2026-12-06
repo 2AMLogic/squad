@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -372,4 +372,62 @@ test("DEFAULT_BACKOFF and DEFAULT_SLEEP_CAP_MS are sane (documented in README)",
   assert.equal(DEFAULT_BACKOFF.capMs, 30 * 60_000);
   assert.equal(DEFAULT_BACKOFF.jitterFraction, 0.2);
   assert.equal(DEFAULT_SLEEP_CAP_MS, 45_000);
+});
+
+test("the bash wrapper finds its persona and payload at run time, from the consumer's .mcp.json (#358)", () => {
+  const dir = freshDir();
+  const scratch = freshDir();
+  try {
+    // A copy-mode consumer: the wrapper is installed verbatim under
+    // .claude/hooks and takes both per-consumer values from the .mcp.json the
+    // installer writes — nothing is rendered into the copy.
+    const consumer = join(scratch, "consumer");
+    mkdirSync(join(consumer, ".claude/hooks"), { recursive: true });
+    const wrapper = join(consumer, ".claude/hooks/squad-reentry.sh");
+    cpSync(join(repoRoot, "hooks/squad-reentry.sh"), wrapper);
+    chmodSync(wrapper, 0o755);
+    writeFileSync(
+      join(consumer, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          squad: {
+            env: {
+              SQUAD_PERSONA: "claude-worker",
+              SQUAD_RUNTIME: join(repoRoot, "dist/index.js"),
+            },
+          },
+        },
+      }),
+    );
+    const env = { ...process.env, SQUAD_DIR: dir, CLAUDE_PROJECT_DIR: consumer };
+    // No release install to fall back to: what runs is what .mcp.json names.
+    env.HOME = join(scratch, "no-home");
+    for (const key of ["SQUAD_HOME", "SQUAD_RUNTIME", "SQUAD_PERSONA"]) delete env[key];
+    const call = () =>
+      spawnSync("bash", [wrapper], {
+        cwd: consumer,
+        encoding: "utf8",
+        input: JSON.stringify({
+          session_id: HOOK_SESSION_ID,
+          transcript_path: join(dir, "transcript.jsonl"),
+          stop_hook_active: false,
+          cwd: consumer,
+        }),
+        env,
+        // Directed work makes the hook block at once; a persona the wrapper
+        // failed to resolve would see none and fall asleep instead.
+        timeout: 20_000,
+      });
+    runCli(["send", "@claude-worker through the wrapper"], {
+      SQUAD_DIR: dir,
+      SQUAD_PERSONA: "codex",
+    });
+    const seen = call();
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.match(seen.stdout, /"decision":"block"/);
+    assert.deepEqual(sessionIds(dir, "claude-worker"), [HOOK_SESSION_ID]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

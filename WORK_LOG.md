@@ -2,6 +2,72 @@
 
 Merged PRs and closed issues from the last 30 days when this log was initialized. Guide appends subsequent unrecorded events.
 
+## Archives
+
+- [2026-09](work_log/WORK_LOG_2026-09.md)
+
+### 2026-11-25
+
+- **PR #348**: fix: default the MCP launcher to the release install and stop recording its path
+- **Issue #347** (closed): Release installs write a machine-specific absolute SQUAD_RUNTIME into tracked .mcp.json / opencode.json
+
+### 2026-11-24
+
+- **PR #350**: perf: load node snapshots once per read operation
+- **Issue #349** (closed): Reuse node snapshots in outline rendering and steward status
+
+### 2026-11-19
+
+- **PR #342**: fix: adopt released instruction blocks without a receipt; make the attendance rule unconditional
+- **PR #339**: docs: scope shared-state room instructions to room sessions
+- **Issue #341** (closed): The #335 fix does not reach installed repos: install.sh skips the block on a fresh clone, and conventions.md / join.md still stop unattended roles
+- **Issue #337** (closed): Installed references/conventions.md still states the room join as an unconditional precondition
+- **PR #335**: docs: scope Squad room join to attended sessions in block and skill
+- **Issue #334** (closed): Installed AGENTS.md block makes unattended Codex roles stop when no Squad runtime exists
+
+### 2026-11-18
+
+- **PR #332**: docs: point no-surface-change marker guidance at commit messages for the merge queue
+- **PR #330**: ci: qualify test and version-check workflows for merge groups
+- **Issue #331** (closed): ci: merge-group version check rejects PRs whose no-surface-change marker is only in the PR body
+- **Issue #328** (closed): ci: qualify PR checks for GitHub merge queues
+
+### 2026-11-17
+
+- **PR #325**: docs: note squad_claims stale-hiding divergence in capabilities table
+- **PR #322**: feat: hide stale claims from squad_claims by default
+- **Issue #324** (closed): docs/capabilities.md: Advisory claims row no longer states the MCP/CLI divergence for squad_claims
+- **Issue #321** (closed): squad_claims returns every stale claim; add a default filter
+
+### 2026-11-16
+
+- **PR #318**: fix: ship $schema in the repo-scoped opencode.json the installer creates
+- **Issue #317** (closed): Installer: ship $schema in the repo-scoped opencode.json it creates
+- **PR #316**: chore(deps-dev): Bump @types/node from 26.6.5 to 26.6.6 in the npm-minor-patch group
+
+### 2026-11-14
+
+- **PR #314**: refactor: extract Science Card domain from core.ts into cards.ts
+- **PR #313**: test: cover opencode registration in installed-parity test
+- **PR #309**: docs: roadmap as of 2026-11-13
+- **Issue #311** (closed): Cover the opencode registration in the installed-parity test and capability doc
+- **Issue #310** (closed): Extract the Science Card domain from src/core.ts into its own module
+
+### 2026-11-12
+
+- **PR #306**: Bump Repo Skills 0.25.10 -> 0.26.1
+
+### 2026-11-10
+
+- **PR #303**: refactor: extract divergence-round domain into src/diverge.ts
+- **PR #299**: feat: add MCP launcher startup diagnostic and load-failure message
+- **Issue #301** (closed): Extract the diverge domain from src/core.ts into its own module
+- **Issue #296** (closed): Squad MCP server fails to connect in Claude Code while the CLI works
+- **PR #298**: feat: add SQUAD_QUIET to silence send/read advisory stderr
+- **PR #297**: fix: reject flags and extra args in squad claim/release
+- **Issue #294** (closed): squad claim <path> -m "note" stores the note inside the claim path
+- **Issue #293** (closed): squad send prints two advisory lines on every call; add a quiet mode
+
 ### 2026-11-07
 
 - **PR #291**: test: unit-cover mcp-install parsing; skip invalid Codex arg escapes
@@ -213,42 +279,3 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **Issue #96** (closed): Automatic agent identity: use <label>-<short random hex> and populate the label
 - **Issue #95** (closed): Relative MCP server path in .mcp.json cannot resolve from a linked worktree
 
-### 2026-09-15
-
-- **PR #91**: fix: bank committed artifacts from independent author checkouts
-- **PR #89**: fix: keep sibling project MCP launchers portable
-- **PR #88**: feat: report room drift from durable integration evidence
-- **Issue #90** (closed): Bank committed node artifacts from independent author checkouts
-- **Issue #87** (closed): install-lifecycle writes absolute machine paths into consumer .mcp.json — write repo-relative paths
-- **Issue #77** (closed): Research integration: Report room drift
-
-### 2026-09-14
-
-- **PR #86**: feat: add durable steward status and bounded reminders
-- **PR #85**: feat: publish deterministic verified research outlines
-- **PR #84**: feat: share claim and review aware wake policy
-- **PR #83**: feat: independently rebuild and review claimed node revisions
-- **PR #82**: feat: add durable research nodes on Science Cards
-- **PR #81**: feat: execute verified research banking
-- **PR #80**: feat: persist integration attempts and verified evidence
-- **PR #79**: feat: configure a shared room integration target
-- **PR #68**: test: verify installed Claude and Codex collaboration
-- **PR #67**: feat: preserve ownership across Squad install and removal
-- **PR #66**: feat: install shared Squad workflows for Claude and Codex
-- **PR #65**: feat: assign durable provider-model-session agent identities
-- **PR #63**: chore(deps): bump the npm-minor-patch group across 1 directory with 2 updates
-- **PR #17**: docs: require joining the correct room before touching shared work
-- **Issue #76** (closed): Research integration: Implement a shared claim/review-aware wake policy
-- **Issue #75** (closed): Research integration: Provide the steward workflow
-- **Issue #74** (closed): Research integration: Generate the authoritative research outline
-- **Issue #73** (closed): Research integration: Bind node claims to independent review evidence
-- **Issue #72** (closed): Research integration: Make research nodes durable Science Card records
-- **Issue #71** (closed): Research integration: Implement verified banking through CLI and MCP
-- **Issue #70** (closed): Research integration: Record durable integration attempts and evidence
-- **Issue #69** (closed): Research integration: Configure one room integration target
-- **Issue #64** (closed): Default agent identities to provider-model-short-session-id
-- **Issue #48** (closed): Add package-lock.json — Loom's npm-ci-based MCP auto-rebuild can never succeed without it
-- **Issue #26** (closed): Add first-class Claude/Codex skill packaging and capability parity
-- **Issue #21** (closed): CLI persona stamping inconsistent: goals add honors SQUAD_PERSONA, send stamps the operator identity
-- **Issue #19** (closed): Ship Squad as a bilingual Claude and Codex skill pack
-- **Issue #16** (closed): A process that never joins the room can mutate shared state invisibly

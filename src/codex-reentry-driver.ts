@@ -14,7 +14,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { findRepoRoot, openDb } from "./db.js";
-import type { AgentAdapter } from "./agent.js";
+import type { AgentAdapter, AgentOptions } from "./agent.js";
 import {
   FALLBACK_JOIN_PROMPT,
   NATIVE_JOIN_PROMPT,
@@ -24,7 +24,7 @@ import {
   resumePrompt,
   type RolloutOutcome,
 } from "./codex-reentry.js";
-import { parseAgentArgs } from "./agent-args.js";
+import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
 import { codexSessionFromRollout, upsertWakeHandle } from "./wake-handles.js";
 
 export const CODEX_REENTRY_USAGE =
@@ -68,17 +68,22 @@ function rolloutCandidates(root: string, depth = 0): { path: string; mtimeMs: nu
 }
 
 /**
- * Record the Codex session of the run that started at `startedAtMs` as the
- * persona's wake handle (#173), when its rollout file names a session id.
- * Best-effort: a missing log, unparseable name or unreachable room records
- * nothing -- never a guessed handle, never a supervisor failure.
+ * Pick the newest eligible rollout file under `<CODEX_HOME>/sessions` for a
+ * run that started at `startedAtMs`, or `null` when none qualifies.
  */
-export function recordCodexWakeHandle(persona: string, startedAtMs: number): void {
+export function selectCodexRollout(startedAtMs: number): string | null {
+  const sessions = join(codexHome(), "sessions");
+  if (!existsSync(sessions)) return null;
+  return pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
+}
+
+/**
+ * Best-effort: record the session id from a selected rollout file as the
+ * persona's wake handle (#173). Never throws, never records a guessed handle.
+ */
+function recordWakeHandleFromRollout(persona: string, rolloutPath: string): void {
   try {
-    const sessions = join(codexHome(), "sessions");
-    if (!existsSync(sessions)) return;
-    const path = pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
-    const sessionRef = path ? codexSessionFromRollout(path) : null;
+    const sessionRef = codexSessionFromRollout(rolloutPath);
     if (!sessionRef) return;
     const db = openDb();
     try {
@@ -91,6 +96,57 @@ export function recordCodexWakeHandle(persona: string, startedAtMs: number): voi
   }
 }
 
+/** Classify a selected rollout file, degrading to `missing` on read failure. */
+function classifyRolloutFile(rolloutPath: string): RolloutOutcome {
+  try {
+    return classifyRolloutTail(readFileSync(rolloutPath, "utf8"));
+  } catch {
+    return "missing";
+  }
+}
+
+export interface ClassifyCodexRunDeps {
+  selectRollout?: (startedAtMs: number) => string | null;
+  recordWakeHandle?: (persona: string, rolloutPath: string) => void;
+  classifyRollout?: (rolloutPath: string) => RolloutOutcome;
+}
+
+/**
+ * Select the rollout path once for a completed Codex run and reuse that local
+ * path for both wake-handle recording and turn-end classification (#369). A
+ * missing rollout yields `missing` without recording a handle; a failed
+ * wake-handle write still allows classification.
+ */
+export function classifyCodexRun(
+  persona: string,
+  startedAtMs: number,
+  deps: ClassifyCodexRunDeps = {},
+): RolloutOutcome {
+  const select = deps.selectRollout ?? selectCodexRollout;
+  const record = deps.recordWakeHandle ?? recordWakeHandleFromRollout;
+  const classify = deps.classifyRollout ?? classifyRolloutFile;
+  const path = select(startedAtMs);
+  if (!path) return "missing";
+  try {
+    record(persona, path);
+  } catch {
+    // best-effort
+  }
+  return classify(path);
+}
+
+/**
+ * Record the Codex session of the run that started at `startedAtMs` as the
+ * persona's wake handle (#173), when its rollout file names a session id.
+ * Best-effort: a missing log, unparseable name or unreachable room records
+ * nothing -- never a guessed handle, never a supervisor failure.
+ */
+export function recordCodexWakeHandle(persona: string, startedAtMs: number): void {
+  const path = selectCodexRollout(startedAtMs);
+  if (!path) return;
+  recordWakeHandleFromRollout(persona, path);
+}
+
 /**
  * Read back how the run that started at `startedAtMs` ended, from its
  * rollout log. This is the issue's "ground truth": the presence table only
@@ -99,15 +155,9 @@ export function recordCodexWakeHandle(persona: string, startedAtMs: number): voi
  * something else for a real failure.
  */
 export function classifyRunFromLogs(startedAtMs: number): RolloutOutcome {
-  const sessions = join(codexHome(), "sessions");
-  if (!existsSync(sessions)) return "missing";
-  const path = pickLatestRollout(rolloutCandidates(sessions), startedAtMs);
+  const path = selectCodexRollout(startedAtMs);
   if (!path) return "missing";
-  try {
-    return classifyRolloutTail(readFileSync(path, "utf8"));
-  } catch {
-    return "missing";
-  }
+  return classifyRolloutFile(path);
 }
 
 /**
@@ -140,29 +190,6 @@ export function joinPromptText(repoRoot: string | null = findRepoRoot(process.cw
   return FALLBACK_JOIN_PROMPT;
 }
 
-function runCodexProcess(
-  bin: string,
-  args: string[],
-  onSpawnError?: (err: NodeJS.ErrnoException) => void,
-): Promise<number | null> {
-  return new Promise((resolve) => {
-    const child = spawn(bin, args, {
-      stdio: "inherit",
-      env: { ...process.env, SQUAD_REENTRY_SUPERVISOR: "1" },
-    });
-    child.on("error", (err) => {
-      process.stderr.write(`squad codex-reentry: failed to launch ${bin}: ${err.message}\n`);
-      try {
-        onSpawnError?.(err);
-      } catch {
-        // best-effort announcement
-      }
-      resolve(null);
-    });
-    child.on("close", (code) => resolve(code));
-  });
-}
-
 /**
  * Probe whether the local `codex` supports `exec resume` rather than
  * assuming it: the subcommand surface has changed across Codex releases, and
@@ -178,16 +205,7 @@ export function probeResumeSupport(bin: string): Promise<boolean> {
   });
 }
 
-export interface CodexReentryOptions {
-  persona: string;
-  bin: string;
-  prompt?: string;
-  ttlMinutes: number;
-  maxAttempts: number;
-  allowResume: boolean;
-  extraArgs: string[];
-  minRunIntervalMs?: number;
-}
+export type CodexReentryOptions = AgentOptions;
 
 export function parseCodexReentryArgs(rest: string[]): CodexReentryOptions {
   return parseAgentArgs(rest, {
@@ -208,7 +226,8 @@ export const codexAdapter: AgentAdapter = {
   launch: (prompt, extraArgs) => buildCodexArgs({ mode: "fresh", prompt, extraArgs }),
   resume: (prompt, extraArgs) => buildCodexArgs({ mode: "resume", prompt, extraArgs }),
   supportsResume: probeResumeSupport,
-  run: runCodexProcess,
+  run: (bin, args, onSpawnError) => spawnSupervised("squad codex-reentry", bin, args, onSpawnError),
   detectTurnEnd: async (startedAtMs) => classifyRunFromLogs(startedAtMs),
   recordWakeHandle: recordCodexWakeHandle,
+  classifyRun: async (persona, startedAtMs) => classifyCodexRun(persona, startedAtMs),
 };

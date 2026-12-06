@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(root, "dist", "index.js");
-const { getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
+const { classifyAdapterRun, getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
 const { openDb } = await import("../dist/db.js");
 const { Squad } = await import("../dist/core.js");
 
@@ -46,6 +46,41 @@ test("opencode adapter builds run argv; resume is unsupported without a session 
   assert.equal(o.bin, "/x/oc");
   assert.deepEqual(o.extraArgs, ["-m", "foo"]);
   assert.throws(() => parseOpencodeAgentArgs(["--bogus"]), /unrecognized flag/);
+});
+
+test("every adapter's run resolves the exit code under SQUAD_REENTRY_SUPERVISOR=1, and null for a missing binary", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-agent-run-"));
+  const shim = join(dir, "agent");
+  writeFileSync(shim, '#!/bin/sh\nprintf %s "$SQUAD_REENTRY_SUPERVISOR" > "$0.env"\nexit 3\n');
+  chmodSync(shim, 0o755);
+  const missing = join(dir, "no-such-agent");
+  const lines = [];
+  const stdout = process.stdout.write.bind(process.stdout);
+  const stderr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = () => true;
+  process.stderr.write = (chunk) => {
+    const text = String(chunk);
+    // Node 22 emits an ExperimentalWarning (and a --trace-warnings hint) the first time
+    // node:sqlite loads; that is runtime noise, not adapter output.
+    if (!/ExperimentalWarning|--trace-warnings/.test(text)) lines.push(text);
+    return true;
+  };
+  try {
+    for (const runtime of registeredRuntimes()) {
+      const label = runtime === "codex" ? "squad codex-reentry" : `squad agent ${runtime}`;
+      const adapter = getAdapter(runtime);
+      assert.equal(await adapter.run(shim, []), 3, runtime);
+      assert.equal(readFileSync(`${shim}.env`, "utf8"), "1", runtime);
+      const seen = [];
+      assert.equal(await adapter.run(missing, [], (err) => seen.push(err.code)), null, runtime);
+      assert.deepEqual(seen, ["ENOENT"], runtime);
+      assert.deepEqual(lines.splice(0), [`${label}: failed to launch ${missing}: spawn ${missing} ENOENT\n`], runtime);
+    }
+  } finally {
+    process.stdout.write = stdout;
+    process.stderr.write = stderr;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("squad agent with no runtime exits 1 and lists runtimes", () => {
@@ -201,4 +236,50 @@ test("squad doctor lists agent adapters without failing", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("classifyAdapterRun prefers single-pass classifyRun on codex and falls back otherwise", async () => {
+  const codex = getAdapter("codex");
+  assert.equal(typeof codex?.classifyRun, "function");
+
+  const calls = [];
+  const outcome = await classifyAdapterRun(
+    {
+      classifyRun: async (persona, startedAtMs) => {
+        calls.push(["classifyRun", persona, startedAtMs]);
+        return "task_complete";
+      },
+      recordWakeHandle: () => {
+        calls.push(["recordWakeHandle"]);
+      },
+      detectTurnEnd: async () => {
+        calls.push(["detectTurnEnd"]);
+        return "error";
+      },
+    },
+    "p1",
+    1234,
+  );
+  assert.equal(outcome, "task_complete");
+  assert.deepEqual(calls, [["classifyRun", "p1", 1234]]);
+
+  const fallbackCalls = [];
+  const fallbackOutcome = await classifyAdapterRun(
+    {
+      recordWakeHandle: (persona, startedAtMs) => {
+        fallbackCalls.push(["recordWakeHandle", persona, startedAtMs]);
+      },
+      detectTurnEnd: async (startedAtMs) => {
+        fallbackCalls.push(["detectTurnEnd", startedAtMs]);
+        return "unknown";
+      },
+    },
+    "p2",
+    5678,
+  );
+  assert.equal(fallbackOutcome, "unknown");
+  assert.deepEqual(fallbackCalls, [
+    ["recordWakeHandle", "p2", 5678],
+    ["detectTurnEnd", 5678],
+  ]);
 });

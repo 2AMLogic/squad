@@ -10,8 +10,7 @@
  * `docs/supervisor.md`), and a handle must never be a guess. Until a stable
  * source is confirmed on a live host, this adapter records none.
  */
-import { spawn } from "node:child_process";
-import { parseAgentArgs } from "./agent-args.js";
+import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
 
@@ -50,29 +49,6 @@ export function parseOpencodeAgentArgs(rest: string[]): AgentOptions {
   });
 }
 
-function runOpencodeProcess(
-  bin: string,
-  args: string[],
-  onSpawnError?: (err: NodeJS.ErrnoException) => void,
-): Promise<number | null> {
-  return new Promise((resolve) => {
-    const child = spawn(bin, args, {
-      stdio: "inherit",
-      env: { ...process.env, SQUAD_REENTRY_SUPERVISOR: "1" },
-    });
-    child.on("error", (err) => {
-      process.stderr.write(`squad agent opencode: failed to launch ${bin}: ${err.message}\n`);
-      try {
-        onSpawnError?.(err);
-      } catch {
-        // best-effort announcement
-      }
-      resolve(null);
-    });
-    child.on("close", (code) => resolve(code));
-  });
-}
-
 export const opencodeAdapter: AgentAdapter = {
   runtime: "opencode",
   usage: OPENCODE_AGENT_USAGE,
@@ -87,6 +63,6 @@ export const opencodeAdapter: AgentAdapter = {
     throw new Error("opencode resume needs a session id; none is recorded (supportsResume is false)");
   },
   supportsResume: async () => false,
-  run: runOpencodeProcess,
+  run: (bin, args, onSpawnError) => spawnSupervised("squad agent opencode", bin, args, onSpawnError),
   detectTurnEnd: async (): Promise<RolloutOutcome> => "unknown",
 };

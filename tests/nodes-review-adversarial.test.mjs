@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { openDb } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
+import * as nodes from "../dist/nodes.js";
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "squad-node-review-adversarial-"));
@@ -130,6 +131,40 @@ function reviewInput(attempt, key = "independent-review") {
       "Independently inspected the claim and reproduced its configured checks.",
   };
 }
+
+/** Rewrites the node's revisions as a schema-11 build stored them: every row embeds its complete evidence and transition lists (#378). */
+function asLegacyRoom(db, id) {
+  const rows = db
+    .prepare(
+      "SELECT revision, content_json FROM node_revisions WHERE card_id = ? ORDER BY revision",
+    )
+    .all(id);
+  for (const { revision, content_json } of rows) {
+    const stored = JSON.parse(content_json);
+    if (Array.isArray(stored.evidence)) continue;
+    const asOf = (table, cutoff) =>
+      db
+        .prepare(`SELECT * FROM ${table} WHERE card_id = ? AND id <= ? ORDER BY id`)
+        .all(id, cutoff);
+    db.prepare(
+      "UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ?",
+    ).run(
+      JSON.stringify({
+        card: stored.card,
+        dependencies: stored.dependencies,
+        artifacts: stored.artifacts,
+        evidence: asOf("science_card_evidence", stored.evidence_cutoff),
+        transitions: asOf(
+          "science_card_transitions",
+          stored.transition_cutoff,
+        ),
+      }),
+      id,
+      revision,
+    );
+  }
+}
+
 
 test("node claim reuses an active directed request and allows exploratory work before bank", (t) => {
   const { squad, peer, other, node } = fixture(t);
@@ -394,6 +429,60 @@ test("renaming a contributing session cannot make it an independent reviewer", a
     squad.nodeReview(request.id, reviewInput(attempt)),
     /author|independen|own/,
   );
+});
+
+test("an earlier contributor stays ineligible to independently review after someone else revises the node", async (t) => {
+  const { squad, peer, node } = fixture(t);
+  peer.cardEvidenceAdd(
+    node.id,
+    "observation",
+    "peer://observation",
+    "the peer's own contribution",
+  );
+  squad.cardUpdate(node.id, {
+    question: "Revised again by the original author?",
+  });
+  const revision = peer.nodeGet(node.id).revision;
+  assert.equal(revision, 3);
+  assert.deepEqual(
+    peer.nodeGet(node.id).revisions.map((r) => [r.revision, r.actor]),
+    [
+      [1, "author"],
+      [2, "peer"],
+      [3, "author"],
+    ],
+  );
+  const attempt = squad.nodeSubmit(node.id, revision, "later-revision", 1);
+  assert.equal((await squad.bank(attempt.id)).status, "verified");
+  const request = squad.nodeClaim(node.id, revision, "peer").review;
+  peer.reviewClaim(request.id);
+  await assert.rejects(
+    () => peer.nodeReview(request.id, reviewInput(attempt)),
+    /contribut|independen/,
+  );
+  assert.equal(peer.nodeGet(node.id).review_status, "unreviewed");
+});
+
+test("compaction keeps an approved review and its bank binding on the same revision", async (t) => {
+  const { squad, peer, node, bank, db } = fixture(t);
+  const attempt = await bank();
+  const request = squad.nodeClaim(node.id, node.revision).review;
+  peer.reviewClaim(request.id);
+  assert.equal(
+    (await peer.nodeReview(request.id, reviewInput(attempt))).status,
+    "approved",
+  );
+  const before = squad.nodeGet(node.id);
+  const content = squad.nodeRevision(node.id, node.revision).content;
+  asLegacyRoom(db, node.id);
+  assert.equal(nodes.compactNodeRevisions(db).compacted, 1);
+  assert.deepEqual(squad.nodeGet(node.id), before);
+  assert.deepEqual(
+    squad.nodeRevision(node.id, node.revision).content,
+    content,
+  );
+  assert.equal(squad.nodeGet(node.id).review_status, "approved");
+  assert.equal(squad.nodeGet(node.id).banked, true);
 });
 
 test("reviewer rename during build retains evidence without resolving as another identity", async (t) => {

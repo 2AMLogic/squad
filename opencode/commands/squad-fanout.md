@@ -1,4 +1,5 @@
 ---
+name: squad-fanout
 description: Run N workers of this agent on disjoint fronts — distinct squad identities, partitioned work, everyone visible to everyone
 ---
 

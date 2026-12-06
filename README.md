@@ -45,6 +45,8 @@ its existing global prompts as compatibility entry points. Regenerate checked-in
 aliases with `node scripts/generate-workflow-adapters.mjs`; use `--check` to detect
 stale output. Edit the shared references, never the generated adapters.
 
+**MCP server unavailable?** The `squad-mcp.mjs` launcher prints one stderr line at startup (runtime path, Node version, `SQUAD_DIR`) and a `squad: failed to load MCP runtime <path>: <message>` line if the runtime cannot be imported; run `squad doctor` to check the install. While the server is down the CLI covers every MCP tool (see the matrix below), and the room can be inspected read-only with `sqlite3 "file:.squad/squad.db?mode=ro"` — safe while servers hold it open, since the database is in WAL mode.
+
 See the [CLI/MCP capability matrix and two-agent walkthrough](docs/capabilities.md)
 for every supported operation, intentional interface differences, and verification
 evidence. CI checks generated aliases and tests collaboration through the actual
@@ -66,7 +68,7 @@ you         ──run─────► squad CLI ──────────
 
 **The room is local state, and squad keeps it out of git itself.** `.squad/` holds `squad.db` and its live `-wal`/`-shm` sidecars — never something to commit. `install.sh` adds `.squad/` to the repo's `.gitignore` (shared with the team, in a tracked file), but the room is created lazily by the server, so any checkout that never ran a current installer — an install predating that step, a partial install, a bare `npx squad` — used to end up with an untracked, non-ignored `.squad/` dirtying `git status`. Squad now closes that gap where the directory is actually created: on every room open it appends `.squad/` to the repo's **`.git/info/exclude`** unless something already ignores the room. `.git/info/exclude` rather than `.gitignore` because it is local-only, needs no commit, and cannot surprise a repo by mutating a tracked file. The write is idempotent and additive — it never removes or rewrites your lines, and it is skipped entirely when `.gitignore`, an existing exclude entry, or any broader pattern (checked with `git check-ignore`) already covers the room. Two things trigger that heal: **opening the room** (an MCP server, or any CLI command that reads or writes the room, started in that checkout), and **`squad heal`**, which reaches rooms nobody opens any more. An actual `install.sh` install/update runs `squad heal` once for you (see below), so updating squad clears rooms that earlier versions left behind in sibling checkouts. Because `info/` lives in the shared common git dir, one entry covers every linked worktree. To opt out, ignore the room yourself (e.g. `.squad/` in `.gitignore`) — squad then leaves the exclude file alone. To relocate the room entirely, set `SQUAD_DIR` to a path outside the working tree; outside any repo nothing is written. To clean up, `squad nuke` drops the room, or just delete `.squad/` while no server is running (and remove the `# squad:` line from `.git/info/exclude` if you want it gone).
 
-**Worktree sessions** are supported for the Claude runtime as long as the installed `.claude/hooks/squad-mcp.mjs` launcher and `.mcp.json` are committed — a linked worktree only contains tracked files. `.mcp.json` names that in-repo launcher rather than the runtime itself, because a path relative to the project working directory would resolve beside the worktree, where no squad checkout exists; the launcher then resolves both the runtime (`SQUAD_RUNTIME`) and a relative `SQUAD_DIR` against the primary clone, so a worktree session spawns the server from the same checkout and joins the same room as the primary clone. A worktree that wants its own room can still opt in by creating its own `.squad/`. Codex's global registration already uses an absolute source path and is unaffected.
+**Worktree sessions** are supported for the Claude runtime as long as the installed `.claude/hooks/squad-mcp.mjs` launcher and `.mcp.json` are committed — a linked worktree only contains tracked files. `.mcp.json` names that in-repo launcher rather than the runtime itself, because a path relative to the project working directory would resolve beside the worktree, where no squad checkout exists; the launcher then takes the consumer from `CLAUDE_PROJECT_DIR` or the working directory and resolves both the runtime (`SQUAD_RUNTIME`) and a relative `SQUAD_DIR` against the primary clone, so a worktree session spawns the server from the same checkout and joins the same room as the primary clone. A worktree that wants its own room can still opt in by creating its own `.squad/`. Codex's global registration already uses an absolute source path and is unaffected.
 
 **Moving a room between repos:** because the room is per-repo local state (created fresh, empty, by `install.sh`), a long-running collaboration that outgrows its host repo needs an explicit move, not a copy of `squad.db` — a plain `cp` can tear a live WAL-mode database mid-write, and stale `-wal`/`-shm` sidecars left behind in a destination directory can shadow whatever you restore over them. `squad export <path>` writes every room table (messages, goals, claims, cursors, members, presence sessions, divergence rounds, review requests, and Science Cards with their evidence/transition history) to a single portable SQLite file at `<path>`, using SQLite's Online Backup API so it reads correctly through any pending WAL writes even while an MCP server is still holding the room open. `squad import <path>` loads that file into the *current* room — refusing cleanly, with no partial writes, if the export was produced by a schema-incompatible squad build, or if the destination room isn't empty (run `squad clear` first). Export is non-destructive: the source room is left exactly as it was, so a deliberate `squad clear` or `squad nuke` on the old side is a separate, explicit step once you've confirmed the new room looks right.
 
@@ -167,7 +169,7 @@ personas; `--json` is available for scripts.
 | `squad_leave` | End your presence lease and leave the room, auto-announced in chat (the announcement names any claims you still hold). You drop out of peers' member lists immediately instead of lingering until the lease expires; any later `squad_*` call simply opens a fresh session. |
 | `squad_goals` | List shared goals. |
 | `squad_goal_add` / `squad_goal_done` / `squad_goal_reopen` | Mutate the goal board (`reopen` undoes a mistaken `done`). Every mutation is auto-announced in chat as a system message, so agents learn about goal changes through the same check loop — one polling mechanism, and the chat log doubles as the audit trail. |
-| `squad_claims` | List the advisory file claims: who holds what, since when, and the holder's presence — `holder_state` plus a `stale` flag, derived from the *same* lease as `squad_check`'s peer state, so a claim and its holder never disagree. |
+| `squad_claims` | List the advisory file claims: who holds what, since when, and the holder's presence — `holder_state` plus a `stale` flag, derived from the *same* lease as `squad_check`'s peer state, so a claim and its holder never disagree. Stale claims are hidden by default; returns `{ claims, stale_omitted }` where `stale_omitted` counts the stale claims left out. Optional `include_stale: true` lists them too, and `path_prefix` restricts the result to claims whose path starts with it. |
 | `squad_claim` / `squad_release` | Stake or drop an advisory claim on a file path (or freeform area label), auto-announced in chat. **Advisory, never a lock** — the point is that a claim is visible in `squad_join`/`squad_check` *before* an edit lands, whereas an "I'm editing X" chat message races with the teammate's edit. Claims go stale with their holder's presence lease, so a peer can take one over explicitly. |
 | `squad_card_create` | Open a Science Card (`title` + `question` required; everything else optional) in the `QUESTION` phase, auto-announced in chat. |
 | `squad_card_list` | List Science Cards — active phases only by default; `include_done: true` also shows `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED` cards. |
@@ -182,7 +184,7 @@ personas; `--json` is available for scripts.
 | `squad_review_resolve` | Close out a request you claimed, with an optional `resolution`. Claimant-only, and only from `claimed` — a `pending` request must be acked first, so the ack is never skipped. Auto-announced in chat. |
 | `squad_review_cancel` | Withdraw (requester) or decline (target) a request from `pending` or `claimed`. Nobody else may cancel someone else's gate. Auto-announced in chat. |
 | `squad_review_list` | List review requests, most urgent first — open and unexpired by default; narrow by `target`/`requested_by`/`status`, widen with `include_terminal`/`include_expired`. |
-| `squad_node_create` / `squad_node_get` / `squad_node_list` / `squad_node_update` / `squad_node_claim` / `squad_node_submit` / `squad_node_review` | Durable research nodes (sharing IDs with Science Cards): create, discover, edit with `expected_revision`, claim, submit committed artifacts, and review. See [docs/nodes.md](docs/nodes.md). |
+| `squad_node_create` / `squad_node_get` / `squad_node_revision` / `squad_node_list` / `squad_node_update` / `squad_node_claim` / `squad_node_submit` / `squad_node_review` | Durable research nodes (sharing IDs with Science Cards): create, discover, edit with `expected_revision`, read one revision's original content, claim, submit committed artifacts, and review. See [docs/nodes.md](docs/nodes.md). |
 | `squad_integration_get` / `squad_integration_set` / `squad_integration_unset` / `squad_integration_check` / `squad_integration_submit` / `squad_integration_attempt_get` / `squad_integration_attempt_list` | Shared integration target configuration and submission attempts; `squad_bank` integrates and publishes them. See [docs/integration.md](docs/integration.md). |
 | `squad_outline_render` / `squad_outline_status` / `squad_outline_publish` | Deterministic generated research outline: render a snapshot, compare it with the latest verified publication, and publish it through the bank pipeline. See [Authoritative generated outline](#authoritative-generated-outline). |
 | `squad_steward_status` / `squad_steward_tick` | Shared steward: read banked/reviewed/outline state (any peer), and send bounded reminders (configured steward only). See [Shared steward](#shared-steward). |
@@ -213,7 +215,8 @@ unrelated settings remain intact. `SQUAD_CLAUDE_PERSONA` and
 Global setup is separate: with confirmation (or `-y`), installation writes all
 six compatibility prompts and an MCP registration under `$CODEX_HOME`, defaulting
 to `~/.codex`, and optionally runs `npm link`. `--no-codex` skips all global
-setup; `--no-link` skips only linking. Repo-scoped Codex skills always install.
+setup. `--no-link` skips only linking. The repo-scoped Codex skill installs
+independently of global setup.
 Global wiring is shared by every consumer repository on the machine. Its Codex
 launcher uses an absolute source path so it works from any project directory;
 refresh global setup on each machine after moving the Squad checkout.
@@ -224,10 +227,23 @@ it records `SQUAD_RUNTIME: ../<squad-checkout>/dist/index.js`. The launcher is a
 byte-identical installed artifact — everything machine-local stays in
 `.mcp.json` — and resolves the runtime and a relative room path against the
 primary clone, so linked git worktrees work too (see "Worktree sessions" above).
+It finds the consumer from `CLAUDE_PROJECT_DIR` or the working directory, never
+from its own location, and takes the runtime from the first of: `SQUAD_RUNTIME`
+in the environment, then in `.mcp.json`; the `dist/index.js` shipped beside the
+launcher itself, which is what a directory link into a shared version tree
+gives it; the release install below.
 Start the MCP client in the target repository root or any of its worktrees.
 Moving both checkouts together preserves this launcher without editing tracked
-configuration. Other layouts record an absolute runtime path with an installer
-warning. Checks resolve project paths from the target root and accept equivalent
+configuration. Installing from a release install
+(`${SQUAD_HOME:-~/.local/share/squad}/current`, see `scripts/release-install.sh`)
+records **no** `SQUAD_RUNTIME` in `.mcp.json` or `opencode.json`: with none set in
+the environment or `.mcp.json`, the launcher defaults to
+`${SQUAD_HOME:-~/.local/share/squad}/current/dist/index.js`, resolved from the
+running user's home, so the committed config carries no machine-specific path and
+works for every user with a release install. Reinstalling from the release
+location removes a runtime path an earlier install wrote; a value you set yourself
+is kept, and an environment or `.mcp.json` value always wins. Other layouts record
+an absolute runtime path with an installer warning. Checks resolve project paths from the target root and accept equivalent
 absolute or relative spellings; existing custom launchers and room overrides
 remain preserved, and an unmanaged launcher is never given a `SQUAD_RUNTIME`.
 
@@ -248,7 +264,7 @@ installs dependencies, or changes files. `--no-codex --check` checks local artif
 only. Custom MCP launchers require operator verification and are reported as
 unmanaged rather than silently certified current.
 
-Both runtime skill directories carry deterministic `install-metadata.json`
+Each installed runtime skill directory carries deterministic `install-metadata.json`
 (version, commit, layout, and ownership hashes). The gitignored
 `.claude/skills/squad/.install-local.json` also records the source checkout and
 owned configuration fragments. Global prompts and MCP configuration have their
@@ -257,7 +273,15 @@ repo does not make the first repo's uninstall own those shared global files.
 Tracked hashes allow adapter updates on another machine without claiming ownership
 of that machine's existing MCP configuration.
 
-Installation validates every destination and configuration before writing. It
+When `.agents` is a real directory and `.agents/skills` is a symlink, Squad
+skips the repo-scoped `.agents/skills/squad/` bundle during install, update, and
+uninstall, and points the repo-local opencode commands and Squad instruction
+blocks at `.claude/skills/squad/`. The link and its contents are preserved.
+`--dry-run` lists the skipped bundle and the remaining planned changes.
+`--check` checks the other selected destinations and exits nonzero because it
+could not evaluate the bundle.
+
+Installation validates every selected destination and configuration before writing. It
 refuses symlink destinations, malformed JSON/TOML, malformed markers, and conflicting
 files. Updates replace only unchanged owned files; removal preserves user-added
 files, user edits, custom configuration, and hook scripts still referenced by
@@ -275,17 +299,19 @@ preserves it as external configuration. Do not delete receipts indiscriminately:
 they are the evidence used for safe removal. Unknown old prompts or modified
 blocks are preserved for review.
 
-Upgrading from a receipt-less install (v0.1.0 predates ownership receipts): the
-installer ships `scripts/legacy-hashes.json`, the sha256 of the skill, the
-`/squad:*` command files and the CLAUDE.md/AGENTS.md block as released in v0.1.0
-and v0.2.0, the only tagged releases (later untagged versions are not covered).
-A byte-identical match is adopted and updated normally, and a v0.1.0-form
-`.mcp.json` entry (`node <this checkout's dist/index.js>`) is migrated to the
-launcher, keeping its `SQUAD_PERSONA`. Anything that differs by even one byte,
-or an `.mcp.json` entry naming another runtime, is preserved and reported as a
-conflict: back it up, remove it, and rerun the installer (set
-`SQUAD_CLAUDE_PERSONA` to keep a persona pin you removed). Existing unmanaged Codex config is never rewritten; update
-its source path manually if moving the checkout.
+When the local ownership receipt is missing, the installer uses SHA-256 hashes
+in `scripts/legacy-hashes.json` to recognize the skill, command files, and
+instruction blocks shipped in v0.1.0 and v0.2.0. For `CLAUDE.md` and `AGENTS.md`,
+it also recognizes Squad blocks shipped from 0.6.0 through 0.19.42. On a fresh
+clone, it can update a matching block while preserving text outside the markers.
+
+The installer migrates a v0.1.0-form `.mcp.json` entry
+(`node <this checkout's dist/index.js>`) to the launcher, keeping its
+`SQUAD_PERSONA`. It preserves customized blocks and reports a conflict.
+Back up a conflicting block before removing it and rerunning the installer.
+If you replace an external Claude launcher, set `SQUAD_CLAUDE_PERSONA` to
+keep its persona pin. If you move the checkout, update the source path in
+any unmanaged Codex configuration manually.
 
 Development uses the same checkout-backed installation: edit the canonical
 `skills/squad/` sources, regenerate aliases with
@@ -312,14 +338,128 @@ bash ~/.local/share/squad/current/install.sh ~/projects/my-lean-proof
 
 `SQUAD_HOME` (default `~/.local/share/squad`) and `SQUAD_BIN_DIR` (default
 `~/.local/bin`) relocate the install. Re-running `release-install.sh` swaps the
-`current` symlink atomically; installing from `current/` records that stable
-path (never the versioned directory) in `.mcp.json` and the Codex config, so
-re-run the installer on each repo only when you want to repoint it. Running
-`install.sh` from the clone remains the explicit dev opt-in: it prints a note
-that agents will point at a dev tree, which `SQUAD_DEV=1` silences.
+`current` symlink atomically. On a fresh install from `current/`, the project
+launcher resolves `current/dist/index.js` under the running user's Squad home
+at startup. The installer leaves `SQUAD_RUNTIME` out of the repo's `.mcp.json`
+and `opencode.json`. The global Codex registration records the absolute path
+through `current`. These registrations pick up the next release when the
+symlink moves. Running `install.sh` from the clone opts into the dev tree and
+prints a notice, which `SQUAD_DEV=1` silences.
 `squad doctor` checks the configured entries (`.mcp.json` `SQUAD_RUNTIME` in the
 current directory, the Codex `config.toml`): it fails naming any missing package
-and warns when an entry is a dev clone.
+and warns when an entry is a dev clone. A squad server in `.mcp.json` with no
+`SQUAD_RUNTIME` is checked against the launcher's default,
+`${SQUAD_HOME:-~/.local/share/squad}/current/dist/index.js`.
+
+### Installing one version tree per machine (linked mode, host side)
+
+For a fleet where repos should reference one installed copy instead of each
+carrying its own, `install.sh --host` installs the same release build under a
+link root that must sit at the same absolute path on every machine (the
+`INSTALLER-CONTRACT.md` `L1`, `L2` requirements):
+
+```bash
+CI=true pnpm install --frozen-lockfile    # once, in the clone
+sudo mkdir -p /opt/2amlogic && sudo chown "$USER" /opt/2amlogic && sudo chmod u+rwx /opt/2amlogic
+install.sh --host --channel stable        # install this checkout's VERSION; stable -> it
+install.sh --host --list                  # each version and the channels pointing at it
+install.sh --host --activate 0.19.44 --channel canary   # repoint a channel atomically
+install.sh --host --prune                 # remove version trees no channel points at
+```
+
+`<root>/squad/versions/<version>/` is immutable: re-running the same version
+verifies it byte-identical and reports `unchanged`, and a tree that differs is
+refused rather than rewritten, so bump `VERSION` to install a changed build.
+`--root <dir>` overrides the default root, `--dry-run` prints the tree and the
+pointer move without building or writing, and `--host` takes no target repo: it
+never installs into a consumer, prompts, or runs `sudo` — when the root is
+missing or unwritable it prints the command an administrator runs once.
+The host installer uses Perl's `flock` to keep pruning from removing a tree
+while a channel is being set. Activating the previous version is the rollback.
+
+### Linking a consumer repository (linked mode, consumer side)
+
+Once a channel is installed on the host, `install.sh --link` wires a consumer
+repository to `<root>/squad/<channel>/` with committed directory symlinks
+(`INSTALLER-CONTRACT.md` `L3`, `L5`–`L8`; copy mode remains the default):
+
+```bash
+install.sh --link ~/projects/my-repo                     # default channel: stable, --root /opt/2amlogic
+install.sh --link=canary --root /opt/2amlogic ~/projects/my-repo
+install.sh --link --dry-run ~/projects/my-repo           # preflight without writing
+uninstall.sh ~/projects/my-repo                          # remove links & Squad config entries; never touches <root>
+```
+
+**Link layout (`layout_version = 1`: 5 directory symlinks, or 4 with `--no-opencode`):**
+
+| Consumer path | Target through channel |
+|---|---|
+| `.claude/skills/squad` | `<root>/squad/<channel>/skills/squad` |
+| `.agents/skills/squad` | `<root>/squad/<channel>/skills/squad` |
+| `.claude/commands/squad` | `<root>/squad/<channel>/commands/squad` |
+| `.claude/hooks/squad` | `<root>/squad/<channel>/hooks` |
+| `.opencode/commands/squad` | `<root>/squad/<channel>/opencode/commands` *(omitted with `--no-opencode`)* |
+
+OpenCode recursively scans subdirectories under `.opencode/commands/` and honors
+YAML frontmatter `name: squad-<workflow>`, so one directory symlink preserves
+the existing `/squad-join`, `/squad-wait`, and other `/squad-*` command names.
+`install.sh --link` skips machine-wide `npm link` and `squad heal`, and refuses
+before writing — naming every offending file or pin — if any target directory
+contains files Squad did not ship, modified Squad files, or a `resync-ignore`
+pin file.
+
+**Tracked metadata (`L5`):** Linked installs write repo-owned metadata at
+`.claude/squad-install-metadata.json` containing `mode` (`"linked"`),
+`link_root`, `channel`, `layout_version`, and `min_version` (no `version`, no
+`commit`, and no `.install-local.json` C6 sidecar). A four-link install also
+records `"opencode": false` so refresh and uninstall preserve the
+consumer’s OpenCode files, even when they point at the same channel.
+Each installed instruction block in `AGENTS.md` and `CLAUDE.md` carries its
+own content hash. This lets a later release update or remove that block and
+detect edits inside it.
+
+**Missing channel and minimum version (`L6`):** `.mcp.json`, `opencode.json`,
+and `.claude/settings.json` wire version-independent paths through
+`<root>/squad/<channel>/` with a consumer-local check that still runs if the
+channel is absent:
+- If the channel is missing, MCP startup fails closed on stderr naming the link
+  root and the recovery command
+  (`install.sh --host --root <root> --channel <channel>`).
+- Optional notification hooks (`--reentry`, `--inbox`) exit `0` when the
+  channel is missing (Squad ships no safety guards).
+- Before starting the channel launcher, both MCP configurations compare the
+  channel’s `VERSION` with the consumer’s `min_version`. An older channel stops
+  startup with a recovery command. The first linked install records the
+  minimum. Refreshing the install or switching channels or roots preserves it.
+  The installer rejects an older destination before changing any consumer files.
+
+**Resync, uninstall and mode switching (`L7`):**
+- Reached through the skill link, `.claude/skills/squad/scripts/resync-installed.sh`
+  compares consumer `layout_version` with `<root>/squad/<channel>/layout_version`,
+  exiting `0` (`linked: nothing to refresh`) on match and `2` naming the
+  difference otherwise, without writing anything. Re-link with `install.sh --link`.
+- `uninstall.sh <consumer>` unlinks only Squad-owned symlinks (including
+  dangling links), removes Squad's merged-file entries and
+  `.claude/squad-install-metadata.json`, preserves sibling files and user
+  config, and never touches `<root>`. If the Squad MCP server has extra settings
+  such as a timeout or custom environment variables, uninstall names the config
+  and stops before writing. Save or move those settings before retrying.
+- Running `install.sh --link <consumer>` on a copy-mode repo or `install.sh <consumer>`
+  on a linked repo switches modes cleanly and leaves no mix of copied and linked
+  payload behind. If an existing install manages OpenCode, omit `--no-opencode`
+  when switching to linked mode so Squad can migrate its commands and server.
+  If a commented OpenCode config uses the old launcher, move the managed entry
+  into a strict JSON `opencode.json` so Squad can update it during the switch.
+
+**What stays in the consumer (`L8`):**
+- **Merged files** (`.mcp.json`, `opencode.json`, `.claude/settings.json` when
+  opt-in hooks are enabled, `<!-- BEGIN SQUAD -->` blocks in `CLAUDE.md` and
+  `AGENTS.md`, and `.squad/` in `.gitignore`) stay consumer-owned and state no
+  Squad version.
+- **Tracked linked metadata:** `.claude/squad-install-metadata.json`.
+- **Runtime room state:** `.squad/` (local, gitignored). Rooms and personas
+  stay per-consumer; nothing is ever written under `<root>`.
+- **CI workflows:** Squad ships no consumer CI workflows.
 
 ### Healing rooms earlier versions left untracked
 
@@ -430,7 +570,15 @@ Nothing was consumed — run squad_check to read and act on it.
 
 Both hooks are additive and opt-in; `--reentry` and `--inbox` can be installed
 together or separately, and an ordinary refresh keeps whichever is already
-installed.
+installed. Both are installed verbatim and resolve what is specific to the
+consumer at run time, from the project directory Claude Code hands them
+(`CLAUDE_PROJECT_DIR`), so one shipped file serves every consumer: the persona
+is `SQUAD_PERSONA` when set, else the `SQUAD_PERSONA` pin the installer records
+under `mcpServers.squad.env` in `.mcp.json`. Both hooks first look for their
+`dist/` payload beside the script. In copy mode they use `SQUAD_RUNTIME` from
+the environment or the Squad server entry. When a custom launcher supplies
+neither, they use the source recorded in the consumer's local installation
+receipt. The release install is the final fallback.
 
 - **What it surfaces, deliberately narrowly**: unread `@mentions` of this
   persona, unexpired pending/claimed directed review requests, and `@repo`
@@ -454,9 +602,9 @@ installed.
   than on every tool call.
 - **Cost**: at most one peek per `SQUAD_INBOX_INTERVAL_SECONDS` (default `60`;
   `0` peeks on every invocation). Inside that window the bash wrapper
-  short-circuits on the state file's mtime *before* spawning node — about 6 ms
-  on a loaded 8-core Linux box, versus ~50 ms when node runs and ~1 peek/minute
-  that opens SQLite at all. The wrapper's check is skip-only and conservative:
+  checks the state file's mtime before running the inbox payload. An environment
+  persona or an available `jq` lets it skip Node entirely. With neither, Node
+  reads the persona from `.mcp.json`. The wrapper's check is skip-only and conservative:
   `src/inbox.ts`'s `peekDue()` remains the authority.
 - **It never blocks, fails, or creates**: no decision field is ever emitted, a
   malformed payload / missing build / unreadable or locked database / corrupt
@@ -888,6 +1036,15 @@ Science Cards now share their IDs with [research nodes](docs/nodes.md): discover
 them in `squad_join` or `squad node list`, connect dependencies and declared
 committed artifacts, and inspect revision-bound bank provenance. Old cards and
 evidence remain usable; exploratory work stays visible alongside banked results.
+Each revision stores the card fields and the evidence/transition ids reached.
+While building its node summaries, `squad join` reads the revision metadata and
+the current evidence and transition rows but skips the stored snapshot payloads;
+it returns only the summaries (the current revision number, not the lists), so
+those lists can add to the join's work without enlarging its response. The full
+lists, and their effect on response size, belong to `squad node show` and
+`squad_node_get`. `squad node revision <id> <revision>` reads one revision's
+original content, and `squad node compact` shrinks a room whose history earlier
+builds stored in full.
 
 
 ### Authoritative generated outline
@@ -990,10 +1147,10 @@ for what these deterministic checks establish.
 references, `hooks/squad-mcp.mjs` (the project MCP launcher), and (with
 `--reentry`) `hooks/squad-reentry.sh` into every consumer repo, and
 `codex/prompts/squad-*.md` globally into `$CODEX_HOME/prompts/` (default
-`~/.codex/prompts/`); every installed
-`.mcp.json` also runs the compiled MCP server straight out of this repo's
-`src/` (via `dist/`), so a server-behavior change reaches consumers as soon as
-this repo updates. `install-metadata.json` records `VERSION` at install time,
+`~/.codex/prompts/`). A change to the MCP server reaches release installs
+when `current` points to a build containing the change. Checkout-backed
+installs pick it up when the configured checkout's `dist/` is rebuilt.
+`install-metadata.json` records `VERSION` at install time,
 and `/repo:update-tools` compares it against this repo's current `VERSION` to
 detect drift — so a `VERSION` that never moves makes every consumer look
 falsely "current."
@@ -1005,8 +1162,11 @@ falsely "current."
 `package.json`'s `"version"` and the `McpServer` version string in
 `src/mcp.ts` in sync; `pnpm test` enforces this) via `/loom:bump`, or, if the
 change genuinely does not alter installed behavior (a comment, a typo fix, a
-test-only edit), add this exact marker to the PR body or a commit message
-instead:
+test-only edit), add this exact marker to **a commit message in the PR**
+instead. The merge queue's `check-version-bump` run does not see the PR
+body (a `merge_group` event carries no body), so a commit message is the
+queue-safe place; a body-only marker clears the PR check but cannot clear
+the queue:
 
 ```
 <!-- loom:no-surface-change -->

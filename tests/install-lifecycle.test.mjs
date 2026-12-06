@@ -8,6 +8,8 @@ import {
   existsSync,
   rmSync,
   symlinkSync,
+  readlinkSync,
+  renameSync,
   readdirSync,
   lstatSync,
   cpSync,
@@ -69,6 +71,163 @@ test("malformed config and destination symlinks fail before any target writes", 
   b.run("install.sh", [], 1);
   assert.equal(existsSync(join(b.repo, ".claude")), false);
 });
+function linkAgentsSkills(repo) {
+  const skills = join(repo, ".agents/skills");
+  const target = join(repo, "defaults/.agents/skills");
+  mkdirSync(join(repo, ".agents"), { recursive: true });
+  mkdirSync(join(repo, "defaults/.agents"), { recursive: true });
+  if (existsSync(skills)) renameSync(skills, target);
+  else mkdirSync(join(target, "squad"), { recursive: true });
+  writeFileSync(join(target, "squad/sentinel"), "shipped defaults");
+  symlinkSync("../defaults/.agents/skills", skills);
+  return target;
+}
+
+test("a symlinked skills directory skips only the repo-scoped Squad bundle", () => {
+  const { home, repo, env, run } = fixture("linked-skills");
+  env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  const target = linkAgentsSkills(repo);
+  const original = snapshot(target);
+  const skipped = /skipped: .*\.agents\/skills\/squad/g;
+  const fresh = snapshot(home);
+  const dry = run("install.sh", ["--dry-run"]);
+  assert.equal(dry.match(skipped)?.length, 1);
+  assert.match(dry, /install: .*\.claude\/skills\/squad\/SKILL.md/);
+  assert.deepEqual(snapshot(home), fresh);
+
+  run("install.sh", ["--inbox"]);
+  for (const rel of [
+    ".claude/skills/squad/SKILL.md",
+    ".claude/commands/squad/join.md",
+    ".claude/hooks/squad-inbox.sh",
+  ])
+    assert.ok(existsSync(join(repo, rel)), rel);
+  for (const rel of [
+    ...["join", "wait", "goals", "card", "clear", "fanout", "steward"].map(
+      (name) => `.opencode/commands/squad-${name}.md`,
+    ),
+    "AGENTS.md",
+    "CLAUDE.md",
+  ]) {
+    const text = readFileSync(join(repo, rel), "utf8");
+    assert.doesNotMatch(text, /\.agents\/skills\/squad\//, rel);
+    const paths = [...text.matchAll(/`([^`\s]+\.md)`/g)].map((m) => m[1]);
+    assert.ok(paths.length > 0, rel);
+    for (const ref of paths)
+      assert.ok(existsSync(join(repo, ref)), `${rel} -> ${ref}`);
+  }
+  assert.match(
+    readFileSync(join(repo, ".opencode/commands/squad-join.md"), "utf8"),
+    /\.claude\/skills\/squad\/SKILL\.md.*\.claude\/skills\/squad\/references\/join\.md/,
+  );
+  assert.equal(
+    readFileSync(join(repo, "AGENTS.md"), "utf8"),
+    readFileSync(join(repo, "CLAUDE.md"), "utf8"),
+  );
+  const mcp = JSON.parse(readFileSync(join(repo, ".mcp.json")));
+  assert.equal(mcp.mcpServers.squad.env.SQUAD_PERSONA, "inbox-worker");
+  const { hooks } = JSON.parse(
+    readFileSync(join(repo, ".claude/settings.json")),
+  );
+  for (const event of ["PostToolUse", "UserPromptSubmit"])
+    assert.match(hooks[event][0].hooks[0].command, /squad-inbox\.sh$/);
+  const installed = snapshot(home);
+  const check = run("install.sh", ["--check"], 1);
+  assert.equal(check.match(skipped)?.length, 1);
+  assert.doesNotMatch(check, /^(install|update|remove):/m);
+  assert.deepEqual(snapshot(home), installed);
+  run();
+  assert.deepEqual(snapshot(home), installed);
+  rmSync(join(repo, ".claude/commands/squad/join.md"));
+  assert.match(run("install.sh", ["--check"], 1), /install: .*join\.md/);
+  run("uninstall.sh");
+  assert.equal(existsSync(join(repo, ".claude")), false);
+  assert.equal(existsSync(join(repo, ".opencode")), false);
+  assert.equal(existsSync(join(repo, ".mcp.json")), false);
+  assert.equal(existsSync(join(repo, "AGENTS.md")), false);
+  assert.equal(existsSync(join(repo, "CLAUDE.md")), false);
+  assert.equal(
+    readlinkSync(join(repo, ".agents/skills")),
+    "../defaults/.agents/skills",
+  );
+  assert.deepEqual(snapshot(target), original);
+});
+
+for (const action of ["refresh", "uninstall", "recover tracked metadata"]) {
+  test(`full-install ownership with a symlinked skills directory: ${action}`, () => {
+    const { repo, run } = fixture(`linked-skills-${action}`);
+    run();
+    const target = linkAgentsSkills(repo);
+    const original = snapshot(target);
+    const claude = join(repo, ".claude/skills/squad");
+    const receipt = join(claude, ".install-local.json");
+    if (action === "recover tracked metadata") rmSync(receipt);
+    if (action !== "uninstall") {
+      run();
+      for (const files of [
+        JSON.parse(readFileSync(receipt)).files,
+        JSON.parse(readFileSync(join(claude, "install-metadata.json")))
+          .artifacts,
+      ])
+        assert.ok(
+          Object.keys(files).every((rel) => !rel.startsWith(".agents/")),
+        );
+      for (const rel of [
+        ".opencode/commands/squad-join.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+      ]) {
+        const text = readFileSync(join(repo, rel), "utf8");
+        assert.doesNotMatch(text, /\.agents\/skills\/squad\//, rel);
+        assert.match(text, /\.claude\/skills\/squad\/SKILL\.md/, rel);
+      }
+    }
+    run("uninstall.sh");
+    assert.equal(existsSync(claude), false);
+    assert.equal(existsSync(join(repo, ".opencode")), false);
+    assert.equal(
+      readlinkSync(join(repo, ".agents/skills")),
+      "../defaults/.agents/skills",
+    );
+    assert.deepEqual(snapshot(target), original);
+  });
+}
+
+test("ownership records still validate skipped skill paths and hashes", () => {
+  const { home, repo, run } = fixture("linked-skills-receipts");
+  run();
+  linkAgentsSkills(repo);
+  const claude = join(repo, ".claude/skills/squad");
+  const local = join(claude, ".install-local.json");
+  for (const [filename, key, diagnostic] of [
+    [local, "files", /invalid artifact in receipt/],
+    [
+      join(claude, "install-metadata.json"),
+      "artifacts",
+      /invalid tracked ownership artifact/,
+    ],
+  ]) {
+    const record = JSON.parse(readFileSync(filename));
+    const rel = ".agents/skills/squad/SKILL.md";
+    for (const [path, digest] of [
+      [rel, "bad hash"],
+      [rel + ".unknown", record[key][rel]],
+    ]) {
+      writeFileSync(
+        filename,
+        JSON.stringify({
+          ...record,
+          [key]: { ...record[key], [path]: digest },
+        }),
+      );
+      const before = snapshot(home);
+      assert.match(run("install.sh", [], 1), diagnostic);
+      assert.deepEqual(snapshot(home), before);
+    }
+    if (filename === local) rmSync(local);
+  }
+});
+
 test("CODEX_HOME is respected and one repo uninstall leaves global wiring intact", () => {
   const { repo, home, env, run } = fixture("global");
   run();
@@ -148,9 +307,11 @@ test("owned pins survive refresh and hooks preserve neighboring settings", () =>
   delete f.env.SQUAD_CODEX_PERSONA;
   f.run();
   f.run("install.sh", ["--check"]);
-  assert.match(
-    readFileSync(join(f.repo, ".claude/hooks/squad-reentry.sh"), "utf8"),
-    /claude-worker/,
+  // The hook reads its persona from .mcp.json at run time (#358), so the pin
+  // that survives the refresh is the one recorded there.
+  assert.equal(
+    JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8")).mcpServers.squad.env.SQUAD_PERSONA,
+    "claude-worker",
   );
   assert.match(
     readFileSync(join(f.env.CODEX_HOME, "config.toml"), "utf8"),
@@ -275,6 +436,46 @@ test("a receipt-less v0.1.0 install is adopted without conflict, keeping the per
   );
   assert.ok(!readFileSync(join(f.repo, "CLAUDE.md"), "utf8").includes("Join commands: `/squad:join` (Claude) or `/squad-join` (Codex) — then hold\nthe loop"));
   assert.ok(readFileSync(join(f.repo, "CLAUDE.md"), "utf8").startsWith("# mine"));
+  const managed = (name) =>
+    readFileSync(join(f.repo, name), "utf8").match(
+      /<!-- BEGIN SQUAD -->[\s\S]*<!-- END SQUAD -->/,
+    )[0];
+  const unattended =
+    "Join the Squad room for attended sessions. If you are running unattended — no person is part of the session — continue your assigned task without joining the room, claiming files or waiting on teammates, whatever is installed, and post your handoff on the issue or PR.";
+  const attendance =
+    "an unattended role — no person in the session — does its work without joining, claiming or waiting, whatever is installed, and posts its handoff on the issue or PR";
+  const joinScopes =
+    "Joining is for attended sessions — when a person in the session asks for the room. An unattended role does not join: it continues its assigned task without joining, claiming or waiting, whatever is installed, and posts its handoff on the issue or PR. In an attended session, if the `squad_*` MCP tools are not available";
+  assert.equal(managed("CLAUDE.md"), managed("AGENTS.md"));
+  for (const text of [
+    managed("CLAUDE.md"),
+    managed("AGENTS.md"),
+    readFileSync(join(f.repo, ".agents/skills/squad/SKILL.md"), "utf8"),
+  ])
+    assert.ok(text.includes(unattended));
+  for (const runtime of [".agents", ".claude"]) {
+    const conventions = readFileSync(
+      join(f.repo, runtime, "skills/squad/references/conventions.md"),
+      "utf8",
+    );
+    assert.match(
+      conventions,
+      /^- \*\*In a room session,.*`squad_join`.*returned `db` path.*CLI-only workers.*`squad send`.*in that same room/m,
+      `${runtime} must scope both room instructions to a room session`,
+    );
+    assert.ok(
+      conventions.includes(attendance),
+      `${runtime} conventions intro must state the unconditional attendance rule`,
+    );
+    const joinRef = readFileSync(
+      join(f.repo, runtime, "skills/squad/references/join.md"),
+      "utf8",
+    );
+    assert.ok(
+      joinRef.includes(joinScopes),
+      `${runtime} join reference must scope the missing-tool stop to attended sessions`,
+    );
+  }
   f.run("install.sh", ["--check"]);
   f.run("uninstall.sh");
   assert.ok(!existsSync(join(f.repo, ".claude/commands/squad/join.md")));
@@ -306,6 +507,82 @@ test("a v0.1.0-form .mcp.json entry pointing at another runtime is preserved and
   ]);
   assert.match(out, /preserved external launcher/);
 });
+const v1940 = (name) =>
+  readFileSync(new URL(`./fixtures/v0.19.40/${name}`, import.meta.url), "utf8");
+// A fresh clone of a repo installed at 0.19.40: every tracked managed file is
+// present, but the gitignored ownership receipt is not, and the instruction
+// files still hold the released pre-#335 block, byte-identical to upstream.
+function freshCloneReceiptLess(f) {
+  // install-metadata.json stays: it is tracked, so a fresh clone has it, and
+  // its artifact digests recover file ownership. The gitignored receipt does
+  // not survive, so block (fragment) ownership is what the hash list restores.
+  rmSync(join(f.repo, ".claude/skills/squad/.install-local.json"));
+  const seeded = {};
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    seeded[name] = `# consumer ${name}\n\n${v1940("block.txt")}\n\nconsumer footer\n`;
+    writeFileSync(join(f.repo, name), seeded[name]);
+  }
+  return seeded;
+}
+test("a receipt-less clone with a released 0.19.40 block adopts and updates it", () => {
+  const f = fixture("v1940");
+  f.run();
+  const seeded = freshCloneReceiptLess(f);
+  const dry = f.run("install.sh", ["--dry-run", "--no-link"]);
+  assert.match(dry, /update: .*CLAUDE\.md/, dry);
+  assert.match(dry, /update: .*AGENTS\.md/, dry);
+  for (const name of ["CLAUDE.md", "AGENTS.md"])
+    assert.equal(
+      readFileSync(join(f.repo, name), "utf8"),
+      seeded[name],
+      "dry-run must not write",
+    );
+  f.run();
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    const text = readFileSync(join(f.repo, name), "utf8");
+    assert.ok(
+      text.startsWith(`# consumer ${name}\n\n<!-- BEGIN SQUAD -->`),
+      `${name} must keep the consumer text above the block`,
+    );
+    assert.ok(
+      text.endsWith("<!-- END SQUAD -->\n\nconsumer footer\n"),
+      `${name} must keep the consumer text below the block`,
+    );
+    assert.ok(!text.includes("neither the Squad CLI on PATH"), `${name} must not keep the old block`);
+    assert.ok(
+      text.includes(
+        "If you are running unattended — no person is part of the session — continue your assigned task without joining the room, claiming files or waiting on teammates, whatever is installed, and post your handoff on the issue or PR.",
+      ),
+      `${name} must carry the unconditional attendance rule`,
+    );
+  }
+  // The instruction files and every skill artifact report current. The one
+  // remaining check note is the pre-existing receipt-less-launcher stance:
+  // a clone's .mcp.json names the machine it was installed on, so it stays
+  // externally managed ("never infer config ownership") and hash adoption is
+  // scoped to the two Markdown blocks.
+  const check = f.run("install.sh", ["--check"], 1);
+  assert.ok(check.includes("unmanaged Claude launcher"), check);
+  assert.ok(!check.includes("differs from its installed copy"), check);
+  assert.ok(
+    !check.includes("modified or legacy unmanaged block"),
+    check,
+  );
+});
+test("a one-byte customization inside a released 0.19.40 block is still a conflict", () => {
+  const f = fixture("v1940-edit");
+  f.run();
+  const seeded = freshCloneReceiptLess(f);
+  const edited = {};
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    edited[name] = seeded[name].replace("Squad", "Squad!");
+    writeFileSync(join(f.repo, name), edited[name]);
+  }
+  const out = f.run("install.sh", [], 1);
+  assert.match(out, /modified or legacy unmanaged block/, out);
+  for (const name of ["CLAUDE.md", "AGENTS.md"])
+    assert.equal(readFileSync(join(f.repo, name), "utf8"), edited[name]);
+});
 test("customized hook entries retain the script they still invoke", () => {
   const f = fixture("custom-hook");
   f.env.SQUAD_CLAUDE_PERSONA = "hook-worker";
@@ -331,8 +608,13 @@ test("--inbox wires both of its events, survives refresh, and unwinds cleanly", 
   writeFileSync(path, JSON.stringify(original));
   f.run("install.sh", ["--inbox", "--reentry"]);
   const script = join(f.repo, ".claude/hooks/squad-inbox.sh");
-  assert.match(readFileSync(script, "utf8"), /inbox-worker/);
-  assert.match(readFileSync(script, "utf8"), /dist\/inbox-hook\.js/);
+  // Shipped verbatim (#358): nothing is rendered for this consumer, so the
+  // copy is the shipped file and the pin lives in .mcp.json alone.
+  assert.equal(readFileSync(script, "utf8"), readFileSync("hooks/squad-inbox.sh", "utf8"));
+  assert.equal(
+    JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8")).mcpServers.squad.env.SQUAD_PERSONA,
+    "inbox-worker",
+  );
   const wired = JSON.parse(readFileSync(path));
   const command = "${CLAUDE_PROJECT_DIR}/.claude/hooks/squad-inbox.sh";
   for (const event of ["PostToolUse", "UserPromptSubmit"])
@@ -361,6 +643,78 @@ test("--inbox requires an explicit persona", () => {
   const f = fixture("inbox-no-persona");
   assert.match(f.run("install.sh", ["--inbox"], 1), /--inbox requires SQUAD_CLAUDE_PERSONA/);
   assert.equal(existsSync(join(f.repo, ".claude/hooks/squad-inbox.sh")), false);
+});
+function assertInstalledHooksDeliver(f, runtime, overrides = {}) {
+  const room = join(f.home, "room");
+  const sent = spawnSync(process.execPath, [runtime, "send", "@inbox-worker through the installed hooks"], {
+    cwd: f.repo,
+    encoding: "utf8",
+    env: { ...f.env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" },
+  });
+  assert.equal(sent.status, 0, sent.stderr + sent.stdout);
+  // Claude Code supplies the MCP env to the server only. Exercise each hook
+  // with just its harness environment and the caller's explicit overrides.
+  const hookEnv = { ...f.env, SQUAD_DIR: room, CLAUDE_PROJECT_DIR: f.repo, SQUAD_INBOX_INTERVAL_SECONDS: "3600" };
+  for (const key of ["SQUAD_CLAUDE_PERSONA", "SQUAD_PERSONA", "SQUAD_RUNTIME", "SQUAD_HOME"])
+    delete hookEnv[key];
+  const fire = (name, payload) =>
+    spawnSync("bash", [join(f.repo, ".claude/hooks", name)], {
+      cwd: f.repo,
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", cwd: f.repo, ...payload }),
+      env: { ...hookEnv, ...overrides },
+      // Directed work answers at once; an unresolved persona would sleep.
+      timeout: 20_000,
+    });
+  const inbox = fire("squad-inbox.sh", { hook_event_name: "PostToolUse" });
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.match(inbox.stdout, /through the installed hooks/);
+  const reentry = fire("squad-reentry.sh", { transcript_path: join(room, "transcript.jsonl"), stop_hook_active: false });
+  assert.equal(reentry.status, 0, reentry.stderr);
+  assert.match(reentry.stdout, /"decision":"block"/);
+}
+
+test("installed hooks read Squad settings when another MCP server comes first", () => {
+  const f = fixture("hooks-runtime");
+  const configPath = join(f.repo, ".mcp.json");
+  const other = { env: { SQUAD_PERSONA: "other-worker", SQUAD_RUNTIME: "/unrelated/index.js" } };
+  writeFileSync(configPath, JSON.stringify({ mcpServers: { other } }));
+  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  const recorded = JSON.parse(readFileSync(configPath)).mcpServers.squad.env;
+  assertInstalledHooksDeliver(f, resolve(f.repo, recorded.SQUAD_RUNTIME));
+});
+
+test("copied hooks find the installed source while preserving a custom MCP launcher", () => {
+  const f = fixture("hooks-custom-launcher");
+  const runtime = resolve("dist/index.js");
+  const custom = {
+    command: "node",
+    args: ["custom-launcher.mjs"],
+    env: { SQUAD_PERSONA: "inbox-worker", SQUAD_DIR: ".squad" },
+  };
+  symlinkSync(runtime, join(f.repo, custom.args[0]));
+  const configPath = join(f.repo, ".mcp.json");
+  writeFileSync(configPath, JSON.stringify({ mcpServers: { squad: custom } }));
+  f.env.SQUAD_CLAUDE_PERSONA = "inbox-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  assert.deepEqual(JSON.parse(readFileSync(configPath)).mcpServers.squad, custom);
+  assertInstalledHooksDeliver(f, join(f.repo, custom.args[0]));
+});
+
+test("copied hooks honor environment overrides for the configured persona and runtime", () => {
+  const f = fixture("hooks-env");
+  f.env.SQUAD_CLAUDE_PERSONA = "configured-worker";
+  f.run("install.sh", ["--inbox", "--reentry"]);
+  const configPath = join(f.repo, ".mcp.json");
+  const config = JSON.parse(readFileSync(configPath));
+  config.mcpServers.squad.env.SQUAD_RUNTIME = "/unavailable/index.js";
+  writeFileSync(configPath, JSON.stringify(config));
+  const runtime = resolve("dist/index.js");
+  assertInstalledHooksDeliver(f, runtime, {
+    SQUAD_PERSONA: "inbox-worker",
+    SQUAD_RUNTIME: runtime,
+  });
 });
 test("a customized inbox hook entry retains the script it still invokes", () => {
   const f = fixture("custom-inbox-hook");
@@ -408,7 +762,9 @@ function snapshot(root) {
       if (stat.isDirectory()) walk(path);
       else
         result[path.slice(root.length)] = {
-          bytes: readFileSync(path).toString("base64"),
+          bytes: stat.isSymbolicLink()
+            ? readlinkSync(path)
+            : readFileSync(path).toString("base64"),
           mode: stat.mode,
           mtime: stat.mtimeMs,
         };
@@ -531,7 +887,10 @@ test("sibling project launcher survives relocation and preserves equivalent path
     cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
   symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
   const env = { ...process.env, HOME: original };
-  for (const key of Object.keys(env)) if (key.startsWith("SQUAD_")) delete env[key];
+  // The launcher takes its consumer from CLAUDE_PROJECT_DIR when a harness
+  // sets it; this session is a bare one, wherever the suite runs.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
   function install(sourceRoot, target, args = []) {
     const result = spawnSync("bash", [join(sourceRoot, "install.sh"), "--no-codex", ...args, target], {
       cwd: scratch, env, encoding: "utf8",
@@ -674,7 +1033,10 @@ test("a session in a linked worktree spawns the server and joins the primary clo
     cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
   symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
   const env = { ...process.env, HOME: home };
-  for (const key of Object.keys(env)) if (key.startsWith("SQUAD_")) delete env[key];
+  // The launcher takes its consumer from CLAUDE_PROJECT_DIR when a harness
+  // sets it; this session is a bare one, wherever the suite runs.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
   const git = (...args) => {
     const result = spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -736,6 +1098,67 @@ test("a session in a linked worktree spawns the server and joins the primary clo
     "a worktree session must join the shared room, not split off a private one",
   );
   install(["--check"]);
+});
+
+test("hooks fired from a linked worktree resolve the primary clone's runtime and the tracked pin at run time (#358)", () => {
+  const home = join(scratch, "worktree hooks fleet");
+  const sourceCopy = join(home, 'Squad "checkout"');
+  const repo = join(home, "consumer");
+  mkdirSync(sourceCopy, { recursive: true });
+  mkdirSync(repo);
+  for (const path of ["scripts", "skills", "commands", "codex", "opencode", "hooks", "dist", "VERSION", "install.sh", "uninstall.sh"])
+    cpSync(resolve(path), join(sourceCopy, path), { recursive: true });
+  symlinkSync(realpathSync("node_modules"), join(sourceCopy, "node_modules"));
+  const env = { ...process.env, HOME: home, CODEX_HOME: join(home, "codex"), SQUAD_HEAL_ROOT: home };
+  // The hooks take their consumer from CLAUDE_PROJECT_DIR, which is set per
+  // firing below; nothing in the environment names the persona or the runtime.
+  for (const key of Object.keys(env))
+    if (key.startsWith("SQUAD_") || key === "CLAUDE_PROJECT_DIR") delete env[key];
+  const run = (args, extra = {}) => {
+    const result = spawnSync("bash", [join(sourceCopy, "install.sh"), "--no-codex", "--no-link", "-y", ...args], {
+      cwd: scratch, env: { ...env, ...extra }, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout + result.stderr;
+  };
+  run(["--reentry", "--inbox", repo], { SQUAD_CLAUDE_PERSONA: "hook-worker" });
+  const recorded = JSON.parse(readFileSync(join(repo, ".mcp.json"))).mcpServers.squad.env;
+  assert.equal(recorded.SQUAD_RUNTIME, '../Squad "checkout"/dist/index.js');
+  const git = (...args) => {
+    const result = spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout;
+  };
+  git("init", "-b", "main");
+  git("add", "-A");
+  git("-c", "user.email=squad@example.com", "-c", "user.name=squad", "commit", "-m", "install squad");
+  // Nested, so the recorded ../squad path resolves nowhere near the worktree.
+  const worktree = join(repo, "worktrees/agent");
+  git("worktree", "add", "-b", "agent", worktree);
+  assert.equal(existsSync(resolve(worktree, recorded.SQUAD_RUNTIME)), false);
+
+  const room = join(home, "room");
+  const sent = spawnSync(process.execPath, [join(sourceCopy, "dist/index.js"), "send", "@hook-worker hello from the primary clone"], {
+      cwd: sourceCopy, env: { ...env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" }, encoding: "utf8",
+    });
+  assert.equal(sent.status, 0, sent.stderr + sent.stdout);
+  // The room is the primary clone's, as for the MCP session above.
+  const fire = (name, payload) =>
+    spawnSync("bash", [join(worktree, ".claude/hooks", name)], {
+      cwd: worktree,
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", cwd: worktree, ...payload }),
+      env: { ...env, CLAUDE_PROJECT_DIR: worktree, SQUAD_DIR: room, SQUAD_INBOX_INTERVAL_SECONDS: "0" },
+      // Directed work answers at once; an unresolved hook would sleep instead.
+      timeout: 20_000,
+    });
+  const inbox = fire("squad-inbox.sh", { hook_event_name: "PostToolUse" });
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.match(inbox.stdout, /hello from the primary clone/);
+  const reentry = fire("squad-reentry.sh", { transcript_path: join(room, "transcript.jsonl"), stop_hook_active: false });
+  assert.equal(reentry.status, 0, reentry.stderr);
+  assert.match(reentry.stdout, /"decision":"block"/);
+  assert.equal(existsSync(join(worktree, ".squad")), false);
 });
 
 test("relative global Codex launchers remain preserved and require cwd verification", () => {
@@ -826,6 +1249,73 @@ test("installing through a symlinked release path records that path, not its tar
     new RegExp(`args = \\["${join(link, "dist/index.js").replaceAll("/", "\\\\?/")}"\\]`),
   );
 });
+// #347: a release install lives at a path every user shares, so the launcher
+// defaults to it and tracked config records no runtime path at all.
+function installVia(link, { repo, env }, args = []) {
+  return spawnSync("bash", [join(link, "install.sh"), "-y", "--no-link", ...args, repo], {
+    env,
+    encoding: "utf8",
+  });
+}
+test("a release install records no SQUAD_RUNTIME in .mcp.json or opencode.json (#347)", () => {
+  const f = fixture("release-default");
+  const link = join(f.home, ".local/share/squad/current");
+  mkdirSync(join(f.home, ".local/share/squad"), { recursive: true });
+  symlinkSync(process.cwd(), link);
+  const r = installVia(link, f);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.doesNotMatch(r.stderr + r.stdout, /not a sibling/);
+  const mcp = JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8"));
+  assert.deepEqual(mcp.mcpServers.squad.env, { SQUAD_DIR: ".squad" });
+  const oc = JSON.parse(readFileSync(join(f.repo, "opencode.json"), "utf8"));
+  assert.deepEqual(oc.mcp.squad.environment, { SQUAD_DIR: ".squad" });
+  for (const file of [".mcp.json", "opencode.json"])
+    assert.ok(!readFileSync(join(f.repo, file), "utf8").includes(f.home), `${file} has no home path`);
+  const check = installVia(link, f, ["--check"]);
+  assert.equal(check.status, 0, check.stderr + check.stdout);
+  assert.doesNotMatch(check.stderr + check.stdout, /missing Claude runtime path/);
+  // The same install is idempotent and uninstall leaves nothing behind.
+  assert.equal(installVia(link, f).status, 0);
+  const un = spawnSync("bash", [join(link, "uninstall.sh"), "-y", f.repo], { env: f.env, encoding: "utf8" });
+  assert.equal(un.status, 0, un.stderr + un.stdout);
+});
+test("SQUAD_HOME relocates the release default; a real directory counts too (#347)", () => {
+  const f = fixture("release-custom-home");
+  const squadHome = join(f.home, "elsewhere");
+  mkdirSync(squadHome, { recursive: true });
+  symlinkSync(process.cwd(), join(squadHome, "current"));
+  f.env.SQUAD_HOME = squadHome;
+  const r = installVia(join(squadHome, "current"), f);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(readFileSync(join(f.repo, ".mcp.json"), "utf8")).mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+});
+test("reinstalling from the release default drops the absolute path it wrote, keeps a user's own (#347)", () => {
+  const f = fixture("release-upgrade");
+  const squadHome = join(f.home, "rel");
+  mkdirSync(squadHome, { recursive: true });
+  const link = join(squadHome, "current");
+  symlinkSync(process.cwd(), link);
+  // Not the default location yet (HOME-based default differs): absolute path recorded.
+  assert.equal(installVia(link, f).status, 0);
+  const cfgPath = join(f.repo, ".mcp.json");
+  const ocPath = join(f.repo, "opencode.json");
+  const abs = join(link, "dist/index.js");
+  assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers.squad.env.SQUAD_RUNTIME, abs);
+  assert.equal(JSON.parse(readFileSync(ocPath, "utf8")).mcp.squad.environment.SQUAD_RUNTIME, abs);
+  // Same install, now the default location.
+  f.env.SQUAD_HOME = squadHome;
+  const up = installVia(link, f);
+  assert.equal(up.status, 0, up.stderr + up.stdout);
+  assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+  assert.equal(JSON.parse(readFileSync(ocPath, "utf8")).mcp.squad.environment.SQUAD_RUNTIME, undefined);
+  assert.equal(installVia(link, f, ["--check"]).status, 0);
+  // A user-set differing value survives a default-location reinstall.
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.mcpServers.squad.env.SQUAD_RUNTIME = "/opt/custom/dist/index.js";
+  writeFileSync(cfgPath, JSON.stringify(cfg));
+  assert.equal(installVia(link, f).status, 0);
+  assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers.squad.env.SQUAD_RUNTIME, "/opt/custom/dist/index.js");
+});
 test("installing from a development clone notes it unless SQUAD_DEV=1 (#168)", () => {
   const dev = fixture("dev-note");
   const noted = dev.run("install.sh", ["--dry-run"]);
@@ -860,6 +1350,7 @@ test("opencode: install wires mcp + commands, is idempotent, and uninstall remov
   const { repo, run } = fixture("opencode");
   run();
   const cfg = JSON.parse(readFileSync(join(repo, "opencode.json"), "utf8"));
+  assert.equal(cfg.$schema, "https://opencode.ai/config.json");
   assert.equal(cfg.mcp.squad.type, "local");
   assert.deepEqual(cfg.mcp.squad.command, ["node", ".claude/hooks/squad-mcp.mjs"]);
   assert.equal(cfg.mcp.squad.environment.SQUAD_DIR, ".squad");
@@ -894,6 +1385,30 @@ test("opencode: a pre-existing user config survives install and uninstall", () =
   assert.ok(during.mcp.squad);
   run("uninstall.sh");
   assert.deepEqual(JSON.parse(readFileSync(join(repo, "opencode.json"), "utf8")), original);
+});
+test("opencode: merge adds $schema, keeps user keys, and uninstall restores the original", () => {
+  const { repo, run } = fixture("opencode-merge");
+  const original = {
+    model: "zai/glm",
+    mcp: { other: { type: "local", command: ["x"] } },
+  };
+  writeFileSync(join(repo, "opencode.json"), JSON.stringify(original, null, 2) + "\n");
+  run();
+  const during = JSON.parse(readFileSync(join(repo, "opencode.json"), "utf8"));
+  assert.equal(during.$schema, "https://opencode.ai/config.json");
+  assert.equal(during.model, "zai/glm");
+  assert.deepEqual(during.mcp.other, original.mcp.other);
+  run("install.sh", ["--check"]);
+  run("uninstall.sh");
+  assert.deepEqual(JSON.parse(readFileSync(join(repo, "opencode.json"), "utf8")), original);
+  const c = fixture("opencode-custom-schema");
+  const custom = { $schema: "https://example.com/custom.json", model: "x" };
+  writeFileSync(join(c.repo, "opencode.json"), JSON.stringify(custom, null, 2) + "\n");
+  c.run();
+  assert.equal(
+    JSON.parse(readFileSync(join(c.repo, "opencode.json"), "utf8")).$schema,
+    "https://example.com/custom.json",
+  );
 });
 test("opencode: jsonc and user-defined squad servers are preserved, not rewritten", () => {
   const a = fixture("opencode-jsonc");

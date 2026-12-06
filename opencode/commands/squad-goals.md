@@ -1,4 +1,5 @@
 ---
+name: squad-goals
 description: Show the squad's shared goal board, or add goals from the arguments
 ---
 
