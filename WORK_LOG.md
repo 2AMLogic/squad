@@ -4,7 +4,67 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Archives
 
+- [2026-10](work_log/WORK_LOG_2026-10.md)
 - [2026-09](work_log/WORK_LOG_2026-09.md)
+
+## Entries
+
+### 2026-12-06
+
+- **PR #300**: feat: accept 'squad review request' as alias of 'review open'
+- **Issue #295** (closed): squad review request is not a verb; point users at review open
+
+### 2026-12-05
+
+- **PR #392**: refactor: share one supervised launcher across codex, opencode and claude adapters
+- **PR #390**: docs: refresh roadmap to main 7098e67, VERSION 0.19.52
+- **PR #389**: refactor: extract goals and claims from core.ts into src/board.ts
+- **PR #386**: feat: add install.sh --link consumer links, metadata and resync
+- **Issue #391** (closed): Deduplicate agent adapter child-process launchers
+- **Issue #388** (closed): Refresh docs/ROADMAP.md: Now items #310/#311 shipped, VERSION 0.19.52, linked install mode, opencode parity
+- **Issue #387** (closed): Extract the goals and advisory-claims domain from src/core.ts into src/board.ts
+- **Issue #357** (closed): Linked install mode: channels at a fixed root and consumer links
+- **Issue #360** (closed): Linked install: consumer links, metadata, fail-closed wiring, resync/uninstall (L3, L5-L8)
+
+### 2026-12-04
+
+- **PR #362**: feat: resolve the launcher's consumer and the hooks' persona and payload at run time
+- **PR #385**: docs(nodes): extend snapshot cutoff to 0.19.49, clarify join reads
+- **PR #379**: fix: store node revisions by cutoff instead of embedding evidence
+- **PR #381**: fix: keep Squad build artifacts during Loom deep cleans
+- **PR #383**: fix(inbox): point every mid-turn notice at squad_check only
+- **PR #361**: feat: add install.sh --host for immutable version trees and channel pointers
+- **PR #367**: fix: skip the repo skill bundle when .agents/skills is a symlink
+- **Issue #358** (closed): Linked install: consumer-independent hooks and launcher (L4)
+- **Issue #384** (closed): Correct the affected versions and join behavior in the node recovery guide
+- **Issue #378** (closed): node_revisions grows O(n²) and is loaded whole: 7.5 GB room DB OOMs join and the MCP server
+- **Issue #380** (closed): .loom/config.json: set clean.keepBuildArtifacts so the fleet deep clean keeps squad's node_modules
+- **Issue #382** (closed): Drop the invalid review command from mid-turn inbox notices
+- **Issue #359** (closed): Linked install: host install, version trees and channels (L1, L2)
+- **Issue #366** (closed): install.sh aborts entirely when .agents/skills is a symlink (Loom source repo); no way to skip that artifact
+
+### 2026-12-03
+
+- **PR #374**: fix: account for expired requests in room review diagnostics
+- **PR #377**: refactor: extract research-node lifecycle into src/nodes.ts
+- **PR #375**: refactor: recognize standard CLI commands from the usage table
+- **Issue #372** (closed): Share the live node-review check between the steward and room doctor
+- **Issue #376** (closed): Extract the research-node lifecycle domain from src/core.ts into src/nodes.ts
+- **Issue #373** (closed): Reuse CLI usage keys in knownCommand
+
+### 2026-12-02
+
+- **PR #370**: fix: share the Codex Squad table lookup across doctor checks
+- **PR #371**: fix: select Codex rollout once for wake handle and turn outcome
+- **PR #365**: refactor: extract steward domain from core.ts into src/steward.ts
+- **Issue #368** (closed): Use one Codex table matcher for both doctor checks
+- **Issue #369** (closed): Select the Codex rollout once for the wake handle and turn outcome
+- **Issue #363** (closed): Extract the steward domain from src/core.ts into its own module
+- **Issue #364** (closed): install.sh --host --dry-run reports success for a link root the real run refuses
+
+### 2026-11-29
+
+- **PR #356**: chore: resync installed Loom surfaces
 
 ### 2026-11-25
 
@@ -216,66 +276,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 ### 2026-10-08
 
 - **Issue #120** (closed): Agents from different workstreams post under one persona, so room attribution breaks
-
-### 2026-10-06
-
-- **PR #145**: feat: route replies to cross-room requests back to the asking room (#144)
-- **PR #142**: Squad room is the default channel; built-in cross-session messaging is pointer/fallback (#141)
-- **Issue #144** (closed): Cross-room replies: route answers to a --room send back to the sender's room
-- **Issue #141** (closed): Know about Claude's built-in cross-session messaging, but keep the squad room the default when installed — so history survives for later joiners (e.g. Codex)
-
-### 2026-10-03
-
-- **PR #140**: feat: add squad heal and run it from install/update (#132)
-- **PR #139**: who/squad_join/squad_check: list live sessions of a shared persona separately (#136)
-- **PR #138**: Record posting session_id on messages (schema v10)
-- **PR #137**: docs: out-of-cast agents post under own persona/room or not at all
-- **PR #133**: feat: squad send --room <repo-path> (#123)
-- **Issue #136** (closed): who/squad_join/squad_check: list live sessions of a shared persona separately
-- **Issue #135** (closed): Record posting session_id on messages (schema bump, send, export/import)
-- **Issue #134** (closed): Docs: how an agent outside a room's cast should post (own persona, own room, or not at all)
-- **Issue #132** (closed): Rooms created before #111's fix never heal: ensureRoomIgnored only runs when the room is reopened
-- **Issue #123** (closed): squad send --room <repo-path>: cross-repo addressing, and refuse to create a room nobody watches
-
-### 2026-10-02
-
-- **PR #131**: fix: sub-action --help/-h prints usage (#130)
-- **PR #129**: fix: answer `squad <cmd> --help` with usage instead of running the command
-- **PR #127**: fix: thread the hooks' stdin session_id into Squad construction
-- **PR #125**: fix: honour a caller-supplied session id for explicit personas (#124)
-- **PR #121**: feat: mid-turn inbox delivery via opt-in PostToolUse/UserPromptSubmit hook
-- **Issue #130** (closed): squad goals add --help adds a goal named "--help": sub-action flags are still content
-- **Issue #126** (closed): Thread hook-supplied session_id into Squad construction in inbox-hook.ts / reentry-hook.ts
-- **Issue #124** (closed): Explicit-persona Squad instances mint a new presence session row per process, ignoring SQUAD_SESSION_ID
-- **Issue #119** (closed): squad send --help posts "--help" to the room as human
-- **Issue #118** (closed): Mid-turn inbox delivery: opt-in PostToolUse/UserPromptSubmit hook that surfaces directed messages to a busy agent
-
-### 2026-09-30
-
-- **PR #117**: feat: squad relay CLI, status, and opportunistic MCP relay hook (#109 Phase 2)
-- **PR #116**: fix: keep .squad/ out of git from the runtime that creates it
-- **PR #115**: feat: relay room messages to an OTLP logs endpoint via a cursor-based outbox
-- **PR #110**: chore(deps): bump vulnerable transitive deps (15 Dependabot alerts)
-- **PR #93**: chore(deps): bump the npm-minor-patch group across 1 directory with 2 updates
-- **Issue #113** (closed): Relay CLI, opportunistic hook, status, and docs (#109 Phase 2)
-- **Issue #112** (closed): Relay engine: outbox schema, OTLP sink, and delivery core (#109 Phase 1)
-- **Issue #111** (closed): squad writes its .squad/ SQLite database into repo checkouts, untracked and not ignored
-- **Issue #109** (closed): Relay room messages to a remote observability host (SigNoz/OTLP) for dashboard viewing
-
-### 2026-09-28
-
-- **PR #108**: docs(conventions): add room-visibility rule for non-participants
-- **PR #106**: fix: room-split advisory no longer fires when SQUAD_DIR is set explicitly
-- **PR #105**: fix: raise installed-parity test timeout to fit its real cost
-- **PR #104**: docs(conventions): three room rules from a two-agent session
-- **PR #102**: test(doctor): probe missing dependencies from a dist copy outside the repo
-- **PR #100**: fix: spawn the MCP server through an in-repo launcher so linked worktrees work
-- **PR #98**: feat(identity): name automatic agents <label>-<4 random hex>
-- **Issue #107** (closed): conventions: the room is invisible to agents outside it, so negotiated decisions need repo state
-- **Issue #103** (closed): Room-split advisory fires even when SQUAD_DIR is set explicitly
-- **Issue #101** (closed): tests/doctor.test.mjs fails when the suite is run from a linked git worktree
-- **Issue #99** (closed): Tests: installed-parity exceeds its 30s timeout; node_modules-degradation tests fail from nested worktrees
-- **Issue #97** (closed): conventions: three rules from a two-agent session (yielding collisions, claiming the wrong object, swallowed failures)
-- **Issue #96** (closed): Automatic agent identity: use <label>-<short random hex> and populate the label
-- **Issue #95** (closed): Relative MCP server path in .mcp.json cannot resolve from a linked worktree
 
