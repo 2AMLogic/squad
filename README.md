@@ -662,9 +662,10 @@ time, and each persona's wake handle (usable / missing / other-host / opted-out)
 `squad agent <runtime>` (`codex`, `claude`, `opencode`) is the entry point for
 the foreground re-entry supervisor described below; `squad agent <runtime>
 --help` lists that runtime's flags. `squad doctor` reports, per adapter, whether
-the runtime binary is found and whether a re-entry state file exists. A binary
-being present is not live verification: the claude and opencode adapters are
-still awaiting live-host checks (#265).
+the runtime binary is found and whether a re-entry state file exists. A live
+check confirmed that the Claude adapter can start and resume a session. The
+opencode adapter still needs a successful fresh and resumed model turn.
+[Live verification in #265](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844)
 
 **Migrating**: `squad codex-reentry` still works, with unchanged flags, stdout
 and exit codes, and now prints a one-line deprecation note to stderr; use
