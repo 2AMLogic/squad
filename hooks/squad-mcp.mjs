@@ -91,14 +91,18 @@ function mainWorktreeRoot(dir) {
  * The consumer repository this launcher serves — never this file's own
  * location (#357). The search starts at the harness's project directory
  * (`CLAUDE_PROJECT_DIR`), else the working directory, which may be a
- * subdirectory, and stops at the nearest `.mcp.json` or `.git`. A directory
- * with neither anywhere above it is its own consumer.
+ * subdirectory, and stops at the nearest `.mcp.json`, `.agents/mcp_config.json`,
+ * or `.git`. A directory with none anywhere above it is its own consumer.
  */
 function consumerRoot() {
   const start = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
   let dir = start;
   for (;;) {
-    if (existsSync(join(dir, ".mcp.json")) || existsSync(join(dir, ".git")))
+    if (
+      existsSync(join(dir, ".mcp.json")) ||
+      existsSync(join(dir, ".agents", "mcp_config.json")) ||
+      existsSync(join(dir, ".git"))
+    )
       return dir;
     const parent = dirname(dir);
     if (parent === dir) return start;
@@ -116,18 +120,21 @@ const roots =
   primaryRoot === consumer ? [consumer] : [primaryRoot, consumer];
 
 /**
- * `mcpServers.squad.env` from the first readable `.mcp.json` among the roots,
- * or {}. Some harnesses start the launcher bare, without the env block Claude
- * Code would pass; the value lives in `.mcp.json`, so read it from there.
+ * `mcpServers.squad.env` from the first readable `.mcp.json` or
+ * `.agents/mcp_config.json` among the roots, or {}. Some harnesses start the
+ * launcher bare, without the env block Claude Code would pass; the value lives
+ * in the workspace MCP config, so read it from there.
  */
 function mcpJsonEnv() {
   for (const root of [consumer, primaryRoot]) {
-    try {
-      const env = JSON.parse(readFileSync(join(root, ".mcp.json"), "utf8"))
-        ?.mcpServers?.squad?.env;
-      if (env && typeof env === "object") return env;
-    } catch {
-      // missing or malformed — try the next root
+    for (const rel of [".mcp.json", join(".agents", "mcp_config.json")]) {
+      try {
+        const env = JSON.parse(readFileSync(join(root, rel), "utf8"))
+          ?.mcpServers?.squad?.env;
+        if (env && typeof env === "object" && !Array.isArray(env)) return env;
+      } catch {
+        // missing or malformed — try the next config / root
+      }
     }
   }
   return {};

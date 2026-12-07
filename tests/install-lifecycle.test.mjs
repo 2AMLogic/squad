@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-const scratch = mkdtempSync(join(tmpdir(), "squad-lifecycle-"));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "squad-lifecycle-")));
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
 function fixture(name) {
   const home = join(scratch, name),
@@ -34,6 +34,8 @@ function fixture(name) {
   };
   delete env.SQUAD_CLAUDE_PERSONA;
   delete env.SQUAD_CODEX_PERSONA;
+  delete env.SQUAD_OPENCODE_PERSONA;
+  delete env.SQUAD_ANTIGRAVITY_PERSONA;
   const run = (script = "install.sh", args = [], code = 0) => {
     const result = spawnSync(
       "bash",
@@ -1426,4 +1428,123 @@ test("opencode: jsonc and user-defined squad servers are preserved, not rewritte
   assert.deepEqual(JSON.parse(readFileSync(join(b.repo, "opencode.json"), "utf8")).mcp.squad.command, ["mine"]);
   b.run("uninstall.sh");
   assert.deepEqual(JSON.parse(readFileSync(join(b.repo, "opencode.json"), "utf8")).mcp.squad.command, ["mine"]);
+});
+
+const ANTIGRAVITY_EAGER_TOOLS = [
+  "squad_join",
+  "squad_send",
+  "squad_check",
+  "squad_leave",
+  "squad_claim",
+  "squad_release",
+  "squad_claims",
+  "squad_goals",
+];
+
+test("antigravity: install wires .agents/mcp_config.json with eager core tools, timeoutSeconds, and persona pin, and uninstall removes it (#397)", () => {
+  const { repo, env, run } = fixture("antigravity");
+  env.SQUAD_ANTIGRAVITY_PERSONA = "ag-worker";
+  run();
+  const cfgPath = join(repo, ".agents/mcp_config.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  assert.equal(cfg.mcpServers.squad.command, "node");
+  assert.deepEqual(cfg.mcpServers.squad.args, [".claude/hooks/squad-mcp.mjs"]);
+  assert.equal(cfg.mcpServers.squad.env.SQUAD_DIR, ".squad");
+  assert.ok(cfg.mcpServers.squad.env.SQUAD_RUNTIME);
+  assert.equal(cfg.mcpServers.squad.env.SQUAD_PERSONA, "ag-worker");
+  assert.equal(cfg.mcpServers.squad.timeoutSeconds, 300);
+  assert.deepEqual(
+    cfg.mcpServers.squad.tools,
+    Object.fromEntries(ANTIGRAVITY_EAGER_TOOLS.map((t) => [t, { eager: true }])),
+  );
+
+  // Owned persona pin survives refresh when env var is omitted.
+  delete env.SQUAD_ANTIGRAVITY_PERSONA;
+  run();
+  assert.equal(
+    JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers.squad.env.SQUAD_PERSONA,
+    "ag-worker",
+  );
+  run("install.sh", ["--check"]);
+  run("uninstall.sh");
+  assert.equal(existsSync(cfgPath), false);
+  assert.equal(existsSync(join(repo, ".agents")), false);
+});
+
+test("antigravity: --no-antigravity skips .agents/mcp_config.json while preserving previously owned entries until uninstall (#397)", () => {
+  const { repo, run } = fixture("antigravity-skip");
+  run("install.sh", ["--no-antigravity"]);
+  assert.equal(existsSync(join(repo, ".agents/mcp_config.json")), false);
+  assert.ok(existsSync(join(repo, ".agents/skills/squad/SKILL.md")));
+  run("install.sh", ["--check", "--no-antigravity"]);
+
+  // Full install writes .agents/mcp_config.json; later --no-antigravity refresh preserves ownership for uninstall.
+  run();
+  assert.ok(existsSync(join(repo, ".agents/mcp_config.json")));
+  run("install.sh", ["--no-antigravity"]);
+  assert.ok(existsSync(join(repo, ".agents/mcp_config.json")));
+  run("uninstall.sh");
+  assert.equal(existsSync(join(repo, ".agents/mcp_config.json")), false);
+  assert.equal(existsSync(join(repo, ".agents")), false);
+});
+
+test("antigravity: unrelated servers, custom squad launchers, and unparseable .agents/mcp_config.json are preserved (#397)", () => {
+  // 1. Pre-existing unrelated server survives install and uninstall.
+  const a = fixture("antigravity-user");
+  mkdirSync(join(a.repo, ".agents"), { recursive: true });
+  const original = {
+    mcpServers: {
+      other: { command: "other-mcp", args: ["--serve"] },
+    },
+  };
+  writeFileSync(join(a.repo, ".agents/mcp_config.json"), JSON.stringify(original, null, 2) + "\n");
+  a.run();
+  const during = JSON.parse(readFileSync(join(a.repo, ".agents/mcp_config.json"), "utf8"));
+  assert.deepEqual(during.mcpServers.other, original.mcpServers.other);
+  assert.equal(during.mcpServers.squad.timeoutSeconds, 300);
+  a.run("uninstall.sh");
+  assert.deepEqual(JSON.parse(readFileSync(join(a.repo, ".agents/mcp_config.json"), "utf8")), original);
+
+  // 2. External custom squad launcher (e.g. scripts/squad-mcp-attended.mjs) is preserved untouched.
+  const b = fixture("antigravity-custom-launcher");
+  mkdirSync(join(b.repo, ".agents"), { recursive: true });
+  const custom = {
+    mcpServers: {
+      squad: {
+        command: "node",
+        args: ["scripts/squad-mcp-attended.mjs"],
+      },
+    },
+  };
+  const customRaw = JSON.stringify(custom, null, 2) + "\n";
+  writeFileSync(join(b.repo, ".agents/mcp_config.json"), customRaw);
+  const outB = b.run();
+  assert.match(outB, /preserved external launcher: .*\.agents\/mcp_config\.json/);
+  assert.equal(readFileSync(join(b.repo, ".agents/mcp_config.json"), "utf8"), customRaw);
+  b.run("uninstall.sh");
+  assert.equal(readFileSync(join(b.repo, ".agents/mcp_config.json"), "utf8"), customRaw);
+
+  // 3. Unparseable .agents/mcp_config.json is skipped untouched with a note.
+  const c = fixture("antigravity-unparseable");
+  mkdirSync(join(c.repo, ".agents"), { recursive: true });
+  const unparseable = "{\n  // user comment\n  \"mcpServers\": {}\n}\n";
+  writeFileSync(join(c.repo, ".agents/mcp_config.json"), unparseable);
+  const outC = c.run();
+  assert.match(outC, /preserved \.agents\/mcp_config\.json untouched/);
+  assert.equal(readFileSync(join(c.repo, ".agents/mcp_config.json"), "utf8"), unparseable);
+  c.run("uninstall.sh");
+  assert.equal(readFileSync(join(c.repo, ".agents/mcp_config.json"), "utf8"), unparseable);
+});
+
+test("antigravity: release install omits SQUAD_RUNTIME in .agents/mcp_config.json (#397)", () => {
+  const f = fixture("antigravity-release-default");
+  const link = join(f.home, ".local/share/squad/current");
+  mkdirSync(join(f.home, ".local/share/squad"), { recursive: true });
+  symlinkSync(process.cwd(), link);
+  const r = installVia(link, f);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const ag = JSON.parse(readFileSync(join(f.repo, ".agents/mcp_config.json"), "utf8"));
+  assert.deepEqual(ag.mcpServers.squad.env, { SQUAD_DIR: ".squad" });
+  assert.equal(ag.mcpServers.squad.timeoutSeconds, 300);
+  assert.equal(installVia(link, f, ["--check"]).status, 0);
 });

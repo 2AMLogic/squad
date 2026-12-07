@@ -14,6 +14,19 @@ const source = (
 ).replace(/\/$/, "");
 const workflows = ["join", "wait", "goals", "card", "clear", "fanout", "steward"];
 const copyLauncherRel = ".claude/hooks/squad-mcp.mjs";
+const linkedLauncherRel = ".claude/hooks/squad/squad-mcp.mjs";
+const antigravityConfigRel = ".agents/mcp_config.json";
+const ANTIGRAVITY_TIMEOUT_SECONDS = 300;
+const ANTIGRAVITY_EAGER_TOOLS = [
+  "squad_join",
+  "squad_send",
+  "squad_check",
+  "squad_leave",
+  "squad_claim",
+  "squad_release",
+  "squad_claims",
+  "squad_goals",
+];
 const localReceipt = ".claude/skills/squad/.install-local.json";
 const globalReceipt = ".squad-install.json";
 const metaPaths = [".claude", ".agents"].map(
@@ -68,6 +81,7 @@ function options() {
     target: ".",
     codex: true,
     opencode: true,
+    antigravity: true,
     link: true,
     global: false,
     yes: false,
@@ -99,6 +113,7 @@ function options() {
       opts.codex = false;
       opts.link = false;
     } else if (arg === "--no-opencode") opts.opencode = false;
+    else if (arg === "--no-antigravity") opts.antigravity = false;
     else if (arg === "--no-link") opts.link = false;
     else if (arg === "--link" || arg.startsWith("--link=")) {
       linkedSeen = true;
@@ -149,11 +164,12 @@ function options() {
     }
     else if (arg === "-h" || arg === "--help") {
       console.log(`usage: ./${action}.sh [options] [target-repo]
-Install/update copies canonical workflows for Claude, Codex and opencode. Modified or
+Install/update copies canonical workflows for Claude, Codex, opencode and Antigravity. Modified or
 unowned files are preserved and reported; resolve conflicts and rerun.
   -y              accept optional machine-wide Codex registration / npm link
   --no-codex      skip ALL global setup
   --no-opencode   skip repo-scoped opencode wiring (opencode.json + .opencode/commands)
+  --no-antigravity  skip repo-scoped Antigravity MCP wiring (.agents/mcp_config.json)
   --no-link       skip the optional npm link
   --link[=<ch>]   linked install mode, consumer side: commit directory symlinks
                   into <root>/squad/<ch> (default channel: stable, default
@@ -861,6 +877,7 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
   // always removes them.
   const opencodeRels = workflows.map((n) => `.opencode/commands/squad-${n}.md`);
   const opencodeOn = opts.opencode || opts.action === "uninstall";
+  const antigravityOn = opts.antigravity || opts.action === "uninstall";
   const { version, commit, artifacts } = readCopySource(opencodeOn);
   if (
     opts.action === "install" &&
@@ -1083,6 +1100,16 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     }
   }
   opencodeConfig(scope, plan, opts, opencodeOn, copyLauncherRel, portableRuntime);
+  antigravityConfig(
+    scope,
+    plan,
+    opts,
+    antigravityOn,
+    copyLauncherRel,
+    portableRuntime,
+    runtimePath,
+    removal,
+  );
   for (const { label, selectedEvents } of hooks)
     if (
       selectedEvents.length &&
@@ -1536,6 +1563,16 @@ function isCopyOpencodeServer(server) {
   );
 }
 
+function isCopyAntigravityServer(server) {
+  return (
+    object(server) &&
+    server.command === "node" &&
+    Array.isArray(server.args) &&
+    server.args.length === 1 &&
+    server.args[0] === copyLauncherRel
+  );
+}
+
 // OpenCode accepts comments and trailing commas. Read both config files during
 // preflight even though only strict JSON in opencode.json can be migrated.
 function parseOpencodeConfig(text, file) {
@@ -1567,6 +1604,42 @@ function hasLinkedOpenCode(target, meta) {
     const text = readConfigFile(join(target, name));
     return text?.trim() && ownsLinkedOpenCodeServer(parseOpencodeConfig(text, name).mcp?.squad, meta);
   });
+}
+
+function ownsLinkedAntigravityServer(server, meta) {
+  return (
+    Boolean(meta) &&
+    meta.antigravity !== false &&
+    object(server) &&
+    server.command === "node" &&
+    equal(server.args, [linkedLauncherRel])
+  );
+}
+
+function hasLinkedAntigravity(target, meta) {
+  if (!meta || meta.antigravity === false) return false;
+  if (!fs.lstatSync(join(target, ".agents"), { throwIfNoEntry: false })?.isDirectory())
+    return false;
+  const text = readConfigFile(join(target, antigravityConfigRel));
+  if (!text?.trim()) return false;
+  try {
+    return ownsLinkedAntigravityServer(
+      parseJson(text, antigravityConfigRel).mcpServers?.squad,
+      meta,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function desiredAntigravityTools(existingTools) {
+  const tools = object(existingTools) ? structuredClone(existingTools) : {};
+  for (const name of ANTIGRAVITY_EAGER_TOOLS) {
+    const entry = object(tools[name]) ? { ...tools[name] } : {};
+    entry.eager ??= true;
+    tools[name] = entry;
+  }
+  return tools;
 }
 
 const quoteGlob = text => text.replace(/[[*?{(]/g, "[$&]");
@@ -1717,6 +1790,23 @@ function referenceConflicts(target, fileChanges, { files, directories, retarget 
       check(`${name}:mcp/${key}`, command, server.environment);
     }
   }
+  const agFile = join(target, antigravityConfigRel);
+  const agText = fileChanges.has(agFile)
+    ? fileChanges.get(agFile).content
+    : fs.lstatSync(join(target, ".agents"), { throwIfNoEntry: false })?.isDirectory()
+      ? readConfigFile(agFile)
+      : null;
+  if (agText?.trim()) {
+    let agCfg = null;
+    try {
+      agCfg = parseJson(agText, antigravityConfigRel);
+    } catch {}
+    for (const [key, server] of Object.entries(agCfg?.mcpServers ?? {})) {
+      if (!object(server)) continue;
+      const command = [server.command, ...(Array.isArray(server.args) ? server.args : [])];
+      check(`${antigravityConfigRel}:mcpServers/${key}`, command, server.env);
+    }
+  }
   function personalSettingsText(name) {
     const file = safeAncestors(target, name);
     const text = readConfigFile(file);
@@ -1822,7 +1912,8 @@ function readLinkedMetadata(root) {
     !Number.isInteger(parsed.layout_version) ||
     typeof parsed.min_version !== "string" ||
     !parsed.min_version.trim() ||
-    (own(parsed, "opencode") && typeof parsed.opencode !== "boolean")
+    (own(parsed, "opencode") && typeof parsed.opencode !== "boolean") ||
+    (own(parsed, "antigravity") && typeof parsed.antigravity !== "boolean")
   )
     throw new Error(`malformed linked metadata at ${file}`);
   return parsed;
@@ -2301,6 +2392,16 @@ async function linkedInstall(opts) {
       refusals.push("existing OpenCode installation conflicts with --no-opencode; rerun without --no-opencode to migrate it");
     }
   }
+  if (!opts.antigravity && (copyInfo.hasCopy || oldMeta)) {
+    if (
+      hasLinkedAntigravity(opts.target, oldMeta) ||
+      copyInfo.copyFragments[antigravityConfigRel]?.values?.["mcpServers/squad/command"]
+    ) {
+      refusals.push(
+        "existing Antigravity installation conflicts with --no-antigravity; rerun without --no-antigravity to migrate it",
+      );
+    }
+  }
 
   for (const entry of layoutEntries) {
     const abs = safeAncestors(opts.target, entry.rel);
@@ -2515,6 +2616,61 @@ async function linkedInstall(opts) {
     }
   }
 
+  // 2b. .agents/mcp_config.json (Antigravity)
+  if (opts.antigravity) {
+    const agPath = safePath(opts.target, antigravityConfigRel);
+    const agBefore = read(agPath);
+    let agCfg = null;
+    let agSkip = false;
+    try {
+      agCfg = parseJson(agBefore, agPath);
+    } catch {
+      agSkip = true;
+    }
+    if (agSkip) {
+      messages.push(
+        `preserved ${antigravityConfigRel} untouched (comments/unparseable); configure mcpServers.squad manually for ${linkedLauncherRel}`,
+      );
+    } else {
+      const existingAgSquad = agCfg.mcpServers?.squad;
+      const agOwned =
+        existingAgSquad === undefined ||
+        ownsLinkedAntigravityServer(existingAgSquad, oldMeta) ||
+        isCopyAntigravityServer(existingAgSquad);
+      if (agOwned) {
+        if (agCfg.mcpServers !== undefined && !object(agCfg.mcpServers))
+          throw new Error(`expected config object at ${antigravityConfigRel}:mcpServers`);
+        const agPersona =
+          process.env.SQUAD_ANTIGRAVITY_PERSONA ||
+          existingAgSquad?.env?.SQUAD_PERSONA ||
+          undefined;
+        const desiredAg = {
+          ...existingAgSquad,
+          command: "node",
+          args: [linkedLauncherRel],
+          env: linkedServerEnv(
+            existingAgSquad?.env,
+            agPersona,
+            opts.target,
+            copyInfo.copyFragments[antigravityConfigRel]?.values?.[
+              "mcpServers/squad/env/SQUAD_RUNTIME"
+            ],
+          ),
+          timeoutSeconds:
+            existingAgSquad?.timeoutSeconds ?? ANTIGRAVITY_TIMEOUT_SECONDS,
+          tools: desiredAntigravityTools(existingAgSquad?.tools),
+        };
+        const nextAg = {
+          ...agCfg,
+          mcpServers: { ...(agCfg.mcpServers ?? {}), squad: desiredAg },
+        };
+        if (!equal(agCfg, nextAg)) stageFile(agPath, agBefore, json(nextAg));
+      } else {
+        messages.push(`preserved external launcher: ${agPath}:mcpServers/squad`);
+      }
+    }
+  }
+
   // 3. .claude/settings.json (opt-in hooks)
   const settingsPath = safePath(opts.target, ".claude/settings.json");
   const settingsBefore = read(settingsPath);
@@ -2596,6 +2752,7 @@ async function linkedInstall(opts) {
     layout_version: channelLayout,
     min_version: minVersion,
     ...(!opts.opencode && { opencode: false }),
+    ...(!opts.antigravity && { antigravity: false }),
   };
   stageFile(metaPath, metaBefore, json(linkedMeta));
 
@@ -2708,6 +2865,35 @@ function removeLinkedServer(servers, envKey, launcherKeys, replacing, location) 
     );
 }
 
+function removeLinkedAntigravityServer(servers, replacing, location) {
+  const server = servers.squad;
+  delete server.command;
+  delete server.args;
+  if (object(server.env)) {
+    if (server.env.SQUAD_DIR === ".squad") delete server.env.SQUAD_DIR;
+    delete server.env.SQUAD_PERSONA;
+    if (Object.keys(server.env).length === 0) delete server.env;
+  }
+  if (server.timeoutSeconds === ANTIGRAVITY_TIMEOUT_SECONDS)
+    delete server.timeoutSeconds;
+  if (object(server.tools)) {
+    for (const name of ANTIGRAVITY_EAGER_TOOLS) {
+      if (object(server.tools[name])) {
+        if (server.tools[name].eager === true) delete server.tools[name].eager;
+        if (Object.keys(server.tools[name]).length === 0) delete server.tools[name];
+      }
+    }
+    if (Object.keys(server.tools).length === 0) delete server.tools;
+  }
+  const remaining = Object.keys(server);
+  if (!remaining.length) delete servers.squad;
+  else if (!replacing)
+    throw new Error(
+      `${location} has user settings (${remaining.join(", ")}) that require its launcher. ` +
+        "Move or remove those settings and retry.",
+    );
+}
+
 /**
  * Plan removal of all Squad-owned linked artifacts in `target` without
  * touching `oldMeta.link_root`. Works even when the channel is absent
@@ -2726,6 +2912,7 @@ function planLinkedUninstall(opts, oldMeta) {
     instructionBlocks: new Map(),
     claudePersona: undefined,
     opencodePersona: undefined,
+    antigravityPersona: undefined,
     hookEvents: new Set(),
   };
 
@@ -2796,6 +2983,44 @@ function planLinkedUninstall(opts, oldMeta) {
         });
       } else {
         preserved.externalServerFiles.add(ocPath);
+      }
+    }
+  }
+
+  // .agents/mcp_config.json (Antigravity)
+  const agPath = join(target, antigravityConfigRel);
+  const inspectAntigravity =
+    oldMeta.antigravity !== false || (switching && opts.antigravity);
+  const agBefore =
+    inspectAntigravity &&
+    fs.lstatSync(join(target, ".agents"), { throwIfNoEntry: false })?.isDirectory() &&
+    fs.lstatSync(agPath, { throwIfNoEntry: false })?.isFile()
+      ? read(safePath(target, antigravityConfigRel))
+      : null;
+  if (agBefore !== null) {
+    let agCfg = null;
+    try {
+      agCfg = parseJson(agBefore, agPath);
+    } catch {
+      messages.push(`preserved ${agPath} untouched (unparseable)`);
+    }
+    if (agCfg && agCfg.mcpServers?.squad !== undefined) {
+      const squad = agCfg.mcpServers.squad;
+      if (oldMeta.antigravity !== false && ownsLinkedAntigravityServer(squad, oldMeta)) {
+        if (typeof squad.env?.SQUAD_PERSONA === "string")
+          preserved.antigravityPersona = squad.env.SQUAD_PERSONA;
+        removeLinkedAntigravityServer(
+          agCfg.mcpServers,
+          switching && opts.antigravity,
+          `${agPath}:mcpServers/squad`,
+        );
+        if (Object.keys(agCfg.mcpServers).length === 0) delete agCfg.mcpServers;
+        fileChanges.set(agPath, {
+          before: agBefore,
+          content: Object.keys(agCfg).length === 0 ? null : json(agCfg),
+        });
+      } else {
+        preserved.externalServerFiles.add(agPath);
       }
     }
   }
@@ -2936,11 +3161,16 @@ function linkedCheck(opts, meta, overrides = {}) {
   // A plain --check follows the recorded layout. An explicit --link checks
   // the layout requested on the command line, including its OpenCode choice.
   const opencode = opts.opencode && (overrides.expectedRoot !== undefined || meta.opencode !== false);
+  const antigravity = opts.antigravity && (overrides.expectedRoot !== undefined || meta.antigravity !== false);
   const problems = [];
   if (overrides.expectedRoot !== undefined && opts.opencode && meta.opencode === false)
     problems.push("OpenCode was omitted from the installed layout");
   if (!opts.opencode && hasLinkedOpenCode(opts.target, meta))
     problems.push("the installed OpenCode integration conflicts with --no-opencode");
+  if (overrides.expectedRoot !== undefined && opts.antigravity && meta.antigravity === false)
+    problems.push("Antigravity was omitted from the installed layout");
+  if (!opts.antigravity && hasLinkedAntigravity(opts.target, meta))
+    problems.push("the installed Antigravity integration conflicts with --no-antigravity");
 
   if (!readLinkedMetadata(opts.target))
     problems.push(`missing linked metadata: ${LINKED_METADATA_REL}`);
@@ -3014,6 +3244,32 @@ function linkedCheck(opts, meta, overrides = {}) {
     checkPersona("opencode.json", server?.environment?.SQUAD_PERSONA, process.env.SQUAD_OPENCODE_PERSONA);
   }
 
+  if (antigravity) {
+    let agSquad = null;
+    try {
+      const agText = read(safePath(opts.target, antigravityConfigRel));
+      agSquad = parseJson(agText, antigravityConfigRel).mcpServers?.squad;
+    } catch {
+      agSquad = null;
+    }
+    const toolsWired =
+      object(agSquad?.tools) &&
+      ANTIGRAVITY_EAGER_TOOLS.every((name) => agSquad.tools[name]?.eager === true);
+    if (
+      agSquad?.command !== "node" ||
+      !equal(agSquad.args, [linkedLauncherRel]) ||
+      agSquad.env?.SQUAD_RUNTIME ||
+      typeof agSquad.timeoutSeconds !== "number" ||
+      !toolsWired
+    )
+      problems.push(`${antigravityConfigRel} does not wire linked launcher ${linkedLauncherRel}`);
+    checkPersona(
+      antigravityConfigRel,
+      agSquad?.env?.SQUAD_PERSONA,
+      process.env.SQUAD_ANTIGRAVITY_PERSONA,
+    );
+  }
+
   if (requestedHooks.length) {
     const path = safePath(opts.target, ".claude/settings.json");
     const settings = parseJson(read(path), path);
@@ -3034,7 +3290,7 @@ function linkedCheck(opts, meta, overrides = {}) {
     const hookFlags = requestedHooks.map(({ label }) => ` --${label}`).join("");
     for (const p of problems) console.error(p);
     console.log(
-      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel}${opencode ? "" : " --no-opencode"}${hookFlags} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
+      `attention required; re-link with: bash ${shellQuote(join(source, "install.sh"))} --link=${channel}${opencode ? "" : " --no-opencode"}${antigravity ? "" : " --no-antigravity"}${hookFlags} --root ${shellQuote(linkRoot)} ${shellQuote(opts.target)}`,
     );
     process.exitCode = 1;
   } else {
@@ -3076,6 +3332,7 @@ async function switchLinkedToCopy(opts, oldMeta) {
   const envBackup = {
     claude: process.env.SQUAD_CLAUDE_PERSONA,
     opencode: process.env.SQUAD_OPENCODE_PERSONA,
+    antigravity: process.env.SQUAD_ANTIGRAVITY_PERSONA,
   };
   const restore = () => {
     const failures = [];
@@ -3117,6 +3374,8 @@ async function switchLinkedToCopy(opts, oldMeta) {
       process.env.SQUAD_CLAUDE_PERSONA = removal.preserved.claudePersona;
     if (!process.env.SQUAD_OPENCODE_PERSONA && removal.preserved.opencodePersona)
       process.env.SQUAD_OPENCODE_PERSONA = removal.preserved.opencodePersona;
+    if (!process.env.SQUAD_ANTIGRAVITY_PERSONA && removal.preserved.antigravityPersona)
+      process.env.SQUAD_ANTIGRAVITY_PERSONA = removal.preserved.antigravityPersona;
     await copyLifecycle(opts, { linkedMeta: oldMeta, removal, applyRemoval });
   } catch (error) {
     throw rollbackFailure(error, restore());
@@ -3126,6 +3385,9 @@ async function switchLinkedToCopy(opts, oldMeta) {
     if (envBackup.opencode === undefined)
       delete process.env.SQUAD_OPENCODE_PERSONA;
     else process.env.SQUAD_OPENCODE_PERSONA = envBackup.opencode;
+    if (envBackup.antigravity === undefined)
+      delete process.env.SQUAD_ANTIGRAVITY_PERSONA;
+    else process.env.SQUAD_ANTIGRAVITY_PERSONA = envBackup.antigravity;
   }
 }
 
@@ -3440,6 +3702,101 @@ function opencodeConfig(scope, plan, opts, on, launcherRel, portableRuntime) {
     external
       ? ["mcp/squad/type", "mcp/squad/command", "mcp/squad/environment/SQUAD_RUNTIME"]
       : [],
+  );
+}
+function antigravityConfig(
+  scope,
+  plan,
+  opts,
+  on,
+  launcherRel,
+  portableRuntime,
+  runtimePath,
+  removal,
+) {
+  const rel = antigravityConfigRel;
+  const prior = scope.old.fragments?.[rel];
+  if (!on && opts.action !== "uninstall") {
+    if (prior) scope.next.fragments[rel] = prior;
+    return;
+  }
+  const path = plan.path(opts.target, rel);
+  const text = plan.read(path);
+  let existing = null;
+  try {
+    existing = parseJson(text, rel);
+  } catch {
+    const runtimeEnv = portableRuntime
+      ? `, "SQUAD_RUNTIME": ${JSON.stringify(portableRuntime)}`
+      : "";
+    plan.note(
+      `preserved ${rel} untouched (comments/unparseable); add the squad MCP server manually: "mcpServers": {"squad": {"command": "node", "args": [${JSON.stringify(launcherRel)}], "env": {"SQUAD_DIR": ".squad"${runtimeEnv}}}}`,
+    );
+    if (prior) scope.next.fragments[rel] = prior;
+    return;
+  }
+  const existingServer = existing.mcpServers?.squad;
+  const external =
+    removal?.preserved.externalServerFiles.has(path) ||
+    ((existingServer?.command !== undefined ||
+      existingServer?.args !== undefined) &&
+      !prior?.values?.["mcpServers/squad/command"] &&
+      !prior?.values?.["mcpServers/squad/args"]);
+  if (external && !prior) {
+    plan.note(`preserved external launcher: ${path}:mcpServers/squad`);
+    return;
+  }
+  const fields = {
+    "mcpServers/squad/command": "node",
+    "mcpServers/squad/args": [launcherRel],
+    "mcpServers/squad/env/SQUAD_DIR": ".squad",
+    "mcpServers/squad/env/SQUAD_RUNTIME": portableRuntime,
+    "mcpServers/squad/timeoutSeconds": ANTIGRAVITY_TIMEOUT_SECONDS,
+  };
+  for (const name of ANTIGRAVITY_EAGER_TOOLS)
+    fields[`mcpServers/squad/tools/${name}/eager`] = true;
+  const pinKey = "mcpServers/squad/env/SQUAD_PERSONA";
+  const pin =
+    process.env.SQUAD_ANTIGRAVITY_PERSONA ||
+    prior?.values?.[pinKey]?.installed;
+  if (pin) fields[pinKey] = pin;
+  const launcherKeys = ["mcpServers/squad/command", "mcpServers/squad/args"];
+  const launcherFields = [...launcherKeys, "mcpServers/squad/env/SQUAD_RUNTIME"];
+  const changedLauncher =
+    opts.action === "uninstall" &&
+    launcherKeys.some(
+      (key) =>
+        prior?.values?.[key] &&
+        !equal(
+          existingServer?.[key.split("/").at(-1)],
+          prior.values[key].installed,
+        ),
+    );
+  const equivalentPaths = [];
+  if (
+    existingServer?.command === "node" &&
+    Array.isArray(existingServer.args) &&
+    existingServer.args.length === 1 &&
+    typeof existingServer.args[0] === "string" &&
+    resolve(opts.target, existingServer.args[0]) === join(opts.target, launcherRel)
+  )
+    equivalentPaths.push("mcpServers/squad/args");
+  if (
+    typeof existingServer?.env?.SQUAD_RUNTIME === "string" &&
+    resolve(opts.target, existingServer.env.SQUAD_RUNTIME) === runtimePath
+  )
+    equivalentPaths.push("mcpServers/squad/env/SQUAD_RUNTIME");
+  if (
+    typeof existingServer?.env?.SQUAD_DIR === "string" &&
+    resolve(opts.target, existingServer.env.SQUAD_DIR) === join(opts.target, ".squad")
+  )
+    equivalentPaths.push("mcpServers/squad/env/SQUAD_DIR");
+  scope.jsonFields(
+    rel,
+    fields,
+    external ? launcherFields : [],
+    changedLauncher ? launcherFields : [],
+    equivalentPaths,
   );
 }
 function gitignore(scope) {
