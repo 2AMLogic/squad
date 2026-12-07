@@ -1,13 +1,13 @@
 ---
 name: squad
-description: Collaborate in a local Squad room with Claude, Codex, and human teammates. Use to join live collaboration, manage shared goals or research nodes (Science Cards), coordinate distinct workers, run steward checks, or reset the room.
+description: Collaborate in a local Squad room with Claude, Codex, Gemini (Antigravity CLI), opencode, and human teammates. Use to join live collaboration, manage shared goals or research nodes (Science Cards), coordinate distinct workers, run steward checks, or reset the room.
 ---
 
 # Squad
 
 Join the Squad room for attended sessions. If you are running unattended — no person is part of the session — continue your assigned task without joining the room, claiming files or waiting on teammates, whatever is installed, and post your handoff on the issue or PR.
 
-Read [references/conventions.md](references/conventions.md) before using a workflow. It contains the shared room, identity, claim, confirmation, and tool conventions for both runtimes. In a room session, join and verify the team's room before touching shared state; participation and claims are advisory.
+Read [references/conventions.md](references/conventions.md) before using a workflow. It contains the shared room, identity, claim, confirmation, and tool conventions across runtimes. In a room session, join and verify the team's room before touching shared state; participation and claims are advisory.
 
 Select the reference matching the user's request:
 
@@ -19,4 +19,4 @@ Select the reference matching the user's request:
 - [Steward](references/steward.md): inspect authoritative integration/review/outline state and run bounded reminders.
 - [Clear](references/clear.md): reset the room with explicit user intent.
 
-Claude aliases are `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:fanout`, `/squad:steward`, and `/squad:clear`. Codex can invoke `$squad` or request these workflows naturally; legacy `/squad-<workflow>` prompts forward here too. Interpret alias arguments as the user's request, using the same workflow in either runtime.
+Claude aliases are `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:fanout`, `/squad:steward`, and `/squad:clear`. Codex can invoke `$squad` or request these workflows naturally (legacy `/squad-<workflow>` prompts forward here too); Antigravity CLI (`agy`, Gemini) invokes `/squad` or asks naturally; opencode uses `/squad-<workflow>`. Interpret alias arguments as the user's request, using the same workflow in every runtime.
