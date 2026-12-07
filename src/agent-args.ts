@@ -13,8 +13,10 @@ import type { AgentOptions } from "./agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "./reentry.js";
 
 export interface AgentArgSpec {
-  /** Default persona (and bin name) when nothing overrides it, e.g. `codex`. */
+  /** Default persona (and bin name unless `defaultBin` is set) when nothing overrides it, e.g. `codex`. */
   runtime: string;
+  /** Default binary name when it differs from `runtime`, e.g. `agy` for `antigravity`. */
+  defaultBin?: string;
   /** Env var naming the runtime binary, e.g. `SQUAD_CODEX_BIN`. */
   binEnv: string;
   /** Flag that overrides the binary, e.g. `--codex`. */
@@ -37,7 +39,7 @@ export function envCount(name: string, fallback: number): number {
 export function parseAgentArgs(rest: string[], spec: AgentArgSpec): AgentOptions {
   const opts: AgentOptions = {
     persona: process.env.SQUAD_PERSONA || spec.runtime,
-    bin: process.env[spec.binEnv] || spec.runtime,
+    bin: process.env[spec.binEnv] || spec.defaultBin || spec.runtime,
     ttlMinutes: envMinutes("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
     maxAttempts: envCount("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
     allowResume: true,

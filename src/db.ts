@@ -448,7 +448,7 @@ CREATE TABLE IF NOT EXISTS mcp_holders (
 -- relay_cursors: outside ROOM_TABLES, so SCHEMA_VERSION does not move.
 CREATE TABLE IF NOT EXISTS wake_handles (
   persona TEXT PRIMARY KEY,
-  runtime TEXT NOT NULL CHECK (runtime IN ('codex', 'claude', 'opencode')),
+  runtime TEXT NOT NULL CHECK (runtime IN ('codex', 'claude', 'opencode', 'antigravity')),
   session_ref TEXT NOT NULL,
   cwd TEXT,
   host TEXT NOT NULL,
@@ -825,22 +825,23 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
 }
 
 /**
- * `wake_handles.runtime` gained 'opencode' (#233). SQLite cannot ALTER a CHECK
- * and CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a room
- * created with the two-value constraint is rebuilt (create, copy, swap) in one
- * transaction. Idempotent: a no-op once the stored DDL names 'opencode'.
- * wake_handles is outside ROOM_TABLES, so SCHEMA_VERSION does not move.
+ * `wake_handles.runtime` gained 'opencode' (#233) and 'antigravity' (#398).
+ * SQLite cannot ALTER a CHECK and CREATE TABLE IF NOT EXISTS leaves an
+ * existing table alone, so a room created with an older constraint is rebuilt
+ * (create, copy, swap) in one transaction. Idempotent: a no-op once the stored
+ * DDL names 'antigravity'. wake_handles is outside ROOM_TABLES, so
+ * SCHEMA_VERSION does not move.
  */
 function ensureWakeHandlesRuntimeCheck(db: DatabaseSync): void {
   const row = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'wake_handles'")
     .get() as { sql?: string } | undefined;
-  if (!row?.sql || row.sql.includes("'opencode'")) return;
+  if (!row?.sql || row.sql.includes("'antigravity'")) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     db.exec(`CREATE TABLE wake_handles_new (
   persona TEXT PRIMARY KEY,
-  runtime TEXT NOT NULL CHECK (runtime IN ('codex', 'claude', 'opencode')),
+  runtime TEXT NOT NULL CHECK (runtime IN ('codex', 'claude', 'opencode', 'antigravity')),
   session_ref TEXT NOT NULL,
   cwd TEXT,
   host TEXT NOT NULL,
