@@ -132,7 +132,7 @@ test("doctor reports an informational antigravity line whether absent, configure
     );
     writeFileSync(
       join(repo, ".agents", "mcp_config.json"),
-      JSON.stringify({ mcpServers: { squad: { command: "node", args: [] } } }),
+      JSON.stringify({ mcpServers: { squad: { command: "node", args: [], env: { SQUAD_RUNTIME: entry } } } }),
     );
     res = run(repo, codexHome, ["doctor"]);
     assert.equal(res.status, 0, res.stdout + res.stderr);
