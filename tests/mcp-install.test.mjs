@@ -194,6 +194,78 @@ test("both sources present give two entries", (t) => {
   assert.deepEqual(entries.map((e) => e.runtime).sort(), ["/a/dist/index.js", "/b/dist/index.js"]);
 });
 
+test(".agents/mcp_config.json relative SQUAD_RUNTIME and linked launcher resolve against the workspace root (#397)", (t) => {
+  const f = fixture(t);
+  const home = join(f.root, "squad-home");
+  mkdirSync(join(f.cwd, ".agents"), { recursive: true });
+  const agPath = join(f.cwd, ".agents/mcp_config.json");
+
+  // Relative SQUAD_RUNTIME resolves against f.cwd, not f.cwd/.agents.
+  writeFileSync(
+    agPath,
+    JSON.stringify({
+      mcpServers: {
+        squad: {
+          command: "node",
+          args: [".claude/hooks/squad-mcp.mjs"],
+          env: { SQUAD_DIR: ".squad", SQUAD_RUNTIME: "../squad/dist/index.js" },
+        },
+      },
+    }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: agPath, runtime: join(f.root, "squad/dist/index.js") },
+  ]);
+
+  // Linked launcher (.claude/hooks/squad/squad-mcp.mjs) without SQUAD_RUNTIME resolves sibling tree.
+  const tree = join(f.root, "ag-tree");
+  mkdirSync(join(tree, "hooks"), { recursive: true });
+  mkdirSync(join(tree, "dist"), { recursive: true });
+  writeFileSync(join(tree, "hooks/squad-mcp.mjs"), "");
+  writeFileSync(join(tree, "dist/index.js"), "");
+  mkdirSync(join(f.cwd, ".claude/hooks"), { recursive: true });
+  symlinkSync(join(tree, "hooks"), join(f.cwd, ".claude/hooks/squad"), "dir");
+  writeFileSync(
+    agPath,
+    JSON.stringify({
+      mcpServers: {
+        squad: {
+          command: "node",
+          args: [".claude/hooks/squad/squad-mcp.mjs"],
+          env: { SQUAD_DIR: ".squad" },
+        },
+      },
+    }),
+  );
+  assert.deepEqual(configuredEntries(f.cwd, { ...f.env, SQUAD_HOME: home }), [
+    { source: agPath, runtime: join(realpathSync(tree), "dist/index.js") },
+  ]);
+
+  // Unparseable .agents/mcp_config.json yields no entry and does not throw.
+  writeFileSync(agPath, "{ broken");
+  assert.deepEqual(configuredEntries(f.cwd, f.env), []);
+});
+
+test("all three sources (.mcp.json, .agents/mcp_config.json, Codex config.toml) yield three entries (#397)", (t) => {
+  const f = fixture(t);
+  mkdirSync(join(f.cwd, ".agents"), { recursive: true });
+  writeFileSync(
+    join(f.cwd, ".mcp.json"),
+    JSON.stringify({ mcpServers: { squad: { env: { SQUAD_RUNTIME: "/a/dist/index.js" } } } }),
+  );
+  writeFileSync(
+    join(f.cwd, ".agents/mcp_config.json"),
+    JSON.stringify({ mcpServers: { squad: { env: { SQUAD_RUNTIME: "/b/dist/index.js" } } } }),
+  );
+  f.toml('[mcp_servers.squad]\nargs = ["/c/dist/index.js"]\n');
+  const entries = configuredEntries(f.cwd, f.env);
+  assert.equal(entries.length, 3);
+  assert.deepEqual(
+    entries.map((e) => e.runtime).sort(),
+    ["/a/dist/index.js", "/b/dist/index.js", "/c/dist/index.js"],
+  );
+});
+
 test("a codex arg with a non-JSON escape does not throw out of configuredEntries", (t) => {
   const f = fixture(t);
   f.toml('[mcp_servers.squad]\nargs = ["/tmp/\\x41/index.js"]\n');

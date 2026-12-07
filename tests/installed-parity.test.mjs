@@ -28,7 +28,7 @@ import { parse } from "smol-toml";
 // headroom over that observed range, since a loaded or nested-worktree
 // host can run slower still.
 test(
-  "installed Claude, Codex and opencode entry points collaborate in one room",
+  "installed Claude, Codex, opencode and Antigravity entry points collaborate in one room",
   { timeout: 90000 },
   async () => {
     const scratch = realpathSync(
@@ -160,6 +160,11 @@ test(
         readFileSync(join(repo, "opencode.json"), "utf8"),
       ).mcp.squad;
       assert.ok(Array.isArray(opencodeEntry.command), "opencode command array");
+      const antigravityEntry = JSON.parse(
+        readFileSync(join(repo, ".agents/mcp_config.json"), "utf8"),
+      ).mcpServers.squad;
+      assert.equal(antigravityEntry.timeoutSeconds, 300);
+      assert.equal(Object.keys(antigravityEntry.tools).length, 8);
       const configs = [
         JSON.parse(readFileSync(join(repo, ".mcp.json"), "utf8")).mcpServers
           .squad,
@@ -170,6 +175,7 @@ test(
           args: opencodeEntry.command.slice(1),
           env: opencodeEntry.environment,
         },
+        antigravityEntry,
       ];
       const joined = [];
       for (const [index, config] of configs.entries()) {

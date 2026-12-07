@@ -23,6 +23,8 @@ function run(repo, codexHome, args, env = {}) {
   const clean = { ...process.env };
   delete clean.CLAUDECODE;
   delete clean.CLAUDE_CODE_ENTRYPOINT;
+  delete clean.ANTIGRAVITY_AGENT;
+  delete clean.ANTIGRAVITY_CONVERSATION_ID;
   delete clean.SQUAD_DIR;
   return spawnSync(process.execPath, [entry, ...args], {
     cwd: repo,
@@ -106,6 +108,39 @@ test("doctor reports an informational opencode line whether or not it is configu
     res = run(repo, codexHome, ["doctor"]);
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.match(res.stdout, /\[info\] opencode: tools yes /);
+  } finally {
+    cleanup(repo, codexHome);
+  }
+});
+
+test("doctor reports an informational antigravity line whether absent, configured, or malformed (#397)", () => {
+  const { repo, codexHome } = setup();
+  try {
+    let res = run(repo, codexHome, ["doctor"]);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(
+      res.stdout,
+      /\[info\] antigravity: tools no \(\.agents\/mcp_config\.json\), notice none, by design -- fix: install\.sh \(without --no-antigravity\)/,
+    );
+    mkdirSync(join(repo, ".agents"), { recursive: true });
+    writeFileSync(join(repo, ".agents", "mcp_config.json"), "{ broken");
+    res = run(repo, codexHome, ["doctor"]);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(
+      res.stdout,
+      /\[info\] antigravity: tools unknown \(\.agents\/mcp_config\.json\), notice none, by design/,
+    );
+    writeFileSync(
+      join(repo, ".agents", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { squad: { command: "node", args: [] } } }),
+    );
+    res = run(repo, codexHome, ["doctor"]);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(
+      res.stdout,
+      /\[info\] antigravity: tools yes \(\.agents\/mcp_config\.json\), notice none, by design/,
+    );
+    assert.doesNotMatch(res.stdout, /without --no-antigravity/);
   } finally {
     cleanup(repo, codexHome);
   }

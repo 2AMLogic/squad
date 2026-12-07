@@ -40,64 +40,77 @@ function siblingRuntime(launcher: string): string | null {
   return existsSync(runtime) ? runtime : null;
 }
 
-/** Project `.mcp.json` SQUAD_RUNTIME and the Codex `[mcp_servers.squad]` entry. */
+/** Inspect a workspace MCP JSON file (`.mcp.json` or `.agents/mcp_config.json`) rooted at `cwd`. */
+function inspectWorkspaceMcpConfig(
+  cwd: string,
+  mcpPath: string,
+  env: NodeJS.ProcessEnv,
+): McpInstallEntry | null {
+  if (!existsSync(mcpPath)) return null;
+  try {
+    const server = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad;
+    const launcher = server?.args?.[0];
+    const linkedChannel =
+      (server?.command === "node" || server?.command === "sh") &&
+      Array.isArray(server.args) &&
+      server.args[2] === "squad-mcp" &&
+      typeof server.args[3] === "string"
+        ? server.args[3]
+        : null;
+    const linkedLauncher = linkedChannel ? join(linkedChannel, "hooks/squad-mcp.mjs") : undefined;
+    const runtime = server?.env?.SQUAD_RUNTIME || (linkedLauncher && env.SQUAD_RUNTIME);
+    if (linkedLauncher && !runtime) {
+      return {
+        source: mcpPath,
+        launcher: linkedLauncher,
+        runtime: siblingRuntime(linkedLauncher) || resolve(dirname(linkedLauncher), "../dist/index.js"),
+      };
+    }
+    if (
+      server &&
+      typeof server === "object" &&
+      !runtime &&
+      !env.SQUAD_RUNTIME &&
+      (typeof launcher !== "string" || launcher.endsWith("squad-mcp.mjs"))
+    ) {
+      // No path recorded: the managed launcher runs the payload shipped beside
+      // it when there is one, and otherwise falls back to the release
+      // install, so validate whichever it is rather than reporting nothing.
+      return {
+        source: mcpPath,
+        runtime:
+          (typeof launcher === "string" &&
+            siblingRuntime(resolve(cwd, launcher))) ||
+          defaultRuntime(env),
+      };
+    }
+    if (typeof runtime === "string" && runtime) {
+      // Same order as hooks/squad-mcp.mjs: a relative path was recorded against
+      // the primary clone, so from a linked worktree look there first.
+      const own = resolve(cwd, runtime);
+      const primary = isAbsolute(runtime) ? null : mainWorktreeRoot(cwd);
+      const primaryPath = primary ? resolve(primary, runtime) : null;
+      return {
+        source: mcpPath,
+        ...(linkedLauncher && { launcher: linkedLauncher }),
+        runtime: primaryPath && existsSync(primaryPath) ? primaryPath : own,
+      };
+    }
+  } catch {
+    /* unparseable config is not this check's finding */
+  }
+  return null;
+}
+
+/** Project `.mcp.json` / `.agents/mcp_config.json` and the Codex `[mcp_servers.squad]` entry. */
 export function configuredEntries(
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
 ): McpInstallEntry[] {
   const entries: McpInstallEntry[] = [];
-  const mcpPath = join(cwd, ".mcp.json");
-  if (existsSync(mcpPath)) {
-    try {
-      const server = JSON.parse(readFileSync(mcpPath, "utf8"))?.mcpServers?.squad;
-      const launcher = server?.args?.[0];
-      const linkedChannel =
-        (server?.command === "node" || server?.command === "sh") &&
-        Array.isArray(server.args) &&
-        server.args[2] === "squad-mcp" &&
-        typeof server.args[3] === "string"
-          ? server.args[3]
-          : null;
-      const linkedLauncher = linkedChannel ? join(linkedChannel, "hooks/squad-mcp.mjs") : undefined;
-      const runtime = server?.env?.SQUAD_RUNTIME || (linkedLauncher && env.SQUAD_RUNTIME);
-      if (linkedLauncher && !runtime) {
-        entries.push({
-          source: mcpPath,
-          launcher: linkedLauncher,
-          runtime: siblingRuntime(linkedLauncher) || resolve(dirname(linkedLauncher), "../dist/index.js"),
-        });
-      } else if (
-        server &&
-        typeof server === "object" &&
-        !runtime &&
-        !env.SQUAD_RUNTIME &&
-        (typeof launcher !== "string" || launcher.endsWith("squad-mcp.mjs"))
-      ) {
-        // No path recorded: the managed launcher runs the payload shipped beside
-        // it when there is one, and otherwise falls back to the release
-        // install, so validate whichever it is rather than reporting nothing.
-        entries.push({
-          source: mcpPath,
-          runtime:
-            (typeof launcher === "string" &&
-              siblingRuntime(resolve(dirname(mcpPath), launcher))) ||
-            defaultRuntime(env),
-        });
-      } else if (typeof runtime === "string" && runtime) {
-        // Same order as hooks/squad-mcp.mjs: a relative path was recorded against
-        // the primary clone, so from a linked worktree look there first.
-        const own = resolve(dirname(mcpPath), runtime);
-        const primary = isAbsolute(runtime) ? null : mainWorktreeRoot(dirname(mcpPath));
-        const primaryPath = primary ? resolve(primary, runtime) : null;
-        entries.push({
-          source: mcpPath,
-          ...(linkedLauncher && { launcher: linkedLauncher }),
-          runtime: primaryPath && existsSync(primaryPath) ? primaryPath : own,
-        });
-      }
-    } catch {
-      /* unparseable config is not this check's finding */
-    }
+  for (const mcpPath of [join(cwd, ".mcp.json"), join(cwd, ".agents", "mcp_config.json")]) {
+    const entry = inspectWorkspaceMcpConfig(cwd, mcpPath, env);
+    if (entry) entries.push(entry);
   }
   const codexPath = codexConfigPath(env);
   if (existsSync(codexPath)) {
@@ -125,7 +138,7 @@ function resolvesPackage(dir: string, pkg: string): boolean {
 export function checkMcpInstall(entries: McpInstallEntry[]): McpInstallCheck {
   const name = "mcp-install";
   if (entries.length === 0)
-    return { name, ok: true, detail: "no configured squad MCP entry found (.mcp.json SQUAD_RUNTIME, Codex config.toml)" };
+    return { name, ok: true, detail: "no configured squad MCP entry found (.mcp.json, .agents/mcp_config.json, Codex config.toml)" };
   const problems: string[] = [];
   const warnings: string[] = [];
   for (const { source, runtime, launcher } of entries) {
