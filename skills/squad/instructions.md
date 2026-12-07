@@ -12,7 +12,7 @@ including its room/identity conventions:
 - opencode: `.agents/skills/squad/SKILL.md` (reads this `AGENTS.md`; use the
   `/squad-<workflow>` commands, and loop with `squad wait`)
 
-All runtimes expose join, wait, goals, card, fanout, steward, and clear workflows. Claude aliases are
+All runtimes expose join, wait, goals, card, fanout, steward, prune, and clear workflows. Claude aliases are
 `/squad:<workflow>`; Antigravity uses `/squad`; opencode and legacy Codex prompts are `/squad-<workflow>`.
 
 **Other channels:** for agents participating in the room, in a squad-enabled repo, coordinate in the room, including

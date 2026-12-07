@@ -16,8 +16,8 @@ The canonical Squad skill is `skills/squad/SKILL.md`, with shared procedures in
 `skills/squad/references/`. The installer copies the same bundle to
 `.claude/skills/squad/` and `.agents/skills/squad/` in each target repository.
 Codex can discover `$squad` or select it from a natural-language request; Claude
-retains `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:clear`, and
-`/squad:fanout` and `/squad:steward`. All seven legacy Codex `/squad-<workflow>` prompts remain available
+retains `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:clear`,
+`/squad:prune`, `/squad:fanout` and `/squad:steward`. All eight legacy Codex `/squad-<workflow>` prompts remain available
 when global Codex installation is enabled. `--no-codex` skips global wiring,
 while still installing the repository-scoped Codex skill; MCP configuration is
 required to run the MCP workflows.
@@ -768,7 +768,7 @@ terminal 4:  squad tail                    # watch the room live
              squad send "@<joined-name> take exp_bound"
 ```
 
-All seven workflows use the same references across harnesses. Claude retains
+All eight workflows use the same references across harnesses. Claude retains
 `/squad:<workflow>`; Codex can use `$squad` with a natural-language request or the
 legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 `/squad` or natural language; opencode uses `/squad-<workflow>`:
@@ -779,9 +779,10 @@ legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 - **card** — create, inspect, transition, or attach evidence to a Science Card
 - **steward** — inspect durable bank/review/map state and send bounded reminders as the configured steward
 - **fanout** — coordinate separately identified workers on distinct assignments
+- **prune** — drop messages, expired cross-room requests and stale claims older than the retention window (`squad prune --dry-run` first); safe during a live session
 - **clear** — wipe the room for a fresh session when the user explicitly requests a reset
 
-Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
+Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
 
 `squad doctor` is a preflight/diagnostic: it checks that the runtime dependencies resolve (`@modelcontextprotocol/sdk`, `zod` — the packages `mcp.js` needs but no other module does), that the database is reachable, and reports how the persona will resolve. It also prints informational `[info]` lines for this repo's Claude Code setup (squad tools in `.mcp.json`, inbox/reentry hook) and Codex setup (`~/.codex/config.toml`; no new-message notice, by design), with a fix command when something is missing; these never fail the run. `squad send`/`read` print the same gap as a single stderr warning when an agent harness is detected. Run it whenever a harness comes up with no `squad_*` tools and you can't tell whether the room just isn't configured or the server is actually broken. It works even when the dependencies it's checking are missing — see below.
 
@@ -823,6 +824,39 @@ next: reply to codex-ab12 (message #42): squad_send, or squad send --reply 42 "<
   on `goal#<id>`.
 - **Exit codes:** `0` woke on activity, `2` quiet with a suggestion, `3` park
   recommended. `--json` prints the same as one JSON object.
+
+### Retention window and `squad prune`
+
+Squad is for live collaboration, so old history is not live context.
+`SQUAD_RETENTION_DAYS` (default `3`; fractions allowed, `0` turns it off) sets
+a retention window:
+
+- `squad_join` history and `squad_check` / `squad wait` unread messages leave
+  out anything older (`squad read` still shows plain history).
+- An unanswered cross-room request older than the window expires: it drops out
+  of `cross_room_requests`, its count and `squad wait`'s `next:` line. No reply
+  is sent to the asking room. `squad doctor --room` keeps listing it as drift
+  until it is pruned.
+- Joining releases claims whose holder has been gone longer than the window
+  (no live lease and no activity since), with one summary system line.
+
+Filtering deletes nothing. When older rows are still stored, `squad_join`
+returns a `backlog` and `squad wait` prints a `backlog:` line pointing at
+`/squad:prune`, which runs:
+
+```
+squad prune --dry-run                 # counts only, writes nothing
+squad prune [--older-than 7d] [--json]
+```
+
+It deletes messages, the routing rows of expired cross-room requests,
+delivered-reply records and stale claims older than `--older-than` (default:
+the window; `s`, `m`, `h`, `d`, `w` units). It keeps open goals, live claims,
+review requests, Science Cards, research nodes, integration state, members and
+every read cursor, plus any old message whose cross-room reply is still being
+delivered or that a relay target has not shipped yet. It prints what it
+dropped and what it kept. Unlike `squad clear`, it is safe during a live
+conversation.
 
 ### Cross-room requests and replies
 

@@ -462,7 +462,7 @@ test("join and doctor list an old unanswered request beyond the recent window; d
   const b = privateRoom("bob", "b");
   try {
     const id = ask(a, b, "ancient question");
-    const old = new Date(Date.now() - 3 * 86_400_000).toISOString();
+    const old = new Date(Date.now() - 2 * 86_400_000).toISOString();
     const raw = new DatabaseSync(join(roomOf(b), "squad.db"));
     raw.prepare("UPDATE message_routes SET created_ts = ? WHERE message_id = ?").run(old, id);
     raw.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(old, id);
@@ -476,7 +476,7 @@ test("join and doctor list an old unanswered request beyond the recent window; d
     assert.equal(doc.status, 0, doc.stderr);
     assert.match(doc.stdout, /== Cross-room requests \(1\) ==/);
     assert.match(doc.stdout, /\[warning\] Cross-room request #\d+ from alice .* has no delivered reply/);
-    assert.match(doc.stdout, /age: 3d/);
+    assert.match(doc.stdout, /age: 2d/);
     assert.match(doc.stdout, new RegExp(`squad send --reply ${id} `));
     assert.equal(snapshot(), before, "doctor --room is read-only");
 
@@ -484,12 +484,12 @@ test("join and doctor list an old unanswered request beyond the recent window; d
     try {
       const report = bob.roomDoctor({ message_limit: 5 });
       const finding = report.findings.find((f) => f.category === "cross_room_request");
-      assert.ok(finding && finding.age_ms >= 3 * 86_400_000 - 60_000);
+      assert.ok(finding && finding.age_ms >= 2 * 86_400_000 - 60_000);
       const joined = bob.join(5);
       assert.ok(!joined.recent.some((m) => m.id === id), "outside the recent window");
       assert.equal(joined.cross_room_requests.length, 1);
       assert.equal(joined.cross_room_requests[0].message_id, id);
-      assert.ok(joined.cross_room_requests[0].age_ms >= 3 * 86_400_000 - 60_000);
+      assert.ok(joined.cross_room_requests[0].age_ms >= 2 * 86_400_000 - 60_000);
 
       // A failed delivery is reported too, with the retry command.
       bob.deliveryFaults = { beforeOriginCommit: () => { throw new Error("offline"); } };

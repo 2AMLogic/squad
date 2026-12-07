@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
-test("both installed skill bundles resolve all seven workflow adapters across reinstalls", () => {
+test("both installed skill bundles resolve all eight workflow adapters across reinstalls", () => {
   const scratch = mkdtempSync(join(tmpdir(), "squad-workflows-"));
   const repo = join(scratch, "repo");
   mkdirSync(repo);
@@ -29,7 +29,7 @@ test("both installed skill bundles resolve all seven workflow adapters across re
         assert.match(joinRef, /squad wait --until-wake --peek/);
         const waitRef = readFileSync(join(bundle, "references/wait.md"), "utf8");
         assert.match(waitRef, /squad wait --until-wake --peek/);
-        for (const workflow of ["join", "wait", "goals", "card", "clear", "fanout", "steward"]) {
+        for (const workflow of ["join", "wait", "goals", "card", "clear", "prune", "fanout", "steward"]) {
           const reference = `references/${workflow}.md`;
           assert.equal(readFileSync(join(bundle, reference), "utf8"), readFileSync(`skills/squad/${reference}`, "utf8"));
           const adapter = runtime === ".claude" ? join(repo, ".claude/commands/squad", `${workflow}.md`) : join(scratch, ".codex/prompts", `squad-${workflow}.md`);

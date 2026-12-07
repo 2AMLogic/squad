@@ -12,7 +12,7 @@ import { createInterface } from "node:readline/promises";
 const source = (
   process.env.SQUAD_SOURCE || fileURLToPath(new URL("../", import.meta.url))
 ).replace(/\/$/, "");
-const workflows = ["join", "wait", "goals", "card", "clear", "fanout", "steward"];
+const workflows = ["join", "wait", "goals", "card", "clear", "prune", "fanout", "steward"];
 const copyLauncherRel = ".claude/hooks/squad-mcp.mjs";
 const linkedLauncherRel = ".claude/hooks/squad/squad-mcp.mjs";
 const antigravityConfigRel = ".agents/mcp_config.json";

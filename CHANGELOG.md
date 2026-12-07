@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.58
+
+- Retention window (#404): `SQUAD_RETENTION_DAYS` (default 3, `0` turns it off). `squad_join` history and
+  `squad_check` / `squad wait` unread messages leave out older messages; unanswered cross-room requests
+  older than the window expire from `cross_room_requests`, its count and `squad wait`'s `next:` line, with
+  no reply sent (`squad doctor --room` still lists them); joining releases claims whose holder has been
+  gone longer than the window, with one summary system line. When older rows are still stored, join
+  returns a `backlog` and `squad wait` prints a `backlog:` line.
+- New `squad prune [--older-than <duration>] [--dry-run] [--json]` deletes old messages, expired
+  cross-room requests, delivered-reply records and stale claims, and prints what it dropped and kept. It
+  never touches goals, live claims, review requests, Science Cards, nodes, integration state or cursors,
+  and keeps old messages a pending reply delivery or a relay still needs.
+- New `prune` workflow (`/squad:prune`, `$squad` prune, `/squad-prune`): dry run, show the counts and
+  the live state kept, prune, post one summary line.
+
 ## 0.19.53
 
 - `squad review request` is now accepted as an alias of `squad review open` (#295).

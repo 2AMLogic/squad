@@ -39,6 +39,7 @@ const DOCUMENTED = [
   "card",
   "who",
   "leave",
+  "prune",
   "clear",
   "export",
   "import",

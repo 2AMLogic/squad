@@ -105,7 +105,7 @@ test("a symlinked skills directory skips only the repo-scoped Squad bundle", () 
   ])
     assert.ok(existsSync(join(repo, rel)), rel);
   for (const rel of [
-    ...["join", "wait", "goals", "card", "clear", "fanout", "steward"].map(
+    ...["join", "wait", "goals", "card", "clear", "prune", "fanout", "steward"].map(
       (name) => `.opencode/commands/squad-${name}.md`,
     ),
     "AGENTS.md",
@@ -1345,7 +1345,7 @@ test("waker unit is opt-in: plain install writes none, --waker installs, --no-wa
   run("uninstall.sh");
   assert.equal(existsSync(unit), false);
 });
-const OPENCODE_CMDS = ["join", "wait", "goals", "card", "clear", "fanout", "steward"].map(
+const OPENCODE_CMDS = ["join", "wait", "goals", "card", "clear", "prune", "fanout", "steward"].map(
   (n) => `.opencode/commands/squad-${n}.md`,
 );
 test("opencode: install wires mcp + commands, is idempotent, and uninstall removes them", () => {
