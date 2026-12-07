@@ -14,6 +14,7 @@ export interface RepoRuntimeSetup {
   claude: RuntimeSetup;
   codex: RuntimeSetup;
   opencode: RuntimeSetup;
+  antigravity: RuntimeSetup;
 }
 
 const HOOK_SCRIPTS = ["squad-inbox.sh", "squad-reentry.sh"];
@@ -68,6 +69,13 @@ function opencodeSetup(repo: string): RuntimeSetup {
   return { tools: Boolean(cfg.mcp?.squad), notice: false };
 }
 
+/** Antigravity reads workspace MCP servers from .agents/mcp_config.json. */
+function antigravitySetup(repo: string): RuntimeSetup {
+  const cfg = readJson(join(repo, ".agents", "mcp_config.json"));
+  if (cfg === null) return { tools: null, notice: false };
+  return { tools: Boolean(cfg?.mcpServers?.squad), notice: false };
+}
+
 /** The repo a room belongs to: the parent of `.squad`, else the repo around the cwd. */
 export function roomRepo(): string | null {
   const dir = squadDir();
@@ -78,7 +86,13 @@ export function roomRepo(): string | null {
 /** Per-runtime setup for the current room's repo. Read-only file checks. */
 export function detectRuntimeSetup(repo: string | null = roomRepo()): RepoRuntimeSetup | null {
   if (!repo) return null;
-  return { repo, claude: claudeSetup(repo), codex: codexSetup(), opencode: opencodeSetup(repo) };
+  return {
+    repo,
+    claude: claudeSetup(repo),
+    codex: codexSetup(),
+    opencode: opencodeSetup(repo),
+    antigravity: antigravitySetup(repo),
+  };
 }
 
 /** What Claude Code is missing in this repo (empty when complete or unknown). */
@@ -116,6 +130,8 @@ export function runtimeSetupLines(setup: RepoRuntimeSetup | null = detectRuntime
       (setup.codex.tools === false ? " -- fix: install.sh (without --no-codex)" : ""),
     `[info] opencode: tools ${yn(setup.opencode.tools)} (opencode.json), notice none, by design` +
       (setup.opencode.tools === false ? " -- fix: install.sh (without --no-opencode)" : ""),
+    `[info] antigravity: tools ${yn(setup.antigravity.tools)} (.agents/mcp_config.json), notice none, by design` +
+      (setup.antigravity.tools === false ? " -- fix: install.sh (without --no-antigravity)" : ""),
   ];
   return lines;
 }

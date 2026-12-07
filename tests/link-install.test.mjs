@@ -211,6 +211,7 @@ test("L3/L5/L8 contract spot-check: only directory symlinks for payload, exact c
   // No copied payload files or C6 sidecar
   const regularPaths = ls.filter((e) => e.mode !== "120000").map((e) => e.path).sort();
   assert.deepEqual(regularPaths, [
+    ".agents/mcp_config.json",
     ".claude/squad-install-metadata.json",
     ".gitignore",
     ".mcp.json",
@@ -236,13 +237,20 @@ test("L3/L5/L8 contract spot-check: only directory symlinks for payload, exact c
   assert.equal("commit" in meta, false);
 
   // Merged files name channel path and state no version and no SQUAD_RUNTIME
-  for (const file of [".mcp.json", "opencode.json", "CLAUDE.md", "AGENTS.md"]) {
+  for (const file of [".mcp.json", ".agents/mcp_config.json", "opencode.json", "CLAUDE.md", "AGENTS.md"]) {
     const text = readFileSync(join(consumer, file), "utf8");
     assert.equal(text.includes(version), false, `${file} must not state version`);
   }
   const mcp = JSON.parse(readFileSync(join(consumer, ".mcp.json"), "utf8"));
   assert.equal(mcp.mcpServers.squad.env.SQUAD_RUNTIME, undefined);
   assert.ok(mcp.mcpServers.squad.args.includes(stableChannel));
+  const ag = JSON.parse(readFileSync(join(consumer, ".agents/mcp_config.json"), "utf8"));
+  assert.equal(ag.mcpServers.squad.command, "node");
+  assert.deepEqual(ag.mcpServers.squad.args, [".claude/hooks/squad/squad-mcp.mjs"]);
+  assert.equal(ag.mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+  assert.equal(ag.mcpServers.squad.env.SQUAD_DIR, ".squad");
+  assert.equal(ag.mcpServers.squad.timeoutSeconds, 300);
+  assert.equal(Object.keys(ag.mcpServers.squad.tools).length, 8);
   const oc = JSON.parse(readFileSync(join(consumer, "opencode.json"), "utf8"));
   assert.equal(oc.mcp.squad.environment.SQUAD_RUNTIME, undefined);
   assert.ok(oc.mcp.squad.command.includes(stableChannel));
@@ -416,7 +424,7 @@ test("L4/L8 end-to-end: two linked consumers isolate rooms and personas, host tr
       cwd: dir,
       env: { ...baseEnv, SQUAD_DIR: join(dir, ".squad") },
     });
-    assert.match(doc.stdout, /\[ok\] mcp-install: 1 configured entry resolve/);
+    assert.match(doc.stdout, /\[ok\] mcp-install: 2 configured entries resolve/);
   }
 
   assert.deepEqual(readdirSync(join(alpha, ".squad/inbox")), ["alpha.json"]);
@@ -2159,4 +2167,71 @@ test("linked-to-copy preview reports the same copy payload conflict without touc
     assert.ok(result.stdout.includes(file + " differs"), result.stdout);
     assert.equal(layout(target), before);
   }
+});
+
+test("linked Antigravity support: --no-antigravity keeps 5 links, persona and unrelated servers survive mode switches and uninstall (#397)", () => {
+  // 1. --link --no-antigravity keeps 5 directory links and omits .agents/mcp_config.json
+  const noAg = initGitRepo("link-no-antigravity");
+  const rNoAg = run("bash", [installSh, "--link", "--root", linkRoot, "--no-antigravity", noAg]);
+  assert.match(rNoAg.stdout, /5 directory links/);
+  assert.equal(existsSync(join(noAg, ".agents/mcp_config.json")), false);
+  assert.ok(lstatSync(join(noAg, ".agents/skills/squad")).isSymbolicLink());
+  run("bash", [installSh, "--check", noAg]);
+  run("bash", [installSh, "--link", "--root", linkRoot, "--no-antigravity", "--check", noAg]);
+  run("bash", [uninstallSh, noAg]);
+  assert.equal(existsSync(join(noAg, ".agents")), false);
+
+  // 2. Persona pin, unrelated servers, and external custom squad launcher across copy <-> linked <-> uninstall
+  const consumer = initGitRepo("link-antigravity-switch");
+  mkdirSync(join(consumer, ".agents"), { recursive: true });
+  writeFileSync(
+    join(consumer, ".agents/mcp_config.json"),
+    JSON.stringify({ mcpServers: { other: { command: "other-bin" } } }, null, 2) + "\n",
+  );
+  run("bash", [installSh, "-y", "--no-codex", "--no-link", consumer], {
+    env: { ...baseEnv, SQUAD_ANTIGRAVITY_PERSONA: "ag-pin" },
+  });
+  // Switching with --no-antigravity when owned refuses cleanly
+  const beforeRefuse = snapshot(consumer);
+  const refused = run("bash", [installSh, "--link", "--root", linkRoot, "--no-antigravity", consumer], { code: 1 });
+  assert.match(refused.stderr, /--no-antigravity/);
+  assert.equal(snapshot(consumer), beforeRefuse);
+
+  // Switch copy -> linked
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  const linkedAg = JSON.parse(readFileSync(join(consumer, ".agents/mcp_config.json"), "utf8"));
+  assert.deepEqual(linkedAg.mcpServers.other, { command: "other-bin" });
+  assert.deepEqual(linkedAg.mcpServers.squad.args, [".claude/hooks/squad/squad-mcp.mjs"]);
+  assert.equal(linkedAg.mcpServers.squad.env.SQUAD_PERSONA, "ag-pin");
+  assert.equal(linkedAg.mcpServers.squad.env.SQUAD_RUNTIME, undefined);
+  assert.equal(linkedAg.mcpServers.squad.timeoutSeconds, 300);
+
+  // Switch linked -> copy preserves persona and unrelated server
+  run("bash", [installSh, "-y", "--no-codex", "--no-link", consumer]);
+  const copyAg = JSON.parse(readFileSync(join(consumer, ".agents/mcp_config.json"), "utf8"));
+  assert.deepEqual(copyAg.mcpServers.other, { command: "other-bin" });
+  assert.deepEqual(copyAg.mcpServers.squad.args, [".claude/hooks/squad-mcp.mjs"]);
+  assert.equal(copyAg.mcpServers.squad.env.SQUAD_PERSONA, "ag-pin");
+  assert.ok(copyAg.mcpServers.squad.env.SQUAD_RUNTIME);
+
+  // Switch back to linked and uninstall leaves only unrelated server
+  run("bash", [installSh, "--link", "--root", linkRoot, consumer]);
+  run("bash", [uninstallSh, consumer]);
+  assert.deepEqual(JSON.parse(readFileSync(join(consumer, ".agents/mcp_config.json"), "utf8")), {
+    mcpServers: { other: { command: "other-bin" } },
+  });
+
+  // 3. External custom squad launcher in .agents/mcp_config.json survives --link and uninstall untouched
+  const custom = initGitRepo("link-antigravity-custom");
+  mkdirSync(join(custom, ".agents"), { recursive: true });
+  const attended = JSON.stringify(
+    { mcpServers: { squad: { command: "node", args: ["scripts/squad-mcp-attended.mjs"] } } },
+    null,
+    2,
+  ) + "\n";
+  writeFileSync(join(custom, ".agents/mcp_config.json"), attended);
+  run("bash", [installSh, "--link", "--root", linkRoot, custom]);
+  assert.equal(readFileSync(join(custom, ".agents/mcp_config.json"), "utf8"), attended);
+  run("bash", [uninstallSh, custom]);
+  assert.equal(readFileSync(join(custom, ".agents/mcp_config.json"), "utf8"), attended);
 });

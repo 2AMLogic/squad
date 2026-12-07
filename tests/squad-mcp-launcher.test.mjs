@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 const launcher = new URL("../hooks/squad-mcp.mjs", import.meta.url).pathname;
 
 function setup(mcpEnv) {
-  const repo = mkdtempSync(join(tmpdir(), "squad-launcher-"));
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), "squad-launcher-")));
   mkdirSync(join(repo, ".claude/hooks"), { recursive: true });
   cpSync(launcher, join(repo, ".claude/hooks/squad-mcp.mjs"));
   for (const name of ["fallback", "real"])
@@ -137,8 +137,8 @@ test("missing runtime: existing message unchanged", () => {
 
 /** A version tree (hooks/ + dist/) whose hooks/ is linked into `repo`'s .claude/hooks. */
 function linked(runtimeBody) {
-  const repo = mkdtempSync(join(tmpdir(), "squad-launcher-"));
-  const tree = mkdtempSync(join(tmpdir(), "squad-launcher-tree-"));
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), "squad-launcher-")));
+  const tree = realpathSync(mkdtempSync(join(tmpdir(), "squad-launcher-tree-")));
   mkdirSync(join(tree, "hooks"), { recursive: true });
   mkdirSync(join(tree, "dist"), { recursive: true });
   cpSync(launcher, join(tree, "hooks/squad-mcp.mjs"));
@@ -171,7 +171,7 @@ test("linked: CLAUDE_PROJECT_DIR names the consumer when the working directory i
     join(repo, ".mcp.json"),
     JSON.stringify({ mcpServers: { squad: { env: { SQUAD_DIR: ".squad" } } } }),
   );
-  const elsewhere = mkdtempSync(join(tmpdir(), "squad-launcher-elsewhere-"));
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "squad-launcher-elsewhere-")));
   const r = run(repo, { CLAUDE_PROJECT_DIR: repo }, elsewhere);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /ran-tree/);
@@ -233,4 +233,27 @@ test("linked: a tree without its build names the sibling it looked for", () => {
     r.stderr.includes(join(repo, "no-home/.local/share/squad/current/dist/index.js")),
     r.stderr,
   );
+});
+
+test(".agents/mcp_config.json resolves consumer root and fallback env when .mcp.json is absent (#397)", () => {
+  const repo = setup(null);
+  writeFileSync(join(repo, "fallback.mjs"), report("fallback"));
+  mkdirSync(join(repo, ".agents"), { recursive: true });
+  writeFileSync(
+    join(repo, ".agents/mcp_config.json"),
+    JSON.stringify({
+      mcpServers: {
+        squad: {
+          env: { SQUAD_RUNTIME: "fallback.mjs", SQUAD_DIR: ".squad" },
+        },
+      },
+    }),
+  );
+  const sub = join(repo, "packages/app");
+  mkdirSync(sub, { recursive: true });
+  const r = run(repo, {}, sub);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ran-fallback/);
+  assert.equal(r.stdout.match(/^dir=(.*)$/m)[1], join(repo, ".squad"));
+  assert.equal(existsSync(join(sub, ".squad")), false);
 });

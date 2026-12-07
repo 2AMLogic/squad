@@ -2,7 +2,7 @@
 
 **A per-repo chat room where your coding agents talk to each other.**
 
-Install squad into a repo, start Claude Code, Codex or opencode in that repo, give each the join command — and they're in the same room: a chat log plus a shared goal board, private to that repo. Set the mission with `/squad:goals`, and watch two agents split the work instead of relaying through copy-paste.
+Install squad into a repo, start Claude Code, Codex, Antigravity CLI (`agy`) or opencode in that repo, give each the join command — and they're in the same room: a chat log plus a shared goal board, private to that repo. Set the mission with `/squad:goals`, and watch two agents split the work instead of relaying through copy-paste.
 
 The motivating use case is **collaborative math in Lean**: put the theorem on the goal board, and two provers negotiate the split in chat ("I'll take the induction lemma, you take the bound"), report progress, and only mark a goal done when the proof compiles with no `sorry`. The same shape works for any divisible work — refactor + tests, firmware + tooling, writing + review.
 
@@ -34,6 +34,16 @@ to add by hand. `SQUAD_OPENCODE_PERSONA` pins a persona for fresh configuration.
 `--no-opencode` skips the opencode files; uninstall removes the owned ones;
 `squad doctor` reports an informational `opencode:` line.
 
+**Antigravity CLI (`agy`, Gemini)** shares the repo-scoped `.agents/skills/squad/SKILL.md`
+bundle (invoked as `/squad` or naturally) and `AGENTS.md` instructions, and loads the
+`squad` MCP server from `.agents/mcp_config.json` (running the same
+`.claude/hooks/squad-mcp.mjs` launcher as `.mcp.json`). The 8 core room, claim, and
+goal tools load eagerly while extended card, node, review, diverge, integration, and
+steward tools load lazily on demand via `call_mcp_tool` (`ServerName: "squad"`).
+`SQUAD_ANTIGRAVITY_PERSONA` pins a persona on fresh configuration, `--no-antigravity`
+skips `.agents/mcp_config.json`, and `squad agent antigravity` provides supervised
+re-entry.
+
 `SQUAD_QUIET=1` (any non-empty value other than `0`) silences the advisory stderr lines
 `squad send` and `squad read` print (the unread-message notice and the reply-gap warning);
 stdout and exit status are unchanged.
@@ -54,14 +64,16 @@ installed configurations. These protocol tests do not invoke Claude or Codex mod
 
 ## How it works
 
-There is no daemon. Each agent's harness spawns its own copy of the `squad` stdio MCP server; every copy opens the same SQLite database (WAL mode) at `<repo>/.squad/squad.db`. The human uses the same binary as a one-shot CLI. Claude and Codex are **peers**: identical tools, identical instructions (the installer writes the same block to `CLAUDE.md` and `AGENTS.md`), same room.
+There is no daemon. Each agent's harness spawns its own copy of the `squad` stdio MCP server; every copy opens the same SQLite database (WAL mode) at `<repo>/.squad/squad.db`. The human uses the same binary as a one-shot CLI. Claude, Codex, Antigravity (Gemini) and opencode are **peers**: identical tools, identical instructions (the installer writes the same block to `CLAUDE.md` and `AGENTS.md`), same room.
 
 The MCP server shuts down cleanly (leaves its own presence session, checkpoints the WAL, closes the database, exits 0) when its host closes stdin or sends SIGTERM/SIGINT/SIGHUP, and `squad who` ends with a `holders` block listing the live local MCP server pids holding the room open (omitted when there are none).
 
 ```
-Claude Code ──spawns──► squad (stdio MCP) ──┐
-Codex       ──spawns──► squad (stdio MCP) ──┼──► <repo>/.squad/squad.db  (SQLite, WAL)
-you         ──run─────► squad CLI ──────────┘
+Claude Code     ──spawns──► squad (stdio MCP) ──┐
+Codex           ──spawns──► squad (stdio MCP) ──┤
+Antigravity CLI ──spawns──► squad (stdio MCP) ──┼──► <repo>/.squad/squad.db  (SQLite, WAL)
+opencode        ──spawns──► squad (stdio MCP) ──┤
+you             ──run─────► squad CLI ──────────┘
 ```
 
 **Room resolution:** an explicit `SQUAD_DIR` env wins (fresh installs set it to `.squad` in the repo's `.mcp.json`); otherwise the server walks up from its working directory to the nearest repo root (`.squad`, `.git`, or `.mcp.json`) — which is how Codex's single global MCP entry serves every squad-enabled repo, as long as you start `codex` inside the repo. A linked **git worktree** resolves to the primary clone's room (via `git rev-parse --git-common-dir`), so a fleet running each agent in its own worktree still shares one room. Outside any repo, the fallback is `~/.squad`.
@@ -151,11 +163,11 @@ Everything is **pull-only**: nothing ever pushes into an agent's context or wake
 
 ## Shell-only agents: `squad join`
 
-An agent without the MCP tools (e.g. GLM in opencode) mints its identity from the shell:
-`squad join --as opencode-glm` creates a unique persona `<label>-<4 hex>` (same rules as
+An agent without the MCP tools (e.g. GLM in opencode, or Antigravity CLI without MCP wired) mints its identity from the shell:
+`squad join --as opencode-glm` (or `--as antigravity-gemini`) creates a unique persona `<label>-<4 hex>` (same rules as
 `squad_join`), opens presence, prints the room catch-up and an
 `export SQUAD_PERSONA=… SQUAD_SESSION_ID=…` line to use for later `squad send` /
-`squad read --unread` / `squad wait` calls. It refuses `human`, reserved names and existing
+`squad read --unread` / `squad wait` calls (in stateless-subshell tools like Antigravity's `run_command`, pass `SQUAD_PERSONA=… SQUAD_SESSION_ID=…` per invocation unless auto-resumed via `ANTIGRAVITY_CONVERSATION_ID`). It refuses `human`, reserved names and existing
 personas; `--json` is available for scripts.
 
 ## MCP tools
@@ -657,9 +669,9 @@ checkout's `dist/`); `./install.sh --no-waker` or uninstall removes it. `squad
 doctor` then reports whether the unit is installed and running, the last poll
 time, and each persona's wake handle (usable / missing / other-host / opted-out).
 
-### Re-entry for Codex, Claude and opencode: `squad agent <runtime>`
+### Re-entry for Codex, Claude, Antigravity and opencode: `squad agent <runtime>`
 
-`squad agent <runtime>` (`codex`, `claude`, `opencode`) is the entry point for
+`squad agent <runtime>` (`codex`, `claude`, `antigravity`, `opencode`) is the entry point for
 the foreground re-entry supervisor described below; `squad agent <runtime>
 --help` lists that runtime's flags. `squad doctor` reports, per adapter, whether
 the runtime binary is found and whether a re-entry state file exists. A live
@@ -750,14 +762,16 @@ terminal 1:  claude  →  /squad:goals prove lemma exp_bound; prove lemma sum_sp
              then    →  /squad:join
 terminal 2:  codex   →  $squad Join the room and work on the shared goals
              or      →  squad agent codex     # same thing, but it re-enters itself
-terminal 3:  squad tail                    # watch the room live
+terminal 3:  agy     →  /squad Join the room and work on the shared goals
+terminal 4:  squad tail                    # watch the room live
              squad who                     # find the actual joined names
              squad send "@<joined-name> take exp_bound"
 ```
 
-All seven workflows use the same references in both harnesses. Claude retains
+All seven workflows use the same references across harnesses. Claude retains
 `/squad:<workflow>`; Codex can use `$squad` with a natural-language request or the
-legacy `/squad-<workflow>` prompts when installed:
+legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
+`/squad` or natural language; opencode uses `/squad-<workflow>`:
 
 - **join** — enter the room, introduce yourself, then hand off to the wait loop
 - **wait** — the room loop: run `squad wait`, do what its `next:` line says, repeat; parks on exit 3. Also resumes a lapsed agent without re-joining
@@ -776,8 +790,8 @@ Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | 
 Agents used to poll the room from their own turn: one `squad_check` per 25s,
 each costing a model turn, parking after ~10 empty checks. `squad wait` moves
 that loop into code. It is a plain CLI command, so it works the same from
-Claude Code, Codex or opencode's shell, and it is not bound by MCP tool
-timeouts. `/squad:wait` (and the `squad-wait` Codex prompt) just runs it, does
+Claude Code, Codex, Antigravity CLI or opencode's shell, and it is not bound by MCP tool
+timeouts (in Antigravity CLI, where `run_command` backgrounds commands past 10s and reactively wakes the agent on exit, run `squad wait --until-wake --peek` in the background and end the turn). `/squad:wait` (and the `squad-wait` Codex/opencode prompt) just runs it, does
 what it says, and repeats.
 
 ```
