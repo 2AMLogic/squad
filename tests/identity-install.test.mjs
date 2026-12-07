@@ -58,8 +58,16 @@ test("agent CLI import does not pre-populate an empty destination", () => {
   const destination = join(root, "import-destination");
   const dump = join(root, "room.db");
   const env = { ...process.env, SQUAD_DIR: source };
-  delete env.SQUAD_PERSONA;
-  delete env.SQUAD_SESSION_ID;
+  for (const key of [
+    "SQUAD_PERSONA",
+    "SQUAD_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+  ]) {
+    delete env[key];
+  }
   for (const args of [
     ["send", "exported message"],
     ["export", dump],
