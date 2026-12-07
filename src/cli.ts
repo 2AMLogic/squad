@@ -1,4 +1,13 @@
-import { identityFromEnv, isReservedPersona, reservedPersonaReason, reserveAutomaticPersona } from "./identity.js";
+import {
+  antigravityConversationId,
+  identityFromEnv,
+  isReservedPersona,
+  lookupReservedPersona,
+  reservedPersonaReason,
+  reserveAutomaticPersona,
+  type AgentIdentity,
+} from "./identity.js";
+import { DatabaseSync } from "node:sqlite";
 import { openDb, openDbReadOnly, openExistingRoom, dbPath, squadDir, findRepoRoot, canonicalRoomDir } from "./db.js";
 import { assertInboundAllowed } from "./routing.js";
 import { replyGapWarning, runtimeSetupLines } from "./runtime-setup.js";
@@ -205,12 +214,14 @@ Human CLI usage:
                                Shell-only agents: mint a unique persona, open
                                presence, print the catch-up and the export line
                                (SQUAD_PERSONA, SQUAD_SESSION_ID) for later calls
-  squad wait [--max <seconds>] [--json]
+  squad wait [--max <seconds>] [--until-wake [--park-minutes <minutes>]] [--peek] [--json]
                                Agent loop step: block until something concerns
                                you (backoff 60/120/240/480s, capped by --max,
-                               default 540), print new messages, the board and
-                               one 'next:' action. Exit 0 woke, 2 quiet, 3 park.
-                               Needs SQUAD_PERSONA or SQUAD_SESSION_ID
+                               default 540; or --until-wake to stay running up
+                               to --park-minutes, default 45), print new
+                               messages (--peek leaves cursor unconsumed), the
+                               board and one 'next:' action. Exit 0 woke,
+                               2 quiet, 3 park. Needs an agent identity
   squad goals                 Show the goal board (open + done)
   squad goals add <text...>   Add a shared goal
   squad goals done <id>       Mark a goal done
@@ -730,20 +741,76 @@ function planRoomSend(rest: string[]): RoomSendPlan {
 }
 
 /** Env markers an agent harness exports into the shell it runs the CLI from. */
-const AGENT_HARNESS_MARKERS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+const AGENT_HARNESS_MARKERS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_CONVERSATION_ID",
+];
+
+interface ResolvedCliIdentity {
+  persona: string | undefined;
+  identity: AgentIdentity;
+  sessionId: string | undefined;
+  authenticated: boolean;
+}
+
+/**
+ * Resolve the acting CLI identity. Explicit `SQUAD_PERSONA` or
+ * `SQUAD_SESSION_ID` always takes precedence. When both are unset, a valid
+ * `ANTIGRAVITY_CONVERSATION_ID` that was already bound by `squad join --as` in
+ * `db` (`agent_identities`) resumes that persona and session across stateless
+ * subshells without ever auto-minting an unjoined conversation.
+ */
+function resolveCliIdentity(db: DatabaseSync | null): ResolvedCliIdentity {
+  const env = identityFromEnv();
+  if (process.env.SQUAD_PERSONA) {
+    return {
+      persona: process.env.SQUAD_PERSONA,
+      identity: env,
+      sessionId: env.sessionId,
+      authenticated: true,
+    };
+  }
+  if (process.env.SQUAD_SESSION_ID) {
+    return {
+      persona: undefined,
+      identity: env,
+      sessionId: env.sessionId,
+      authenticated: true,
+    };
+  }
+  const convId = antigravityConversationId();
+  const reserved = convId && db ? lookupReservedPersona(db, convId) : null;
+  if (reserved && convId) {
+    return {
+      persona: reserved,
+      identity: { ...env, sessionId: convId },
+      sessionId: convId,
+      authenticated: true,
+    };
+  }
+  return {
+    persona: "human",
+    identity: env,
+    sessionId: undefined,
+    authenticated: false,
+  };
+}
 
 /**
  * Guard for every `squad send` path before it posts as the implicit `human`
- * (#119). With neither SQUAD_PERSONA nor SQUAD_SESSION_ID set the message is
- * stamped as the operator: warn on stderr for a person at a terminal, but
- * refuse when an agent-harness marker shows an agent is driving the CLI (#178).
+ * (#119). With neither SQUAD_PERSONA, SQUAD_SESSION_ID, nor a reserved
+ * ANTIGRAVITY_CONVERSATION_ID set, the message is stamped as the operator:
+ * warn on stderr for a person at a terminal, but refuse when an agent-harness
+ * marker shows an agent is driving the CLI (#178, #396).
  */
-function guardImplicitHuman(): void {
-  if (process.env.SQUAD_PERSONA || process.env.SQUAD_SESSION_ID) return;
+function guardImplicitHuman(authenticated = false): void {
+  if (authenticated || process.env.SQUAD_PERSONA || process.env.SQUAD_SESSION_ID) return;
   if (AGENT_HARNESS_MARKERS.some((k) => process.env[k])) {
     throw new Error(
       "refusing to post as 'human' (the operator) from an agent harness: " +
-        "set SQUAD_PERSONA=<name> to post under your own identity " +
+        "run 'squad join --as <label>' or set SQUAD_PERSONA=<name> to post under your own identity " +
         "(SQUAD_PERSONA=human to post as the operator)",
     );
   }
@@ -776,12 +843,12 @@ function warnReplyGap(): void {
 function runRoutedSend(rest: string[], plan: RoomSendPlan): void {
   const body = rest.join(" ").trim();
   if (!body) throw new Error(COMMAND_USAGE.send);
-  guardImplicitHuman();
-  const persona = process.env.SQUAD_PERSONA || (process.env.SQUAD_SESSION_ID ? undefined : "human");
   const source = openExistingRoom(plan.sourceDir);
   let originPersona: string;
   try {
-    originPersona = new Squad(source, persona, identityFromEnv()).persona;
+    const resolved = resolveCliIdentity(source);
+    guardImplicitHuman(resolved.authenticated);
+    originPersona = new Squad(source, resolved.persona, resolved.identity).persona;
   } finally {
     source.close();
   }
@@ -838,7 +905,8 @@ async function runJoinCommand(rest: string[]): Promise<void> {
     if (taken)
       throw new Error(`squad join: '${label}' is an existing persona; --as takes a label (a '-<hex>' suffix is added), not a seat to borrow`);
     const env = identityFromEnv();
-    const reserved = reserveAutomaticPersona(db, { ...env, sessionId: undefined, label });
+    const convId = !process.env.SQUAD_SESSION_ID ? antigravityConversationId() : undefined;
+    const reserved = reserveAutomaticPersona(db, { ...env, sessionId: convId, label });
     const row = db.prepare("SELECT identity_id FROM agent_identities WHERE persona = ?").get(reserved.persona) as unknown as { identity_id: string };
     const identityId = row.identity_id;
     const squad = new Squad(db, reserved.persona, { ...env, sessionId: identityId });
@@ -863,17 +931,42 @@ async function runJoinCommand(rest: string[]): Promise<void> {
   }
 }
 
+export interface ParsedWaitArgs {
+  maxSeconds?: number;
+  untilWake: boolean;
+  parkMinutes?: number;
+  peek: boolean;
+  json: boolean;
+}
+
+function parsePositiveFiniteMinutes(raw: string | undefined): number {
+  if (raw === undefined || !/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(raw)) {
+    throw new Error(WAIT_USAGE);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(WAIT_USAGE);
+  return n;
+}
+
 /** Parse `squad wait` flags. Throws the usage string on anything else. */
-export function parseWaitArgs(args: string[]): { maxSeconds?: number; json: boolean } {
+export function parseWaitArgs(args: string[]): ParsedWaitArgs {
   let maxSeconds: number | undefined;
+  let untilWake = false;
+  let parkMinutes: number | undefined;
+  let peek = false;
   let json = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--json") json = true;
+    else if (a === "--until-wake") untilWake = true;
+    else if (a === "--peek") peek = true;
     else if (a === "--max" && /^[0-9]+$/.test(args[i + 1] ?? "")) maxSeconds = Number(args[++i]);
+    else if (a === "--park-minutes") parkMinutes = parsePositiveFiniteMinutes(args[++i]);
+    else if (a.startsWith("--park-minutes="))
+      parkMinutes = parsePositiveFiniteMinutes(a.slice("--park-minutes=".length));
     else throw new Error(WAIT_USAGE);
   }
-  return { maxSeconds, json };
+  return { maxSeconds, untilWake, parkMinutes, peek, json };
 }
 
 /**
@@ -883,19 +976,40 @@ export function parseWaitArgs(args: string[]): { maxSeconds?: number; json: bool
  * operator. Resolves identity exactly like the other agent CLI calls.
  */
 async function runWaitCommand(rest: string[]): Promise<void> {
-  const { maxSeconds, json } = parseWaitArgs(rest);
+  const { maxSeconds, untilWake, parkMinutes, peek, json } = parseWaitArgs(rest);
   const pinned = process.env.SQUAD_PERSONA;
-  if (!pinned && !process.env.SQUAD_SESSION_ID)
-    throw new Error(
-      "squad wait needs an agent identity: set SQUAD_PERSONA=<name> or SQUAD_SESSION_ID " +
-        "(the identity_id squad_join returned); it never waits as 'human'",
-    );
   if (pinned?.trim().toLowerCase() === "human")
     throw new Error("squad wait refuses to run as 'human' (the operator): set SQUAD_PERSONA to your agent persona");
+  if (!pinned && !process.env.SQUAD_SESSION_ID) {
+    const convId = antigravityConversationId();
+    let hasReservation = false;
+    if (convId && existsSync(dbPath())) {
+      const ro = new DatabaseSync(dbPath(), { readOnly: true });
+      try {
+        ro.exec("PRAGMA busy_timeout = 5000");
+        hasReservation = lookupReservedPersona(ro, convId) !== null;
+      } finally {
+        ro.close();
+      }
+    }
+    if (!hasReservation) {
+      throw new Error(
+        "squad wait needs an agent identity: set SQUAD_PERSONA=<name> or SQUAD_SESSION_ID " +
+          "(the identity_id squad_join returned); it never waits as 'human'",
+      );
+    }
+  }
   const db = openDb();
   try {
-    const squad = new Squad(db, pinned || undefined, identityFromEnv());
-    const result = await runWait(squad, db, { maxSeconds });
+    const resolved = resolveCliIdentity(db);
+    const squad = new Squad(db, resolved.persona, resolved.identity);
+    const result = await runWait(squad, db, {
+      maxSeconds,
+      untilWake,
+      parkMinutes,
+      peek,
+      sessionKey: resolved.sessionId,
+    });
     process.stdout.write(json ? `${JSON.stringify(result)}\n` : formatWait(result, fmt));
     process.exitCode = result.exit;
   } finally {
@@ -1059,10 +1173,15 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
-  const persona = process.env.SQUAD_PERSONA || (process.env.SQUAD_SESSION_ID ? undefined : "human");
+  const dbExisted = existsSync(dbPath());
   const db = openDb();
+  const resolved = resolveCliIdentity(dbExisted ? db : null);
   // Import must inspect an untouched destination before any identity reservation.
-  const squad = new Squad(db, cmd === "import" ? (persona ?? "human") : persona, identityFromEnv());
+  const squad = new Squad(
+    db,
+    cmd === "import" ? (resolved.persona ?? "human") : resolved.persona,
+    cmd === "import" ? identityFromEnv() : resolved.identity,
+  );
 
   switch (cmd) {
     case "steward": {
@@ -1271,7 +1390,7 @@ export async function runCli(argv: string[]): Promise<void> {
         const id = rest[1];
         const text = rest.slice(2).join(" ").trim();
         if (!id || !/^[1-9][0-9]*$/.test(id) || !text) throw new Error(SUB_USAGE["send --reply"]);
-        guardImplicitHuman();
+        guardImplicitHuman(resolved.authenticated);
         const r = squad.reply(Number(id), text);
         console.log(fmt(r.message));
         if (r.delivery)
@@ -1293,7 +1412,7 @@ export async function runCli(argv: string[]): Promise<void> {
       }
       const body = rest.join(" ").trim();
       if (!body) throw new Error(COMMAND_USAGE.send);
-      guardImplicitHuman();
+      guardImplicitHuman(resolved.authenticated);
       warnReplyGap();
       // A persona with no read state yet has an unseen backlog, not unread
       // news: consume it up front so the notice below counts only what peers

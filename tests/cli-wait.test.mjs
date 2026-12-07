@@ -359,11 +359,133 @@ test("text output is compact: one next: line, bounded messages and goals", async
   assert.ok(text.split("\n").length < 30, text);
 });
 
-test("parseWaitArgs accepts --max/--json and rejects anything else", () => {
-  assert.deepEqual(parseWaitArgs([]), { maxSeconds: undefined, json: false });
-  assert.deepEqual(parseWaitArgs(["--max", "30", "--json"]), { maxSeconds: 30, json: true });
-  for (const bad of [["--max"], ["--max", "-1"], ["--max", "abc"], ["--forever"]])
-    assert.throws(() => parseWaitArgs(bad), /usage: squad wait/);
+test("parseWaitArgs accepts --max/--until-wake/--park-minutes/--peek/--json and rejects invalid flags", () => {
+  assert.deepEqual(parseWaitArgs([]), {
+    maxSeconds: undefined,
+    untilWake: false,
+    parkMinutes: undefined,
+    peek: false,
+    json: false,
+  });
+  assert.deepEqual(parseWaitArgs(["--max", "30", "--json"]), {
+    maxSeconds: 30,
+    untilWake: false,
+    parkMinutes: undefined,
+    peek: false,
+    json: true,
+  });
+  assert.deepEqual(parseWaitArgs(["--until-wake", "--park-minutes", "15", "--peek", "--json"]), {
+    maxSeconds: undefined,
+    untilWake: true,
+    parkMinutes: 15,
+    peek: true,
+    json: true,
+  });
+  assert.deepEqual(parseWaitArgs(["--until-wake", "--park-minutes=0.5"]), {
+    maxSeconds: undefined,
+    untilWake: true,
+    parkMinutes: 0.5,
+    peek: false,
+    json: false,
+  });
+  for (const bad of [
+    ["--max"],
+    ["--max", "-1"],
+    ["--max", "abc"],
+    ["--park-minutes"],
+    ["--park-minutes", "0"],
+    ["--park-minutes", "-5"],
+    ["--park-minutes", "NaN"],
+    ["--park-minutes", "Infinity"],
+    ["--park-minutes", "abc"],
+    ["--park-minutes="],
+    ["--park-minutes=0"],
+    ["--forever"],
+  ])
+    assert.throws(() => parseWaitArgs(bad), /usage: squad wait/, JSON.stringify(bad));
+});
+
+test("untilWake stays in-process across quiet steps, renews presence, and wakes immediately on activity", async () => {
+  const db = freshRoom();
+  const alice = new Squad(db, "alice");
+  const bob = new Squad(db, "bob");
+  bob.goalAdd("standing goal");
+  let touches = 0;
+  const origTouch = alice.touch.bind(alice);
+  alice.touch = () => {
+    touches++;
+    origTouch();
+  };
+  const clock = fakeClock();
+  // Fire well past the 60s + 120s quiet steps (at 210s) to prove untilWake does not exit 2 at 60s.
+  clock.at(210, () => bob.send("@alice ready for review"));
+  const r = await runWait(alice, db, opts(clock, { untilWake: true, parkMinutes: 45, leaseMs: 60_000 }));
+  assert.equal(r.exit, WAIT_EXIT.woke);
+  assert.equal(r.woke, true);
+  assert.ok(r.reasons.includes("mention"));
+  assert.ok(clock.elapsed() >= 210_000 && clock.elapsed() < 215_000, `elapsed ${clock.elapsed()}ms`);
+  assert.ok(touches >= 4, `expected initial + >=3 minute lease renewals, got ${touches}`);
+});
+
+test("untilWake wakes on mid-wait goal additions even without a prior prime() call", async () => {
+  const db = freshRoom();
+  const alice = new Squad(db, "alice");
+  const bob = new Squad(db, "bob");
+  bob.goalAdd("pre-existing goal");
+  const clock = fakeClock();
+  clock.at(75, () => bob.goalAdd("newly added mid-wait goal"));
+  const r = await runWait(alice, db, opts(clock, { untilWake: true, parkMinutes: 10 }));
+  assert.equal(r.exit, WAIT_EXIT.woke);
+  assert.ok(r.reasons.includes("goals"), JSON.stringify(r.reasons));
+  assert.ok(clock.elapsed() >= 75_000 && clock.elapsed() < 80_000);
+});
+
+test("untilWake exits 3 (park) at parkMinutes even with open unclaimed goals or old cross-room requests, and measures its own wait bound", async () => {
+  const db = freshRoom();
+  const alice = new Squad(db, "alice");
+  const bob = new Squad(db, "bob");
+  bob.goalAdd("unclaimed open goal");
+  receiveCrossRoomRequest(db, alice.roomDir, {
+    body: "historical cross-room ask",
+    originRoom: join(scratch, "old-origin"),
+    originPersona: "remote-peer",
+  });
+  await prime(alice, db);
+  alice.check(); // consume initial request message while leaving cross-room request unanswered
+
+  const clock = fakeClock();
+  const r = await runWait(alice, db, opts(clock, { untilWake: true, parkMinutes: 10 }));
+  assert.equal(r.exit, WAIT_EXIT.park);
+  assert.equal(r.woke, false);
+  assert.equal(r.next.kind, "park");
+  assert.equal(clock.elapsed(), 10 * 60_000);
+
+  // A subsequent untilWake launched after 50m of session history still waits its own parkMinutes bound, not 0s.
+  const laterClock = fakeClock(50 * 60_000);
+  const r2 = await runWait(alice, db, opts(laterClock, { untilWake: true, parkMinutes: 5 }));
+  assert.equal(r2.exit, WAIT_EXIT.park);
+  assert.equal(laterClock.elapsed(), 5 * 60_000);
+});
+
+test("peek reports wake messages without advancing the caller's read cursor", async () => {
+  const db = freshRoom();
+  const alice = new Squad(db, "alice");
+  const bob = new Squad(db, "bob");
+  alice.join();
+  await prime(alice, db);
+
+  const clock = fakeClock();
+  clock.at(10, () => bob.send("@alice do not drop me"));
+  const peeked = await runWait(alice, db, opts(clock, { untilWake: true, peek: true }));
+  assert.equal(peeked.exit, WAIT_EXIT.woke);
+  assert.equal(peeked.messages.length, 1);
+  assert.equal(peeked.messages[0].body, "@alice do not drop me");
+
+  // Cursor was not advanced: check() / squad read --unread still delivers the message.
+  const unread = alice.check();
+  assert.equal(unread.length, 1);
+  assert.equal(unread[0].body, "@alice do not drop me");
+  assert.deepEqual(alice.check(), []);
 });
 
 // --- CLI ---
@@ -371,7 +493,15 @@ test("parseWaitArgs accepts --max/--json and rejects anything else", () => {
 const entry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 function cliEnv(env) {
   const e = { ...process.env, ...env };
-  for (const k of ["SQUAD_DIR", "SQUAD_SESSION_ID", "SQUAD_PERSONA", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"])
+  for (const k of [
+    "SQUAD_DIR",
+    "SQUAD_SESSION_ID",
+    "SQUAD_PERSONA",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+  ])
     if (!(k in env)) delete e[k];
   return e;
 }
@@ -424,4 +554,40 @@ test("squad wait returns early, exit 0, when a peer posts", async () => {
   assert.ok(Date.now() - started < 15_000, "did not wait out --max");
   assert.match(stdout, /^woke: mention/m);
   assert.match(stdout, /<bob> @alice wake up/);
+});
+
+test("CLI squad wait --until-wake --peek wakes early without consuming unread messages, and parks at --park-minutes", async () => {
+  const dir = repo();
+  assert.equal(cli(["goals", "add", "keep board open"], dir, { SQUAD_PERSONA: "bob" }).status, 0);
+  // Seed alice's cursor so only post-join messages are unread.
+  assert.equal(cli(["read", "--unread"], dir, { SQUAD_PERSONA: "alice" }).status, 0);
+
+  const child = spawn(process.execPath, [entry, "wait", "--until-wake", "--peek"], {
+    cwd: dir,
+    env: cliEnv({ SQUAD_PERSONA: "alice" }),
+  });
+  let stdout = "";
+  child.stdout.on("data", (d) => (stdout += d));
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(cli(["send", "@alice peek test"], dir, { SQUAD_PERSONA: "bob" }).status, 0);
+  const code = await exited;
+  assert.equal(code, 0, stdout);
+  assert.match(stdout, /^woke: mention/m);
+  assert.match(stdout, /<bob> @alice peek test/);
+
+  // Because --peek was set, `squad read --unread` still returns the message!
+  const unread = cli(["read", "--unread"], dir, { SQUAD_PERSONA: "alice" });
+  assert.equal(unread.status, 0, unread.stderr);
+  assert.match(unread.stdout, /<bob> @alice peek test/);
+  assert.equal(cli(["read", "--unread"], dir, { SQUAD_PERSONA: "alice" }).stdout.trim(), "");
+
+  // Quiet --until-wake with fractional --park-minutes exits 3 even though an open goal exists.
+  const parked = cli(["wait", "--until-wake", "--park-minutes", "0.02", "--json"], dir, {
+    SQUAD_PERSONA: "alice",
+  });
+  assert.equal(parked.status, 3, parked.stderr);
+  const parsed = JSON.parse(parked.stdout);
+  assert.equal(parsed.exit, 3);
+  assert.equal(parsed.next.kind, "park");
 });

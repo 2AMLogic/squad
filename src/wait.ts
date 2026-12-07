@@ -55,15 +55,20 @@ export const WAIT_GOAL_BODY_LENGTH = 60;
 
 export const WAIT_EXIT = { woke: 0, quiet: 2, park: 3 } as const;
 
-export const WAIT_USAGE = `usage: squad wait [--max <seconds>] [--json]
+export const WAIT_USAGE = `usage: squad wait [--max <seconds>] [--until-wake [--park-minutes <minutes>]] [--peek] [--json]
   Block until something in the room concerns you, then print the new messages
-  (consumed, like 'squad read --unread'), a short board summary, and exactly
-  one 'next:' line. Needs an agent identity (SQUAD_PERSONA or
-  SQUAD_SESSION_ID); refuses to run as 'human'.
+  (consumed, like 'squad read --unread', unless --peek is set), a short board
+  summary, and exactly one 'next:' line. Needs an agent identity (SQUAD_PERSONA,
+  SQUAD_SESSION_ID, or a joined ANTIGRAVITY_CONVERSATION_ID); refuses 'human'.
   Wait length: successive quiet calls wait 60s, 120s, 240s, then 480s, never
   more than --max (default ${DEFAULT_WAIT_MAX_SECONDS}; pass less if your shell
   times out sooner). The step is kept per session and resets after a call that
   wakes on activity. Presence stays live while waiting.
+  --until-wake stays in-process across quiet backoff windows (for background
+  task runners) until room activity wakes it (exit 0) or elapsed quiet time
+  reaches --park-minutes <minutes> (default SQUAD_WAIT_PARK_MINUTES, ${DEFAULT_WAIT_PARK_MINUTES}m; exit 3).
+  --peek reports wake messages without advancing your read cursor so a killed or
+  restarted background wait never consumes unread messages.
   Wakes early on: unread peer chat, an @mention of you or @repo, a new review
   request for you, a goal added/done/reopened, an inbound cross-room request.
   next: (first that applies) 1 reply/act on directed work (mention, review,
@@ -340,6 +345,8 @@ export interface WaitOptions {
   pollMs?: number;
   leaseMs?: number;
   parkMinutes?: number;
+  untilWake?: boolean;
+  peek?: boolean;
   clock?: WaitClock;
   /** Logical session the backoff belongs to (default: SQUAD_SESSION_ID). */
   sessionKey?: string;
@@ -442,10 +449,14 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   const storedBoard = stored?.board ?? null;
   const reviewSeen = stored?.review_seen ?? 0;
 
-  const waitSeconds = backoffSeconds(step, maxSeconds);
+  const activeStoredBoard = storedBoard ?? boardFingerprint(db);
+  const waitSeconds = opts.untilWake
+    ? Math.round(parkMs / 1000)
+    : backoffSeconds(step, maxSeconds);
+  const waitMs = opts.untilWake ? parkMs : waitSeconds * 1000;
   const start = clock.now();
   const startedAt = stored ? Date.parse(stored.started_at) : start;
-  const deadline = start + waitSeconds * 1000;
+  const deadline = start + waitMs;
   let lastLease = start;
   let reasons: WakeReason[] = [];
   for (;;) {
@@ -453,7 +464,7 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
       persona,
       unread: squad.peekUnread(),
       board: boardRows(db),
-      storedBoard,
+      storedBoard: activeStoredBoard,
       reviewMax: reviewMax(db, persona, clock.now()),
       reviewSeen,
     });
@@ -468,7 +479,7 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   const end = clock.now();
   const woke = reasons.length > 0;
 
-  const consumed = squad.check();
+  const consumed = squad.check({ peek: opts.peek });
   const messages = consumed.slice(-WAIT_MESSAGE_LIMIT);
   const goals = goalViews(squad.goals(), squad.claims(), persona);
   const reviews = squad.pendingReviews();
@@ -479,10 +490,26 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   // one with no history) gets a full park threshold of its own. Clamped at 0
   // so a clock skewed behind the room never reads as negative.
   const last = Math.max(lastActivityMs(db, persona) ?? startedAt, startedAt);
-  const quietMs = Math.max(0, end - last);
-  const next = chooseNext({ persona, messages: consumed, reviews, crossRoom, goals, quietMs, parkMs });
+  const quietMs =
+    opts.untilWake && !woke
+      ? Math.max(0, end - last, end - start)
+      : Math.max(0, end - last);
+  const chosen = chooseNext({ persona, messages: consumed, reviews, crossRoom, goals, quietMs, parkMs });
+  const next: NextAction =
+    opts.untilWake && !woke && chosen.kind !== "park"
+      ? {
+          kind: "park",
+          text:
+            `room quiet ${Math.floor((end - start) / 60_000)}m (park bound reached): ` +
+            "post a short status and park (see the wait workflow)",
+        }
+      : chosen;
 
-  const following = nextStep(step, woke, waitSeconds);
+  const following = opts.untilWake
+    ? woke
+      ? 0
+      : BACKOFF_SECONDS.length - 1
+    : nextStep(step, woke, waitSeconds);
   db.prepare(
     `INSERT INTO wait_state (state_key, step, board, review_seen, started_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
@@ -500,7 +527,11 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
 
   return {
     persona,
-    exit: woke ? WAIT_EXIT.woke : next.kind === "park" ? WAIT_EXIT.park : WAIT_EXIT.quiet,
+    exit: woke
+      ? WAIT_EXIT.woke
+      : opts.untilWake || next.kind === "park"
+        ? WAIT_EXIT.park
+        : WAIT_EXIT.quiet,
     woke,
     reasons,
     waited_seconds: Math.round((end - start) / 1000),

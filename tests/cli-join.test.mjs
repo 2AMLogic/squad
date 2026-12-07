@@ -17,7 +17,16 @@ const newRoom = () => join(scratch, `room-${++n}`);
 
 function squad(room, args, env = {}) {
   const e = { ...process.env, SQUAD_DIR: room, ...env };
-  for (const k of ["SQUAD_PERSONA", "SQUAD_SESSION_ID", "SQUAD_MODEL", "SQUAD_PROVIDER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"])
+  for (const k of [
+    "SQUAD_PERSONA",
+    "SQUAD_SESSION_ID",
+    "SQUAD_MODEL",
+    "SQUAD_PROVIDER",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+  ])
     if (!(k in env)) delete e[k];
   return spawnSync(process.execPath, [entry, ...args], { encoding: "utf8", env: e, timeout: 30_000 });
 }

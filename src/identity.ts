@@ -12,6 +12,8 @@ export interface AgentIdentity {
   sessionId?: string;
 }
 
+const UUID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
 /** Only explicit launcher/config metadata is trusted; a harness is not a provider. */
 export function identityFromEnv(env: NodeJS.ProcessEnv = process.env): AgentIdentity {
   return {
@@ -19,6 +21,30 @@ export function identityFromEnv(env: NodeJS.ProcessEnv = process.env): AgentIden
     model: env.SQUAD_MODEL,
     sessionId: env.SQUAD_SESSION_ID,
   };
+}
+
+/**
+ * Normalized lowercase UUID from `ANTIGRAVITY_CONVERSATION_ID` when valid, else `undefined`.
+ * Used by the CLI to bind `squad join --as <label>` and resume previously-joined personas
+ * across stateless subshells without auto-minting in MCP (`identityFromEnv`).
+ */
+export function antigravityConversationId(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const trimmed = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (!trimmed || !UUID_PATTERN.test(trimmed)) return undefined;
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Read-only lookup of an existing reservation in `agent_identities` for `identityId`.
+ * Never mints or writes.
+ */
+export function lookupReservedPersona(db: DatabaseSync, identityId: string): string | null {
+  const row = db
+    .prepare("SELECT persona FROM agent_identities WHERE identity_id = ?")
+    .get(identityId.trim().toLowerCase()) as { persona: string } | undefined;
+  return row?.persona ?? null;
 }
 
 /**
@@ -109,7 +135,7 @@ export function reserveAutomaticPersona(
   options: ReserveOptions = {},
 ): AutomaticReservation {
   const id = metadata.sessionId ?? randomUUID();
-  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) {
+  if (!UUID_PATTERN.test(id)) {
     throw new Error("SQUAD_SESSION_ID must be a UUID, unique per logical agent session");
   }
   const key = id.toLowerCase();

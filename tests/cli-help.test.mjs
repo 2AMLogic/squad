@@ -57,7 +57,14 @@ function runCli(args, { cwd, env = {} } = {}) {
   const merged = { ...process.env, ...env };
   // The ambient environment must not decide whether a persona is pinned: the
   // implicit-`human` warning below is only about the *absence* of both.
-  for (const key of ["SQUAD_PERSONA", "SQUAD_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]) {
+  for (const key of [
+    "SQUAD_PERSONA",
+    "SQUAD_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+  ]) {
     if (!(key in env)) delete merged[key];
   }
   return spawnSync(process.execPath, [entry, ...args], {
@@ -245,7 +252,12 @@ test("squad send refuses to post as human from an agent harness (#178)", () => {
     execFileSync("git", ["init", "-q", repo]);
     // --room needs an existing target room.
     assert.equal(runCli(["send", "seed"], { cwd: repo, env: { SQUAD_PERSONA: "seed" } }).status, 0);
-    for (const marker of ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]) {
+    for (const marker of [
+      "CLAUDECODE",
+      "CLAUDE_CODE_ENTRYPOINT",
+      "ANTIGRAVITY_AGENT",
+      "ANTIGRAVITY_CONVERSATION_ID",
+    ]) {
       for (const args of [["send", "hi"], ["send", "--reply", "1", "hi"], ["send", "--room", repo, "hi"]]) {
         const res = runCli(args, { env: { SQUAD_DIR: dir, [marker]: "1" } });
         assert.notEqual(res.status, 0, `${marker} ${args.join(" ")} must refuse`);
