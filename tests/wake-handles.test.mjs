@@ -50,7 +50,7 @@ test("opt-out survives re-upsert; opt-in reverses; clear removes", () =>
     assert.equal(wh.clearWakeHandle(db, "a"), false);
   }));
 
-test("resolveWakeCommand returns argv arrays for both runtimes, null otherwise", () => {
+test("resolveWakeCommand returns argv arrays for all four runtimes, null otherwise", () => {
   assert.deepEqual(wh.resolveWakeCommand({ runtime: "codex", session_ref: "S" }, "go"), [
     "codex", "exec", "resume", "S", "go",
   ]);
@@ -60,6 +60,10 @@ test("resolveWakeCommand returns argv arrays for both runtimes, null otherwise",
   assert.deepEqual(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "ses_1" }, "go"), [
     "opencode", "run", "--session", "ses_1", "go",
   ]);
+  assert.deepEqual(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "conv_1" }, "go"), [
+    "agy", "--conversation", "conv_1", "-p", "go",
+  ]);
+  assert.equal(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "  " }, "go"), null);
   assert.equal(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "  " }, "go"), null);
   assert.equal(wh.resolveWakeCommand({ runtime: "claude", session_ref: "" }), null);
   assert.equal(wh.resolveWakeCommand({ runtime: "bash", session_ref: "S" }), null);
@@ -71,6 +75,8 @@ test("hostile prompt and session ref stay single argv elements", () => {
   assert.equal(argv[2], "a b;c");
   assert.equal(argv[4], nasty);
   assert.equal(argv.length, 5);
+  const agyArgv = wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "a b;c" }, nasty);
+  assert.deepEqual(agyArgv, ["agy", "--conversation", "a b;c", "-p", nasty]);
 });
 
 test("handle on another host is listed but not usable here", () =>
@@ -138,42 +144,56 @@ test("CLI: set/show/list/opt-out/clear round trip", () => {
   }
 });
 
-test("opencode handles: set accepts it, empty ref is refused, bad runtime lists all three", () =>
+test("opencode and antigravity handles: set accepts them, empty ref is refused, bad runtime lists all four", () =>
   withDb((db) => {
     assert.equal(wh.isWakeRuntime("opencode"), true);
+    assert.equal(wh.isWakeRuntime("antigravity"), true);
     assert.equal(wh.upsertWakeHandle(db, { persona: "o", runtime: "opencode", sessionRef: " " }), null);
+    assert.equal(wh.upsertWakeHandle(db, { persona: "g", runtime: "antigravity", sessionRef: " " }), null);
     assert.equal(wh.getWakeHandle(db, "o"), null);
+    assert.equal(wh.getWakeHandle(db, "g"), null);
     assert.equal(wh.runWakeHandle(db, ["set", "o", "opencode", "ses_1"]).length, 1);
     assert.equal(wh.getWakeHandle(db, "o").runtime, "opencode");
-    assert.throws(() => wh.runWakeHandle(db, ["set", "p", "bash", "x"]), /'codex', 'claude' or 'opencode'/);
-    assert.match(wh.WAKE_HANDLE_USAGE, /codex\|claude\|opencode/);
+    assert.equal(wh.runWakeHandle(db, ["set", "g", "antigravity", "conv-123"]).length, 1);
+    assert.equal(wh.getWakeHandle(db, "g").runtime, "antigravity");
+    assert.equal(wh.getWakeHandle(db, "g").session_ref, "conv-123");
+    assert.throws(
+      () => wh.runWakeHandle(db, ["set", "p", "bash", "x"]),
+      /'codex', 'claude', 'opencode' or 'antigravity'/,
+    );
+    assert.match(wh.WAKE_HANDLE_USAGE, /codex\|claude\|opencode\|antigravity/);
   }));
 
-test("a db with the old two-value CHECK is rebuilt on open, keeping rows; reopen is a no-op", () => {
-  const dir = mkdtempSync(join(tmpdir(), "squad-wake-mig-"));
-  process.env.SQUAD_DIR = dir;
-  try {
-    const db = openDb();
-    db.exec("DROP TABLE wake_handles");
-    db.exec(`CREATE TABLE wake_handles (
-      persona TEXT PRIMARY KEY,
-      runtime TEXT NOT NULL CHECK (runtime IN ('codex', 'claude')),
-      session_ref TEXT NOT NULL, cwd TEXT, host TEXT NOT NULL,
-      no_wake INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`);
-    db.prepare("INSERT INTO wake_handles VALUES ('old','codex','s1','/x','h',1,'t')").run();
-    db.close();
-    const db2 = openDb();
-    assert.ok(wh.upsertWakeHandle(db2, { persona: "new", runtime: "opencode", sessionRef: "ses_2" }));
-    const old = wh.getWakeHandle(db2, "old");
-    assert.equal(old.session_ref, "s1");
-    assert.equal(old.no_wake, true);
-    db2.close();
-    const db3 = openDb();
-    assert.equal(wh.getWakeHandle(db3, "new").runtime, "opencode");
-    assert.equal(wh.listWakeHandles(db3).length, 2);
-    db3.close();
-  } finally {
-    delete process.env.SQUAD_DIR;
-    rmSync(dir, { recursive: true, force: true });
+test("a db with the old two-value or three-value CHECK is rebuilt on open, keeping rows; reopen is a no-op", () => {
+  for (const [checkValues, seedRuntime] of [
+    ["'codex', 'claude'", "codex"],
+    ["'codex', 'claude', 'opencode'", "opencode"],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), "squad-wake-mig-"));
+    process.env.SQUAD_DIR = dir;
+    try {
+      const db = openDb();
+      db.exec("DROP TABLE wake_handles");
+      db.exec(`CREATE TABLE wake_handles (
+        persona TEXT PRIMARY KEY,
+        runtime TEXT NOT NULL CHECK (runtime IN (${checkValues})),
+        session_ref TEXT NOT NULL, cwd TEXT, host TEXT NOT NULL,
+        no_wake INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`);
+      db.prepare(`INSERT INTO wake_handles VALUES ('old','${seedRuntime}','s1','/x','h',1,'t')`).run();
+      db.close();
+      const db2 = openDb();
+      assert.ok(wh.upsertWakeHandle(db2, { persona: "new", runtime: "antigravity", sessionRef: "conv_2" }));
+      const old = wh.getWakeHandle(db2, "old");
+      assert.equal(old.session_ref, "s1");
+      assert.equal(old.no_wake, true);
+      db2.close();
+      const db3 = openDb();
+      assert.equal(wh.getWakeHandle(db3, "new").runtime, "antigravity");
+      assert.equal(wh.listWakeHandles(db3).length, 2);
+      db3.close();
+    } finally {
+      delete process.env.SQUAD_DIR;
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

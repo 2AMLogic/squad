@@ -15,12 +15,13 @@ const { Squad } = await import("../dist/core.js");
 const run = (args) =>
   spawnSync(process.execPath, [entry, ...args], { encoding: "utf8", cwd: root });
 
-test("registry lists codex, claude and opencode and resolves case-insensitively", () => {
-  assert.deepEqual(registeredRuntimes(), ["codex", "claude", "opencode"]);
+test("registry lists codex, claude, opencode and antigravity and resolves case-insensitively", () => {
+  assert.deepEqual(registeredRuntimes(), ["codex", "claude", "opencode", "antigravity"]);
   assert.equal(getAdapter("CODEX")?.runtime, "codex");
   assert.equal(getAdapter("Claude")?.runtime, "claude");
   assert.equal(getAdapter("OpenCode")?.runtime, "opencode");
-  assert.match(agentUsage(), /registered runtimes: codex, claude, opencode/);
+  assert.equal(getAdapter("Antigravity")?.runtime, "antigravity");
+  assert.match(agentUsage(), /registered runtimes: codex, claude, opencode, antigravity/);
 });
 
 test("codex adapter builds the same argv as buildCodexArgs", () => {
@@ -86,7 +87,7 @@ test("every adapter's run resolves the exit code under SQUAD_REENTRY_SUPERVISOR=
 test("squad agent with no runtime exits 1 and lists runtimes", () => {
   const r = run(["agent"]);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /registered runtimes: codex, claude, opencode/);
+  assert.match(r.stderr, /registered runtimes: codex, claude, opencode, antigravity/);
 });
 
 test("squad agent with an unregistered runtime exits 1 without launching", () => {
@@ -212,6 +213,7 @@ test("inspectAgentAdapters reports binary and re-entry state per registered runt
   try {
     const none = inspectAgentAdapters(dir, "/nonexistent-path");
     assert.deepEqual(none.map((a) => a.runtime), registeredRuntimes());
+    assert.equal(none.find((a) => a.runtime === "antigravity")?.bin, "agy");
     assert.ok(none.every((a) => !a.binFound && !a.stateExists));
     mkdirSync(join(dir, "reentry"), { recursive: true });
     writeFileSync(join(dir, "reentry", "codex.json"), "{}");
@@ -232,7 +234,10 @@ test("squad doctor lists agent adapters without failing", () => {
     });
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.match(res.stdout, /agent adapters/);
-    for (const r of ["codex", "claude", "opencode"]) assert.match(res.stdout, new RegExp(`  ${r}: binary`));
+    for (const r of ["codex", "claude", "opencode", "antigravity"]) {
+      assert.match(res.stdout, new RegExp(`  ${r}: binary`));
+    }
+    assert.match(res.stdout, /  antigravity: binary 'agy'/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
