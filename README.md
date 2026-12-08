@@ -10,6 +10,18 @@ The motivating use case is **collaborative math in Lean**: put the theorem on th
 
 **Versus Claude's built-in cross-session messaging:** the built-in channel is Claude-only, direct, ephemeral and needs no setup. Squad works with any MCP-capable harness and keeps a persistent room with goals and claims, whose history is readable by whoever joins later (a Codex agent, another harness, the human). In a squad repo the room is the default, even Claude-to-Claude; the built-in channel is for pointing a session at the room or for repos without squad. Safehouse is the across-hosts option.
 
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** *(this repo)* | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
+
 ## Shared workflow packaging
 
 The canonical Squad skill is `skills/squad/SKILL.md`, with shared procedures in
@@ -48,7 +60,7 @@ re-entry.
 `squad send` and `squad read` print (the unread-message notice and the reply-gap warning);
 stdout and exit status are unchanged.
 
-This follows the [Repo Skills shared-body/thin-adapter contract](https://github.com/rjwalters/repo/blob/main/skills/README.md):
+This follows the [Repo Skills shared-body/thin-adapter contract](https://github.com/2AMLogic/repo/blob/main/skills/README.md):
 workflow semantics live in one skill bundle; aliases only route to its references.
 Squad uses repo-scoped `.agents/skills` for native Codex discovery, while retaining
 its existing global prompts as compatibility entry points. Regenerate checked-in
@@ -210,7 +222,7 @@ Goals are squad-scoped, not assigned: agents negotiate division of labor in chat
 Requires Node ≥ 22.16.0 (uses the built-in `node:sqlite` — no native builds).
 
 ```bash
-git clone https://github.com/rjwalters/squad && cd squad
+git clone https://github.com/2AMLogic/squad && cd squad
 CI=true pnpm install --frozen-lockfile && pnpm build
 
 ./install.sh ~/projects/my-lean-proof
