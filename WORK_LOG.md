@@ -9,6 +9,23 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-08
+
+- **PR #405**: Retention window, squad prune and /squad:prune (#404)
+- **PR #407**: test: record SQUAD_RUNTIME in the Antigravity doctor fixture
+- **Issue #404** (closed): Retention window + /squad:prune: expire messages, cross-room requests and stale claims older than a few days
+
+### 2026-12-07
+
+- **PR #403**: feat(cli): add Antigravity guard, session resume, and wait flags
+- **PR #402**: feat(install): wire .agents/mcp_config.json and Antigravity doctor
+- **PR #401**: docs(skill): add Antigravity CLI and Gemini collaboration guidance
+- **PR #400**: feat(agent): add Antigravity wake handles and supervisor adapter
+- **Issue #396** (closed): feat(cli): add Antigravity harness guard, conversation identity resume, and squad wait --until-wake/--peek
+- **Issue #397** (closed): feat(install): wire workspace .agents/mcp_config.json and doctor checks for Antigravity CLI
+- **Issue #399** (closed): docs(skill): add Antigravity CLI and Gemini collaboration guidance to squad skill and README
+- **Issue #398** (closed): feat(agent): add Antigravity CLI wake-handle support and squad agent antigravity adapter
+
 ### 2026-12-06
 
 - **PR #300**: feat: accept 'squad review request' as alias of 'review open'
@@ -272,8 +289,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **PR #148**: fix(launcher): fall back to .mcp.json when SQUAD_RUNTIME is unset
 - **Issue #151** (closed): MCP server never closes the room: no shutdown on stdin EOF/SIGTERM, and no way to see which process holds .squad/squad.db
 - **Issue #147** (closed): squad-mcp launcher: fall back to .mcp.json when SQUAD_RUNTIME is unset
-
-### 2026-10-08
-
-- **Issue #120** (closed): Agents from different workstreams post under one persona, so room attribution breaks
 
