@@ -26,6 +26,18 @@ import { dirname } from "node:path";
 import { hostname } from "node:os";
 import { canonicalRoomDir, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
 import * as board from "./board.js";
+import {
+  backlog,
+  claimReleaseLine,
+  expiredClaims,
+  pruneRoom,
+  retentionCutoff,
+  retentionMs,
+  type Backlog,
+  type ExpiredClaim,
+  type PruneOptions,
+  type PruneReport,
+} from "./retention.js";
 import type { Claim, ClaimView, Goal } from "./board.js";
 import * as cards from "./cards.js";
 import type {
@@ -412,7 +424,13 @@ export interface JoinResult {
   cross_room_requests: CrossRoomRequestView[];
   /** Replies stored here whose delivery to the asking room is still pending. */
   pending_deliveries: PendingDeliveryView[];
+  /** Only the retention window (#404): older messages are left out. */
   recent: Message[];
+  /**
+   * Set only when rows older than the retention window are waiting for
+   * `squad prune` (#404): counts and a one-line hint.
+   */
+  backlog?: Backlog;
   /**
    * Set only when the identity you joined under is already held by another
    * live session — the silent-mute condition from #50.
@@ -789,7 +807,7 @@ export class Squad {
         checkCommitExists: status.configuration.config
           ? (repository, commit) => commitExistsLocally(repository, commit)
           : undefined,
-        crossRoomRequests: this.crossRoomRequests(),
+        crossRoomRequests: this.crossRoomRequests(Date.now(), { includeExpired: true }),
         pendingDeliveries: this.pendingDeliveries(),
       });
     });
@@ -1197,12 +1215,20 @@ export class Squad {
     };
   }
 
-  /** Stateless recent-history replay. Never touches any cursor. */
-  read(limit = 30): Message[] {
+  /**
+   * Stateless recent-history replay. Never touches any cursor. `since` (an ISO
+   * timestamp) leaves out older messages: join() passes the retention cutoff
+   * (#404); `squad read` asks for plain history and passes nothing.
+   */
+  read(limit = 30, opts: { since?: string | null } = {}): Message[] {
     this.touch();
-    const rows = this.db
-      .prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?")
-      .all(limit) as unknown as Message[];
+    const rows = (
+      opts.since
+        ? this.db
+            .prepare("SELECT * FROM messages WHERE ts >= ? ORDER BY id DESC LIMIT ?")
+            .all(opts.since, limit)
+        : this.db.prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?").all(limit)
+    ) as unknown as Message[];
     return this.withRoutes(rows.reverse());
   }
 
@@ -1301,16 +1327,22 @@ export class Squad {
 
   /**
    * Unread messages via this persona's durable cursor. Excludes the persona's
-   * own messages. Consumes (advances the cursor) unless peek is set.
+   * own messages. Consumes (advances the cursor) unless peek is set. Messages
+   * older than the retention window (#404) are never returned as unread, but
+   * consuming still advances the cursor past them.
    */
   check(opts: { peek?: boolean } = {}): Message[] {
     this.touch();
-    const since = this.cursor();
-    const rows = this.db
-      .prepare("SELECT * FROM messages WHERE id > ? AND sender != ? ORDER BY id ASC")
-      .all(since, this.persona) as unknown as Message[];
+    const rows = this.unreadSince(this.cursor());
     if (!opts.peek) this.setCursor(this.maxMessageId());
     return this.withRoutes(rows);
+  }
+
+  /** Peers' messages after `cursor`, inside the retention window. */
+  private unreadSince(cursor: number): Message[] {
+    return this.db
+      .prepare("SELECT * FROM messages WHERE id > ? AND sender != ? AND ts >= ? ORDER BY id ASC")
+      .all(cursor, this.persona, retentionCutoff() ?? "") as unknown as Message[];
   }
 
   /**
@@ -1321,10 +1353,7 @@ export class Squad {
    */
   peekUnread(): Message[] {
     if (!this._sessionId) return [];
-    const rows = this.db
-      .prepare("SELECT * FROM messages WHERE id > ? AND sender != ? ORDER BY id ASC")
-      .all(this.cursor(), this.persona) as unknown as Message[];
-    return this.withRoutes(rows);
+    return this.withRoutes(this.unreadSince(this.cursor()));
   }
 
   /**
@@ -1486,6 +1515,37 @@ export class Squad {
   }
 
   /**
+   * Release claims whose holder has been gone longer than the retention window
+   * (#404), announced in one system line. Runs on join, like pruneSessions();
+   * a no-op when the window is off or nothing has aged out.
+   */
+  releaseExpiredClaims(nowMs: number = Date.now()): ExpiredClaim[] {
+    const windowMs = retentionMs();
+    if (windowMs === null) return [];
+    const expired = expiredClaims(this.db, new Date(nowMs - windowMs).toISOString(), nowMs);
+    if (!expired.length) return [];
+    const del = this.db.prepare("DELETE FROM claims WHERE id = ?");
+    for (const c of expired) del.run(c.id);
+    this.send(claimReleaseLine(expired, windowMs), "system");
+    return expired;
+  }
+
+  /**
+   * `squad prune` (#404): delete messages, expired cross-room requests and
+   * stale claims older than `olderThanMs`; see pruneRoom() (src/retention.ts)
+   * for exactly which rows. Never touches presence: pruning is maintenance,
+   * not a persona acting in the room.
+   */
+  prune(opts: PruneOptions): PruneReport {
+    return pruneRoom(this.db, opts);
+  }
+
+  /** What `squad prune` would remove at the default window, or null; see backlog() (src/retention.ts). */
+  backlog(nowMs: number = Date.now()): Backlog | null {
+    return backlog(this.db, nowMs);
+  }
+
+  /**
    * Register presence and catch up: opens (or renews) this connection's lease
    * and returns your session id and lease expiry, who's here with their
    * presence state, the open goals, the current advisory claims, and recent
@@ -1500,11 +1560,13 @@ export class Squad {
     const colliding = this.collidingSessions();
     this.touch();
     this.pruneSessions();
-    const recent = this.read(recentLimit);
+    this.releaseExpiredClaims();
+    const recent = this.read(recentLimit, { since: retentionCutoff() });
     this.setCursor(this.maxMessageId());
     // touch() above always leaves this connection a live session row.
     const session = this.session();
     if (!session) throw new Error("squad: presence session missing after join");
+    const old = backlog(this.db);
     return {
       session_id: session.session_id,
       joined_at: session.joined_at,
@@ -1517,6 +1579,7 @@ export class Squad {
       cross_room_requests: this.crossRoomRequests(),
       pending_deliveries: this.pendingDeliveries(),
       recent,
+      ...(old ? { backlog: old } : {}),
       ...(colliding.length
         ? {
             identity_collision: {
@@ -1565,15 +1628,23 @@ export class Squad {
    * this room's durable routing tables -- never another room's database --
    * and writes nothing, so it is safe from the read-only doctor.
    */
-  crossRoomRequests(nowMs: number = Date.now()): CrossRoomRequestView[] {
+  crossRoomRequests(
+    nowMs: number = Date.now(),
+    opts: { includeExpired?: boolean } = {},
+  ): CrossRoomRequestView[] {
+    // Requests older than the retention window have expired (#404): they drop
+    // out of this list, its counts and `squad wait`'s next: line, and nothing
+    // is sent back to the asking room. The read-only doctor still lists them
+    // (includeExpired) as drift until `squad prune` removes them.
+    const cutoff = opts.includeExpired ? "" : (retentionCutoff(nowMs) ?? "");
     const rows = this.db
       .prepare(
         `SELECT r.message_id, r.request_id, r.remote_room, r.remote_persona, r.created_ts, m.sender, m.body
            FROM message_routes r JOIN messages m ON m.id = r.message_id
-          WHERE r.direction = 'inbound' AND r.answered_ts IS NULL
+          WHERE r.direction = 'inbound' AND r.answered_ts IS NULL AND r.created_ts >= ?
           ORDER BY r.message_id ASC`,
       )
-      .all() as unknown as Array<{
+      .all(cutoff) as unknown as Array<{
       message_id: number;
       request_id: string;
       remote_room: string;

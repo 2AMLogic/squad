@@ -32,6 +32,7 @@ import { formatRoomDoctorReport } from "./room-doctor.js";
 import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
+import { formatPruneReport, parseDuration, retentionMs } from "./retention.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import {
   relayConfigFromEnv,
@@ -141,6 +142,27 @@ const JOIN_USAGE =
   "  line to use for later squad send / read / wait calls. Refuses 'human', reserved names,\n" +
   "  an existing persona's exact name, and a shell that already has SQUAD_PERSONA set.";
 
+/** `squad prune [--older-than <duration>] [--dry-run] [--json]` (#404). */
+export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: boolean; json: boolean } {
+  let olderThanMs: number | null = null;
+  let dryRun = false;
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--dry-run") dryRun = true;
+    else if (a === "--json") json = true;
+    else if (a === "--older-than" && i + 1 < args.length) olderThanMs = parseDuration(args[++i]);
+    else if (a.startsWith("--older-than=")) olderThanMs = parseDuration(a.slice("--older-than=".length));
+    else throw new Error(COMMAND_USAGE.prune);
+  }
+  if (olderThanMs === null) {
+    olderThanMs = retentionMs();
+    if (olderThanMs === null)
+      throw new Error("squad prune: SQUAD_RETENTION_DAYS=0 turns the window off; pass --older-than <duration>");
+  }
+  return { olderThanMs, dryRun, json };
+}
+
 /** claim/release take exactly one path token; flags and stray words are usage errors. */
 function singlePathArg(args: string[], usage: string): string {
   if (args.length !== 1) throw new Error(usage);
@@ -172,6 +194,10 @@ const COMMAND_USAGE: Record<string, string> = {
   outline:
     "usage: squad outline render|status [path]|publish <request-key> [path] [--build-timeout-ms N]",
   path: "usage: squad path (print the database path)",
+  prune:
+    "usage: squad prune [--older-than <duration>] [--dry-run] [--json] (delete messages, expired " +
+    "cross-room requests and stale claims older than the window, default SQUAD_RETENTION_DAYS; " +
+    "duration like 3d, 36h, 2w)",
   read: "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor)",
   release: "usage: squad release <path> (exactly one path argument; quote paths containing spaces)",
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
@@ -298,6 +324,15 @@ Human CLI usage:
   squad clear                 Wipe messages, goals, claims, cursors, members,
                                presence sessions, divergence rounds/submissions,
                                and review requests
+  squad prune [--older-than <duration>] [--dry-run] [--json]
+                               Delete what has aged out: messages, unanswered
+                               cross-room requests (expired; no reply is sent)
+                               and claims whose holder has been gone longer
+                               than the window (default SQUAD_RETENTION_DAYS;
+                               duration like 3d, 36h, 2w). Never touches open
+                               goals, live claims, open reviews, Science
+                               Cards, nodes, integration state or cursors.
+                               --dry-run prints the counts and writes nothing
   squad export <path>         Export this room (every table) to a portable
                                SQLite file at <path> -- WAL-safe (reads
                                through pending WAL writes); refuses to
@@ -391,6 +426,11 @@ Environment:
                   'squad codex-reentry' (default 48)
   SQUAD_REENTRY_STOP   Set to 1 to stop re-entry immediately (or touch
                   .squad/reentry-stop / .squad/reentry/<persona>.stop)
+  SQUAD_RETENTION_DAYS  Retention window in days (default 3; fractions
+                  allowed). Older messages are left out of squad_join history
+                  and squad_check / squad wait, older unanswered cross-room
+                  requests expire, and join releases claims whose holder has
+                  been gone longer. 0 turns the window off
   SQUAD_WAIT_PARK_MINUTES  Quiet minutes, with no open goals, after which
                   'squad wait' recommends parking (exit 3; default 45)
   SQUAD_INBOX_INTERVAL_SECONDS  Minimum seconds between room peeks by the
@@ -924,6 +964,7 @@ async function runJoinCommand(rest: string[]): Promise<void> {
     for (const c of joined.claims) out.push(`  ${c.path}\t${c.persona}${c.stale ? " (stale)" : ""}`);
     out.push(joined.recent.length ? "recent:" : "recent: none");
     for (const m of joined.recent.slice(-10)) out.push(`  ${fmt(m)}`);
+    if (joined.backlog) out.push(`backlog: ${joined.backlog.hint}`);
     out.push("", "Use this identity for later calls:", `export SQUAD_PERSONA=${squad.persona} SQUAD_SESSION_ID=${identityId}`);
     process.stdout.write(`${out.join("\n")}\n`);
   } finally {
@@ -1855,6 +1896,13 @@ export async function runCli(argv: string[]): Promise<void> {
         console.log(
           `${squad.persona} left the room (${left.sessions_ended.length} session(s) ended)`,
         );
+      break;
+    }
+    case "prune": {
+      const opts = parsePruneArgs(rest);
+      const report = squad.prune(opts);
+      if (opts.json) console.log(JSON.stringify(report, null, 2));
+      else process.stdout.write(formatPruneReport(report));
       break;
     }
     case "clear": {

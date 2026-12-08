@@ -200,7 +200,7 @@ test("L3/L5/L8 contract spot-check: only directory symlinks for payload, exact c
   }
 
   // OpenCode adapters preserve /squad-* command names through the single subdirectory link
-  for (const wf of ["join", "wait", "goals", "card", "clear", "fanout", "steward"]) {
+  for (const wf of ["join", "wait", "goals", "card", "clear", "prune", "fanout", "steward"]) {
     const text = readFileSync(
       join(consumer, `.opencode/commands/squad/squad-${wf}.md`),
       "utf8",

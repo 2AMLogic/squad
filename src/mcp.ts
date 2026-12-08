@@ -38,7 +38,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.57" });
+  const server = new McpServer({ name: "squad", version: "0.19.58" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -341,7 +341,8 @@ export async function runMcpServer(): Promise<void> {
         "stale, with a per-session sessions_detail list when a persona holds more than one " +
         "live session — plus the current open goals, the advisory file claims, any directed review " +
         "requests still gating you (pending_reviews, most urgent first), and recent chat " +
-        "history, plus cross_room_requests (requests sent here from other repos' rooms with no " +
+        "history (only the retention window, SQUAD_RETENTION_DAYS, default 3 days; claims whose " +
+        "holder has been gone longer are released), plus cross_room_requests (requests sent here from other repos' rooms with no " +
         "delivered reply yet, oldest first, with age_ms and origin -- answer one with squad_send " +
         "reply_to) and pending_deliveries (stored replies still awaiting delivery). Your lease renews on every squad_* call, so nothing extra is needed to stay " +
         "active; call squad_leave when you are done. Advances your read cursor past the " +
@@ -454,14 +455,14 @@ export async function runMcpServer(): Promise<void> {
     "squad_check",
     {
       description:
-        "Fetch your unread messages (your durable read cursor; excludes your own messages) and " +
-        "consume them. Also returns your peers with their presence — active (mid-turn), idle " +
+        "Fetch your unread messages (your durable read cursor; excludes your own messages and " +
+        "anything older than the SQUAD_RETENTION_DAYS window, default 3 days) and consume them. Also returns your peers with their presence — active (mid-turn), idle " +
         "(paused but lease still good), or stale (lease expired; treat as gone) — so you can " +
         "tell a pause from a dead session without re-joining, plus your own renewed lease. " +
         "Also returns integration configuration, known pending/failed/verified submission counts, and local_work_visibility=unobserved. Also returns pending_review_count/pending_reviews: the directed review requests still " +
         "gating you, most urgent first, so you can work by priority instead of by chat order. " +
         "Also returns cross_room_request_count/cross_room_requests: requests from other rooms with no " +
-        "delivered reply yet. A message routed across rooms carries a route object (direction " +
+        "delivered reply yet, newer than the retention window. A message routed across rooms carries a route object (direction " +
         "inbound/reply/delivered/local-reply, request_id, remote_room, remote_persona). " +
         "Pass wait_seconds to long-poll: the call blocks until a new message " +
         "arrives or the wait expires, which is how to hold a live conversation without busy-" +

@@ -112,6 +112,7 @@ test(
         "goals",
         "card",
         "clear",
+        "prune",
         "fanout",
         "steward",
         "conventions",

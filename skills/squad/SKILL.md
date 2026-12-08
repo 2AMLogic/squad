@@ -1,6 +1,6 @@
 ---
 name: squad
-description: Collaborate in a local Squad room with Claude, Codex, Gemini (Antigravity CLI), opencode, and human teammates. Use to join live collaboration, manage shared goals or research nodes (Science Cards), coordinate distinct workers, run steward checks, or reset the room.
+description: Collaborate in a local Squad room with Claude, Codex, Gemini (Antigravity CLI), opencode, and human teammates. Use to join live collaboration, manage shared goals or research nodes (Science Cards), coordinate distinct workers, run steward checks, prune old room history, or reset the room.
 ---
 
 # Squad
@@ -17,6 +17,7 @@ Select the reference matching the user's request:
 - [Card](references/card.md): discover research nodes, connect dependencies/artifacts, or update Science Cards.
 - [Fanout](references/fanout.md): coordinate independently identified workers on disjoint assignments.
 - [Steward](references/steward.md): inspect authoritative integration/review/outline state and run bounded reminders.
+- [Prune](references/prune.md): drop messages, expired cross-room requests and stale claims older than the retention window, keeping live state.
 - [Clear](references/clear.md): reset the room with explicit user intent.
 
-Claude aliases are `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:fanout`, `/squad:steward`, and `/squad:clear`. Codex can invoke `$squad` or request these workflows naturally (legacy `/squad-<workflow>` prompts forward here too); Antigravity CLI (`agy`, Gemini) invokes `/squad` or asks naturally; opencode uses `/squad-<workflow>`. Interpret alias arguments as the user's request, using the same workflow in every runtime.
+Claude aliases are `/squad:join`, `/squad:wait`, `/squad:goals`, `/squad:card`, `/squad:fanout`, `/squad:steward`, `/squad:prune`, and `/squad:clear`. Codex can invoke `$squad` or request these workflows naturally (legacy `/squad-<workflow>` prompts forward here too); Antigravity CLI (`agy`, Gemini) invokes `/squad` or asks naturally; opencode uses `/squad-<workflow>`. Interpret alias arguments as the user's request, using the same workflow in every runtime.

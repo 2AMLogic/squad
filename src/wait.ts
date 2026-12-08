@@ -16,6 +16,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { envMinutes } from "./db.js";
+import type { Backlog } from "./retention.js";
 import {
   type ClaimView,
   type CrossRoomRequestView,
@@ -372,6 +373,8 @@ export interface WaitResult {
   /** Consumed messages not printed (beyond WAIT_MESSAGE_LIMIT). */
   omitted_messages: number;
   board: WaitBoard;
+  /** Rows older than the retention window awaiting `squad prune` (#404), or null. */
+  backlog: Backlog | null;
   next: NextAction;
 }
 
@@ -555,6 +558,7 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
         body: r.body,
       })),
     },
+    backlog: squad.backlog(end),
     next,
   };
 }
@@ -595,6 +599,7 @@ export function formatWait(r: WaitResult, fmtMessage: (m: Message) => string): s
     b.cross_room_requests.length ? `cross-room requests: ${b.cross_room_requests.length}` : "",
   ].filter(Boolean);
   lines.push(`peers: ${peers}${extra.length ? ` | ${extra.join(" | ")}` : ""}`);
+  if (r.backlog) lines.push(`backlog: ${r.backlog.hint}`);
   lines.push(`next: ${r.next.text}`);
   return lines.join("\n") + "\n";
 }
