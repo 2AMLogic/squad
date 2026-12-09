@@ -1,0 +1,75 @@
+name: Tag release
+
+# Push tag v<VERSION> on a main commit once its CI has passed, so linked
+# installs (2AMLogic/2am provision.sh --section linked_tools and the operator
+# Macs' sync job) can fetch the version the fleet store declares from
+# https://codeload.github.com/2AMLogic/squad/tar.gz/refs/tags/v<VERSION>. (#409)
+#
+# "Tag if missing", not "VERSION changed in this push": it is idempotent,
+# survives re-runs, and tags the current VERSION on the first green main run
+# after this lands. An existing tag is never moved or overwritten.
+#
+# Trigger: workflow_run on the push-time CI workflow (test.yml). version-check
+# only runs on PR/merge_group, so it cannot gate a post-merge tag. workflow_run
+# workflows only fire from the default branch.
+#
+# The job reads VERSION and creates the ref through the REST API, so it checks
+# out and executes nothing from the tagged commit.
+
+on:
+  workflow_run:
+    workflows: ["Workflows and collaboration"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Serialize so two near-simultaneous green runs cannot race on the same tag.
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag v<VERSION> if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          version="$(gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/${REPO}/contents/VERSION?ref=${SHA}" | tr -d '[:space:]')"
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::VERSION at ${SHA} is not a semantic version: '${version}'"
+            exit 1
+          fi
+          tag="v${version}"
+
+          tag_exists() {
+            gh api "repos/${REPO}/git/ref/tags/${tag}" >/dev/null 2>&1
+          }
+
+          if tag_exists; then
+            echo "Tag ${tag} already exists; leaving it untouched."
+            exit 0
+          fi
+
+          if gh api "repos/${REPO}/git/refs" \
+              -f "ref=refs/tags/${tag}" -f "sha=${SHA}" >/dev/null; then
+            echo "Created ${tag} at ${SHA}."
+          elif tag_exists; then
+            # Lost a race with another run; the tag is there, which is the goal.
+            echo "Tag ${tag} was created concurrently; leaving it untouched."
+          else
+            echo "::error::Could not create ${tag} at ${SHA} (a tag ruleset or token permission may block GITHUB_TOKEN)."
+            exit 1
+          fi
