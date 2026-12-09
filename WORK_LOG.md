@@ -9,8 +9,14 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-09
+
+- **PR #410**: ci: tag v<VERSION> on green main so linked installs can fetch it
+- **Issue #409** (closed): Tag a release (v<VERSION>) for each version bump, so linked installs can fetch it
+
 ### 2026-12-08
 
+- **PR #411**: docs(readme): add 2AM Logic Rig sibling table and update 2AMLogic links
 - **PR #405**: Retention window, squad prune and /squad:prune (#404)
 - **PR #407**: test: record SQUAD_RUNTIME in the Antigravity doctor fixture
 - **Issue #404** (closed): Retention window + /squad:prune: expire messages, cross-room requests and stale claims older than a few days
