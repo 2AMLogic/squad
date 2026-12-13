@@ -1290,6 +1290,9 @@ const AGENT_HARNESS_MARKERS = [
   "CLAUDE_CODE_ENTRYPOINT",
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
+  // OpenCode's shell tool exports these into every command it runs.
+  "OPENCODE",
+  "OPENCODE_SESSION_ID",
 ];
 
 /**

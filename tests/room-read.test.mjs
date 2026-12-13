@@ -326,6 +326,8 @@ test("an agent's CLI call reads a sibling room only when its routing.json names 
     { CODEX_THREAD_ID: "test-thread" },
     { CODEX_SESSION_ID: "test-session" },
     { ANTIGRAVITY_AGENT: "1" },
+    { OPENCODE: "1" },
+    { OPENCODE_SESSION_ID: "ses_test" },
   ];
   const denied = (from, identity, pattern) => {
     for (const args of reads) {
