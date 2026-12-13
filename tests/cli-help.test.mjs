@@ -27,6 +27,7 @@ const SELF_DOCUMENTING = new Set(["help", "relay", "waker", "codex-reentry", "ag
 const DOCUMENTED = [
   "send",
   "read",
+  "search",
   "tail",
   "wait",
   "join",

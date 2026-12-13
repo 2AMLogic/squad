@@ -168,8 +168,11 @@ const count = (db: DatabaseSync, sql: string, ...args: Array<string | number>): 
  * Never touches goals, review requests, Science Cards / nodes / integration
  * state, divergence rounds, members, sessions or any read cursor. Message ids
  * are AUTOINCREMENT, so a deleted id is never reused and every cursor stays
- * valid as is. One transaction; a dry run computes the same counts and rolls
- * back nothing because it writes nothing.
+ * valid as is. The derived FTS5 search index (`messages_fts`, src/db.ts) stays
+ * in step with deleted messages through its delete trigger inside the same
+ * savepoint (including on an unbackfilled room, where unindexed rows are
+ * skipped cleanly). One transaction; a dry run computes the same counts and
+ * rolls back nothing because it writes nothing.
  */
 export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
   const nowMs = opts.nowMs ?? Date.now();
