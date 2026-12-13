@@ -13,6 +13,8 @@ import { assertInboundAllowed } from "./routing.js";
 import { replyGapWarning, runtimeSetupLines } from "./runtime-setup.js";
 import {
   Squad,
+  DEFAULT_READ_CONTEXT,
+  MAX_READ_CONTEXT,
   receiveCrossRoomRequest,
   CARD_TERMINAL_PHASES,
   REVIEW_PRIORITIES,
@@ -22,6 +24,7 @@ import {
   type CardUpdateFields,
   type EvidenceType,
   type Message,
+  type ReadContextResult,
   type ReviewPriority,
   type ReviewStatus,
 } from "./core.js";
@@ -173,6 +176,58 @@ export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: b
   return { olderThanMs, dryRun, json };
 }
 
+/** Parse `squad read --around <id> [--context <k>] [--json]` flags (#418). */
+export function parseReadAroundArgs(args: string[]): {
+  id: number;
+  context: number;
+  json: boolean;
+} {
+  let id: number | null = null;
+  let context: number | null = null;
+  let json = false;
+  const parseNonNegInt = (raw: string): number => {
+    if (!/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error(COMMAND_USAGE.read);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(COMMAND_USAGE.read);
+    return n;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--json") {
+      json = true;
+    } else if (a === "--around" || a.startsWith("--around=")) {
+      if (id !== null) throw new Error(COMMAND_USAGE.read);
+      const raw = a === "--around" ? args[++i] : a.slice("--around=".length);
+      if (raw === undefined) throw new Error(COMMAND_USAGE.read);
+      const parsed = parseNonNegInt(raw);
+      if (parsed < 1) throw new Error(COMMAND_USAGE.read);
+      id = parsed;
+    } else if (a === "--context" || a.startsWith("--context=")) {
+      if (context !== null) throw new Error(COMMAND_USAGE.read);
+      const raw = a === "--context" ? args[++i] : a.slice("--context=".length);
+      if (raw === undefined) throw new Error(COMMAND_USAGE.read);
+      const parsed = parseNonNegInt(raw);
+      if (parsed > MAX_READ_CONTEXT) throw new Error(COMMAND_USAGE.read);
+      context = parsed;
+    } else {
+      throw new Error(COMMAND_USAGE.read);
+    }
+  }
+  if (id === null) throw new Error(COMMAND_USAGE.read);
+  return { id, context: context ?? DEFAULT_READ_CONTEXT, json };
+}
+
+function isReadAroundArgs(args: string[]): boolean {
+  return args.some(
+    (a) =>
+      a === "--around" ||
+      a.startsWith("--around=") ||
+      a === "--context" ||
+      a.startsWith("--context=") ||
+      a === "--json",
+  );
+}
+
 export interface ParsedSearchArgs {
   query: string;
   /** What `--kind` asked for, in canonical order; null is every kind. */
@@ -267,7 +322,9 @@ const COMMAND_USAGE: Record<string, string> = {
     "usage: squad prune [--older-than <duration>] [--dry-run] [--json] (delete messages, expired " +
     "cross-room requests and stale claims older than the window, default SQUAD_RETENTION_DAYS; " +
     "duration like 3d, 36h, 2w)",
-  read: "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor)",
+  read:
+    "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor) | " +
+    "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease)",
   release: "usage: squad release <path> (exactly one path argument; quote paths containing spaces)",
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
   search: SEARCH_USAGE,
@@ -305,6 +362,12 @@ Human CLI usage:
   squad read [-n N]           Show the last N messages (default 30; stateless)
   squad read --unread         Show only peers' messages since your last read; advances
                                the cursor (a second call prints nothing)
+  squad read --around <id> [--context <k>] [--json]
+                               Show message <id> with up to k stored messages on each
+                               side (default 2, max 100), oldest first, every line with
+                               its id and '>' marking the target. Also reads history
+                               older than the retention window; touches no cursor and
+                               no presence lease
   squad search <query> [--kind chat,system,card] [--sender <persona>]
                                 [--limit N] [--json]
                                 Search everything the room still stores,
@@ -562,6 +625,19 @@ interface DoctorCheck {
   name: string;
   ok: boolean;
   detail: string;
+}
+
+/**
+ * The human-readable `squad read --around` slice (#418). Plain `fmt()` lines
+ * carry no message id, which is the one thing a reader needs to ask for the
+ * next slice, so every line is prefixed with its id and `>` marks the target.
+ */
+function formatReadContext(slice: ReadContextResult): string {
+  return (
+    slice.messages
+      .map((m, i) => `${i === slice.target_index ? ">" : " "} #${m.id} ${fmt(m)}`)
+      .join("\n") + "\n"
+  );
 }
 
 /**
@@ -1293,6 +1369,23 @@ export async function runCli(argv: string[]): Promise<void> {
     // Handled before the shared `Squad` below: relaying is delivery plumbing,
     // not a persona acting in the room, so it must not open a presence lease.
     await runRelay(parseRelayArgs(rest));
+    return;
+  }
+
+  if (cmd === "read" && isReadAroundArgs(rest)) {
+    // A neighbor-context read needs only the room and a message id. Handle it
+    // before the shared `Squad` below, whose automatic identity would reserve
+    // a persona name in `agent_identities` for a caller that only looked (#418).
+    warnReplyGap();
+    const opts = parseReadAroundArgs(rest);
+    const db = openDbReadOnly();
+    try {
+      const slice = new Squad(db, "human").readContext(opts.id, opts.context);
+      if (opts.json) console.log(JSON.stringify(slice, null, 2));
+      else process.stdout.write(formatReadContext(slice));
+    } finally {
+      db.close();
+    }
     return;
   }
 
