@@ -385,7 +385,7 @@ export function searchRoom(db: DatabaseSync, query: string, opts: SearchOptions 
     if (!searchIndexIsCurrent(db))
       throw new Error(
         "squad search: the search index of this room is behind its messages, and a read-only connection cannot fill it; " +
-          "run 'squad search' once inside that room to bring the index up to date",
+          "run 'squad search refresh' once inside that room to bring the index up to date",
       );
   } else if (!ensureSearchIndex(db).complete)
     throw new Error("squad search: the search index could not be brought up to date; try again on a quiet room");

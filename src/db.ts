@@ -1014,15 +1014,15 @@ export function canonicalRoomDir(dir: string): string {
 }
 
 /**
- * The canonical room a path refers to, using the same resolution as
- * `squad send --room` (#123): the repo root containing `path` (a linked
- * worktree resolves to its primary clone, a `.squad` dir to its repo), then
- * that root's `.squad`. Returns null when `path` is not inside any repo.
- * Symlinks are resolved first, so an alias cannot name a different room.
+ * The canonical room for a repo, a directory inside it, or its explicit
+ * `.squad` path. Resolve the containing repo before following its `.squad`
+ * link, since the room may be stored in another repo. Other directory links
+ * are followed before repo discovery. Returns null outside a repo.
  */
 export function roomDirForPath(path: string): string | null {
-  const abs = canonicalRoomDir(path);
-  const root = findRepoRoot(abs);
+  const abs = resolve(path);
+  const start = basename(abs) === ".squad" ? dirname(abs) : abs;
+  const root = findRepoRoot(canonicalRoomDir(start));
   if (!root) return null;
   return canonicalRoomDir(join(root, ".squad"));
 }

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -310,6 +311,28 @@ test("the operator's own CLI call reads a sibling room with no policy, on search
   }
 });
 
+test("a repo and its symlinked .squad return the same messages and source room", () => {
+  const team = callerRoom("team");
+  const storage = callerRoom("storage");
+  const reader = callerRoom("reader");
+  const teamData = join(storage, "room-data");
+  try {
+    renameSync(roomOf(team), teamData);
+    symlinkSync(teamData, roomOf(team), "dir");
+    for (const repo of [team, storage]) policy(repo, { allow_context_reads_from: [reader] });
+
+    const query = ["query", "SELECT body FROM messages WHERE kind = 'chat'", "--json"];
+    for (const target of [team, roomOf(team)]) {
+      const result = cli(withRoom(query, relative(reader, target)), { cwd: reader, env: { SQUAD_PERSONA: "alice" } });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).rows, [{ body: "team note" }], target);
+      assert.equal(diagnostics(result.stderr), `squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${teamData})`);
+    }
+  } finally {
+    for (const repo of [team, storage, reader]) rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("an agent's CLI call reads a sibling room only when its routing.json names the caller's room", () => {
   const upstream = upstreamRoom();
   const caller = callerRoom("agent-caller");
@@ -532,7 +555,7 @@ test("searching a sibling room whose index is behind refuses, rather than writin
       assert.equal(refused.status, 1, refused.stderr);
       assert.equal(refused.stdout, "");
       assert.match(refused.stderr, /squad search: .*search index/);
-      assert.match(refused.stderr, /run 'squad search' once inside that room/);
+      assert.match(refused.stderr, /run 'squad search refresh' once inside that room/);
       assert.deepEqual(statOf(fileOf(repo)), before, "the db was not written");
       if (indexed !== null) assert.equal(indexedRows(repo), indexed, "no row was backfilled");
     }
@@ -547,12 +570,11 @@ test("searching a sibling room whose index is behind refuses, rather than writin
     assert.equal(cli(["query", "--room", preIndex, "SELECT body FROM messages"], { cwd: caller, env }).status, 0);
 
     // Once someone inside that room has searched, the cross-room search works too.
-    const inside = cli(["search", "retention window"], { cwd: preIndex });
+    const inside = cli(["search", "refresh"], { cwd: preIndex });
     assert.equal(inside.status, 0, inside.stderr);
-    assert.match(inside.stdout, /messages: 1 match/);
     const caughtUp = cli(["search", "--room", preIndex, "retention window"], { cwd: caller, env });
     assert.equal(caughtUp.status, 0, caughtUp.stderr);
-    assert.equal(caughtUp.stdout, inside.stdout);
+    assert.match(caughtUp.stdout, /messages: 1 match/);
   } finally {
     for (const repo of [preIndex, unindexed, caller]) rmSync(repo, { recursive: true, force: true });
   }
