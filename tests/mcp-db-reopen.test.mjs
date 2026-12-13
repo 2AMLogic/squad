@@ -1,15 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { closeDbHandle, dbHandleIsCurrent, openDbHandle } from "../dist/db.js";
 
 const entry = resolve("dist/index.js");
+const exec = promisify(execFile);
 
 async function connectMcp(room, extra = {}) {
   const env = { ...process.env, SQUAD_DIR: room, ...extra };
@@ -36,11 +40,15 @@ async function callTool(client, name, args = {}) {
   return JSON.parse(result.content[0].text);
 }
 
-function runCli(room, args, extra = {}) {
+function cliEnv(room, extra) {
   const env = { ...process.env, SQUAD_DIR: room, ...extra };
   if (!("SQUAD_PERSONA" in extra)) delete env.SQUAD_PERSONA;
   if (!("SQUAD_SESSION_ID" in extra)) delete env.SQUAD_SESSION_ID;
-  const result = spawnSync(process.execPath, [entry, ...args], { env, encoding: "utf8" });
+  return env;
+}
+
+function runCli(room, args, extra = {}) {
+  const result = spawnSync(process.execPath, [entry, ...args], { env: cliEnv(room, extra), encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.stdout;
 }
@@ -154,18 +162,61 @@ test("MCP server reopens replaced .squad/squad.db after directory move and CLI r
       { sender: "cli-b", body: "cli-after" },
       { sender: "mcp-a", body: "mcp-after" },
     ]);
-    assert.deepEqual(readChatMessages(join(movedAside, "squad.db")), [
-      { sender: "mcp-a", body: "mcp-before" },
-    ]);
+    const oldDb = new DatabaseSync(join(movedAside, "squad.db"));
+    try {
+      assert.equal(oldDb.prepare("SELECT body FROM messages WHERE kind = 'chat'").get().body, "mcp-before");
+      assert.equal(oldDb.prepare("SELECT pid FROM mcp_holders WHERE pid = ?").get(pid), undefined);
+    } finally {
+      oldDb.close();
+    }
 
     const who = runCli(room, ["who"]);
     assert.match(who, new RegExp(`pid ${pid}\\b`));
+    assert.doesNotMatch(runCli(movedAside, ["who"]), new RegExp(`pid ${pid}\\b`));
 
     await session.client.close();
     session = null;
     assertCleanShutdown(room, "mcp-a");
   } finally {
     if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("opening a handle retries when the room moves between the descriptor and SQLite opens", (t) => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-open-race-"));
+  const room = join(base, ".squad");
+  const replacement = join(base, ".squad-prepared");
+  const dbFile = join(room, "squad.db");
+  const previousDir = process.env.SQUAD_DIR;
+  let handle;
+  try {
+    runCli(room, ["send", "original"], { SQUAD_PERSONA: "cli" });
+    runCli(replacement, ["send", "replacement"], { SQUAD_PERSONA: "cli" });
+    process.env.SQUAD_DIR = room;
+
+    const { openSync } = fs;
+    let descriptorOpens = 0;
+    t.mock.method(fs, "openSync", (...args) => {
+      const fd = openSync(...args);
+      if (args[0] === dbFile && descriptorOpens++ === 0) {
+        renameSync(room, join(base, ".squad-old"));
+        renameSync(replacement, room);
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+
+    handle = openDbHandle();
+    assert.ok(dbHandleIsCurrent(handle));
+    assert.equal(handle.db.prepare("SELECT body FROM messages WHERE kind = 'chat'").get().body, "replacement");
+    assert.equal(descriptorOpens, 2);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (handle) closeDbHandle(handle);
+    if (previousDir === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = previousDir;
     rmSync(base, { recursive: true, force: true });
   }
 });
@@ -333,6 +384,83 @@ test("MCP server cleanly recreates squad.db when only squad.db is unlinked while
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("concurrent CLI writers can recreate an unlinked squad.db before the stale MCP server reconnects", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-cli-recreate-"));
+  const room = join(base, ".squad");
+  const dbFile = join(room, "squad.db");
+  let session;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    await callTool(session.client, "squad_send", { body: "before-unlink" });
+    unlinkSync(dbFile);
+    assert.ok(existsSync(`${dbFile}-wal`));
+
+    const writes = ["cli-a", "cli-b"].map((persona) =>
+      exec(process.execPath, [entry, "send", persona], { env: cliEnv(room, { SQUAD_PERSONA: persona }) }),
+    );
+    for (const outcome of await Promise.allSettled(writes)) {
+      if (outcome.status === "rejected") throw outcome.reason;
+    }
+    await callTool(session.client, "squad_send", { body: "mcp-reconnected" });
+    const messages = readChatMessages(dbFile);
+    assert.deepEqual(messages.pop(), { sender: "mcp-a", body: "mcp-reconnected" });
+    assert.deepEqual(messages.sort((a, b) => a.sender.localeCompare(b.sender)), [
+      { sender: "cli-a", body: "cli-a" },
+      { sender: "cli-b", body: "cli-b" },
+    ]);
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+for (const staleAction of ["reconnect", "shutdown"]) {
+  test(`a second stale MCP server can ${staleAction} without losing replacement writes`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-mcp-two-servers-"));
+    const room = join(base, ".squad");
+    const dbFile = join(room, "squad.db");
+    let a;
+    let b;
+    try {
+      a = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+      b = await connectMcp(room, { SQUAD_PERSONA: "mcp-b" });
+      await callTool(a.client, "squad_send", { body: "before-a" });
+      await callTool(b.client, "squad_send", { body: "before-b" });
+      unlinkSync(dbFile);
+      assert.ok(existsSync(`${dbFile}-wal`));
+      assert.ok(existsSync(`${dbFile}-shm`));
+
+      const first = await callTool(b.client, "squad_send", { body: "replacement-b" });
+      assert.equal(first.id, 1);
+      const expected = [{ sender: "mcp-b", body: "replacement-b" }];
+      assert.deepEqual(readChatMessages(dbFile), expected);
+
+      if (staleAction === "reconnect") {
+        const second = await callTool(a.client, "squad_send", { body: "replacement-a" });
+        assert.ok(second.id > first.id);
+        expected.push({ sender: "mcp-a", body: "replacement-a" });
+      } else {
+        await a.client.close();
+        a = undefined;
+      }
+      assert.deepEqual(readChatMessages(dbFile), expected);
+
+      runCli(room, ["send", "replacement-cli"], { SQUAD_PERSONA: "cli" });
+      await callTool(b.client, "squad_send", { body: "after-handoff" });
+      expected.push({ sender: "cli", body: "replacement-cli" }, { sender: "mcp-b", body: "after-handoff" });
+      await a?.client.close();
+      a = undefined;
+      await b.client.close();
+      b = undefined;
+      assert.deepEqual(readChatMessages(dbFile), expected);
+    } finally {
+      await a?.client.close().catch(() => {});
+      await b?.client.close().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
 
 test("long-polling squad_check reopens replaced database mid-wait and delivers CLI messages", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-wait-reopen-"));

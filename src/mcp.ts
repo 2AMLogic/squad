@@ -2,7 +2,9 @@ import { identityFromEnv, PERSONA_PATTERN } from "./identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { openDbHandle, closeDbHandle, reopenDbHandle, dbHandleIsCurrent, dbPath, type DbHandle } from "./db.js";
+import {
+  openDbHandle, closeDbHandle, reopenDbHandle, dbHandleIsCurrent, dbHandleHasMovedWithWal, dbPath, type DbHandle,
+} from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
   Squad,
@@ -42,6 +44,11 @@ export async function runMcpServer(): Promise<void> {
     if (handle !== null && dbHandleIsCurrent(handle)) return;
     const stale = handle;
     handle = null;
+    if (stale !== null) {
+      try {
+        if (dbHandleHasMovedWithWal(stale)) squad.unregisterHolder();
+      } catch {}
+    }
     handle = reopenDbHandle(stale, (nextDb) => squad.rebindDb(nextDb));
     squad.onMessageInserted = opportunisticRelay(handle.db);
     try {
@@ -978,10 +985,14 @@ export async function runMcpServer(): Promise<void> {
     // session of the persona.
     if (handle !== null) {
       try {
-        if (squad.session()) squad.leave();
-      } catch {}
-      try {
-        squad.unregisterHolder();
+        if (dbHandleIsCurrent(handle)) {
+          try {
+            if (squad.session()) squad.leave();
+          } catch {}
+          squad.unregisterHolder();
+        } else if (dbHandleHasMovedWithWal(handle)) {
+          squad.unregisterHolder();
+        }
       } catch {}
       closeDbHandle(handle);
       handle = null;

@@ -1,7 +1,7 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -552,35 +552,76 @@ export interface DbHandle {
   descriptor: number;
   dev: bigint;
   ino: bigint;
+  sidecars: Array<{ path: string; file: BigIntStats | null }>;
 }
 
-export function openDbHandle(): DbHandle {
-  const db = openDb();
-  let descriptor: number | null = null;
+class RoomChangedDuringOpen extends Error {}
+
+const SQLITE_BUSY = 5;
+const SQLITE_IOERR_DELETE_NOENT = 5898;
+
+function missingPath(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function databaseFileStat(path: string): BigIntStats | null {
   try {
-    descriptor = openSync(dbPath(), "r");
-    const st = fstatSync(descriptor, { bigint: true });
-    return { db, descriptor, dev: st.dev, ino: st.ino };
-  } catch (err) {
-    if (descriptor !== null) {
-      try {
-        closeSync(descriptor);
-      } catch {}
-    }
-    try {
-      db.close();
-    } catch {}
-    throw err;
+    const file = statSync(path, { bigint: true });
+    return file.isFile() ? file : null;
+  } catch (error) {
+    if (missingPath(error)) return null;
+    throw error;
   }
 }
 
+function sameFile(a: { dev: bigint; ino: bigint }, b: BigIntStats | null): boolean {
+  return b !== null && a.dev === b.dev && a.ino === b.ino;
+}
+
+function walPaths(path: string): string[] {
+  return [`${path}-wal`, `${path}-shm`];
+}
+
+export function openDbHandle(): DbHandle {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let descriptor: number | undefined;
+    try {
+      const path = prepareRoomPath();
+      // Pin the inode before SQLite opens the path, then verify it before
+      // migration and again before publishing the handle.
+      descriptor = openSync(path, "a+");
+      const file = fstatSync(descriptor, { bigint: true });
+      const db = openRoomDatabase(path, file);
+      try {
+        const sidecars = walPaths(path).map((path) => ({ path, file: databaseFileStat(path) }));
+        assertRoomFile(path, file);
+        const handle = { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
+        descriptor = undefined;
+        return handle;
+      } catch (error) {
+        closeConnection(db);
+        throw error;
+      }
+    } catch (error) {
+      if (!(error instanceof RoomChangedDuringOpen) && !missingPath(error)) throw error;
+    } finally {
+      if (descriptor !== undefined) closeSync(descriptor);
+    }
+  }
+  throw new Error("squad.db kept changing while it was being opened");
+}
+
+function closeConnection(db: DatabaseSync): void {
+  try {
+    db.close();
+  } catch {}
+}
+
 export function closeDbHandle(handle: DbHandle): void {
-  try {
-    handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-  } catch {}
-  try {
-    handle.db.close();
-  } catch {}
+  // SQLite checkpoints when the last connection to an unmoved DB closes.
+  // An explicit checkpoint can truncate a WAL shared with a replacement.
+  closeConnection(handle.db);
   try {
     closeSync(handle.descriptor);
   } catch {}
@@ -590,14 +631,7 @@ export function reopenDbHandle(
   stale: DbHandle | null,
   onOpen?: (db: DatabaseSync) => void,
 ): DbHandle {
-  if (stale !== null) {
-    try {
-      stale.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    } catch {}
-    try {
-      stale.db.close();
-    } catch {}
-  }
+  if (stale !== null) closeConnection(stale.db);
   try {
     const reopened = openDbHandle();
     try {
@@ -617,16 +651,15 @@ export function reopenDbHandle(
 }
 
 export function dbHandleIsCurrent(handle: DbHandle): boolean {
-  try {
-    const opened = fstatSync(handle.descriptor, { bigint: true });
-    if (opened.nlink === 0n) return false;
-    const at = statSync(dbPath(), { bigint: true });
-    return at.isFile() && at.dev === handle.dev && at.ino === handle.ino;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw err;
-  }
+  return sameFile(handle, databaseFileStat(dbPath()));
+}
+
+export function dbHandleHasMovedWithWal(handle: DbHandle): boolean {
+  // SQLite already has the old WAL and shared-memory files open. A room
+  // moved as a unit can still be cleaned through those descriptors. An
+  // unlinked DB or old sidecars still at the live names are unsafe to write.
+  return fstatSync(handle.descriptor, { bigint: true }).nlink > 0n &&
+    handle.sidecars.every(({ path, file }) => file !== null && !sameFile(file, databaseFileStat(path)));
 }
 
 /**
@@ -943,7 +976,7 @@ function ensureWakeHandlesRuntimeCheck(db: DatabaseSync): void {
   }
 }
 
-export function openDb(): DatabaseSync {
+function prepareRoomPath(): string {
   if (!warnedRoomSplit) {
     warnedRoomSplit = true;
     // stderr only: stdout is the MCP stdio transport.
@@ -959,9 +992,75 @@ export function openDb(): DatabaseSync {
     ignoreChecked.add(dir);
     ensureRoomIgnored(dir);
   }
-  const db = new DatabaseSync(dbPath());
-  migrateDb(db);
-  return db;
+  return join(dir, "squad.db");
+}
+
+export function openDb(): DatabaseSync {
+  const path = prepareRoomPath();
+  let file = databaseFileStat(path);
+  if (file === null && walPaths(path).some(existsSync)) {
+    // Give SQLite an empty main file to lock while clearing the orphaned WAL.
+    closeSync(openSync(path, "a"));
+    file = databaseFileStat(path);
+  }
+  return openRoomDatabase(path, file);
+}
+
+function assertRoomFile(path: string, file: BigIntStats): void {
+  if (!sameFile(file, databaseFileStat(path))) {
+    throw new RoomChangedDuringOpen("squad.db changed while it was being opened");
+  }
+}
+
+function openRoomDatabase(path: string, file: BigIntStats | null): DatabaseSync {
+  for (let attempt = 1; ; attempt++) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(path);
+      if (file !== null) assertRoomFile(path, file);
+      if (file?.size === 0n && walPaths(path).some(existsSync)) {
+        clearOrphanedWal(db, path, file);
+      }
+      migrateDb(db);
+      if (file !== null) assertRoomFile(path, file);
+      return db;
+    } catch (error) {
+      if (db !== undefined) closeConnection(db);
+      if (file !== null) assertRoomFile(path, file);
+      // Before taking the exclusive lock, SQLite may notice an orphan WAL
+      // and try to delete it just as a peer does the same. Retry initialization
+      // on that race or when SQLite cannot immediately upgrade its lock.
+      const errcode = (error as { errcode?: number }).errcode;
+      if (file?.size !== 0n || attempt === 5 || (errcode !== SQLITE_BUSY && errcode !== SQLITE_IOERR_DELETE_NOENT)) {
+        throw error;
+      }
+    }
+  }
+}
+
+function clearOrphanedWal(db: DatabaseSync, path: string, file: BigIntStats): void {
+  db.exec("PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE");
+  try {
+    // An empty main file has no WAL of its own. Its rollback-mode lock
+    // serializes this cleanup with other processes initializing the room.
+    const current = databaseFileStat(path);
+    if (!sameFile(file, current)) {
+      throw new RoomChangedDuringOpen("squad.db changed while it was being opened");
+    }
+    if (current?.size === 0n) {
+      for (const sidecar of walPaths(path)) {
+        try {
+          unlinkSync(sidecar);
+        } catch (error) {
+          if (!missingPath(error)) throw error;
+        }
+      }
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /**
@@ -975,8 +1074,8 @@ export function openDb(): DatabaseSync {
  * src/core.ts), not to gate opening a db directly.
  */
 function migrateDb(db: DatabaseSync): void {
-  db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA journal_mode = WAL");
   db.exec(SCHEMA);
   ensureMessagesOccurrencesColumn(db);
   ensureMessagesSessionIdColumn(db);
