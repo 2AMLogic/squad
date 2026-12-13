@@ -159,7 +159,7 @@ export function wakeReasons(o: WakeObservation): WakeReason[] {
   for (const m of o.unread) {
     if (m.route?.direction === "inbound") reasons.add("cross-room");
     if (isMention(m, o.persona)) reasons.add("mention");
-    if (m.kind === "chat") reasons.add("chat");
+    if (m.kind === "chat" || m.kind === "handoff") reasons.add("chat");
   }
   if (o.reviewMax > o.reviewSeen) reasons.add("review");
   if (o.storedBoard !== null && boardNews(o.storedBoard, o.board, o.persona)) reasons.add("goals");
@@ -169,7 +169,7 @@ export function wakeReasons(o: WakeObservation): WakeReason[] {
 
 function isMention(m: Message, persona: string): boolean {
   return (
-    m.kind === "chat" &&
+    (m.kind === "chat" || m.kind === "handoff") &&
     (mentionsPersona(m.body, persona) || mentionsPersona(m.body, REPO_BROADCAST, { exact: true }))
   );
 }

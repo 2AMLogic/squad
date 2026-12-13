@@ -85,10 +85,11 @@ test("parseDuration accepts s/m/h/d/w, defaults to days, rejects junk", () => {
 });
 
 test("parsePruneArgs: flags, default window, usage errors", () => {
-  assert.deepEqual(parsePruneArgs([]), { olderThanMs: 3 * DAY, dryRun: false, json: false });
+  assert.deepEqual(parsePruneArgs([]), { olderThanMs: 3 * DAY, dryRun: false, includeHandoffs: false, json: false });
   assert.deepEqual(parsePruneArgs(["--dry-run", "--older-than", "7d", "--json"]), {
     olderThanMs: 7 * DAY,
     dryRun: true,
+    includeHandoffs: false,
     json: true,
   });
   assert.equal(parsePruneArgs(["--older-than=12h"]).olderThanMs, 12 * 3_600_000);

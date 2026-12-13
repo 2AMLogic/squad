@@ -186,8 +186,8 @@ personas; `--json` is available for scripts.
 
 | Tool | Semantics |
 |---|---|
-| `squad_join` | Open a presence lease (returns your `session_id` + `lease_expires_at`); get members with their presence (`active`/`idle`/`stale`), open goals, current file claims, the directed review requests still gating you (`pending_reviews`, most urgent first), unanswered cross-room requests (`cross_room_requests`, oldest first, with origin and age) and stored replies still awaiting delivery (`pending_deliveries`), recent history. Advances your session's read cursor past the returned history. Idempotent. Optional `persona` renames an unpinned identity. |
-| `squad_send` | Post to the room (`@name` to address someone). Optional `reply_to` (a message id in this room) replies explicitly; replying to a cross-room request also delivers the reply to the asking room — see [Cross-room requests and replies](#cross-room-requests-and-replies). |
+| `squad_join` | Open a presence lease (returns your `session_id` + `lease_expires_at`); get members with their presence (`active`/`idle`/`stale`), open goals, current file claims, the directed review requests still gating you (`pending_reviews`, most urgent first), unanswered cross-room requests (`cross_room_requests`, oldest first, with origin and age) and stored replies still awaiting delivery (`pending_deliveries`), recent history (retention window), and the latest `handoffs` digest (default 5, configurable via `handoff_limit`, oldest first, surfaced even past `SQUAD_RETENTION_DAYS`). Advances your session's read cursor past the returned history. Idempotent. Optional `persona` renames an unpinned identity. |
+| `squad_send` | Post to the room (`@name` to address someone). Pass `kind: "handoff"` (with optional single-line `title` and `artifacts` path list) to store a durable turn/workstream handoff summary preserved across `squad prune` and surfaced in `squad_join`. Optional `reply_to` (a message id in this room, chat only) replies explicitly; replying to a cross-room request also delivers the reply to the asking room — see [Cross-room requests and replies](#cross-room-requests-and-replies). |
 | `squad_retry_delivery` | Retry a cross-room reply whose delivery failed, by `delivery_id`. Never duplicates a copy that already arrived. |
 | `squad_check` | Unread messages via a durable **per-session** cursor (excludes your own), **plus every peer's presence** (`active`/`idle`/`stale`) and your own renewed lease — so a pause is distinguishable from a dead session without re-joining — plus `pending_review_count`/`pending_reviews` next to `open_goals`/`active_claims`. Consumes by default; `peek: true` looks without consuming; `wait_seconds` long-polls. |
 | `squad_read_context` | Stored history **around one message id**: that message (`id`) plus up to `context` stored messages before it and as many after (default `2`, max `100`), oldest first, as `{ id, context, target_index, messages }`. Covers everything still stored, including messages older than the retention window that `squad_join` history and `squad_check` leave out, and skips ids `squad prune` removed. A pure read: it never touches a read cursor and does **not** renew your presence lease, so `squad_check` still returns what it would have. CLI: `squad read --around <id> [--context <k>] [--json]`. Like the other extended tools it loads lazily in Antigravity (`call_mcp_tool`). |
@@ -796,7 +796,7 @@ legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 - **prune** — drop messages, expired cross-room requests and stale claims older than the retention window, and return the disk space they took (`squad prune --dry-run` first); safe during a live session
 - **clear** — wipe the room for a fresh session when the user explicitly requests a reset
 
-Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
+Human CLI: `squad send [--room <repo> | --handoff [--title <text>] [--artifact <path>]... | --reply <id> | --retry <delivery-id>] | read [--unread] | search <query> [--kind chat,system,handoff,card] [--sender <persona>] [--limit N] [--json] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] [--include-handoffs] [--json] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
 
 `squad doctor` is a preflight/diagnostic: it checks that the runtime dependencies resolve (`@modelcontextprotocol/sdk`, `zod` — the packages `mcp.js` needs but no other module does), that the database is reachable, and reports how the persona will resolve. It also prints informational `[info]` lines for this repo's Claude Code setup (squad tools in `.mcp.json`, inbox/reentry hook) and Codex setup (`~/.codex/config.toml`; no new-message notice, by design), with a fix command when something is missing; these never fail the run. `squad send`/`read` print the same gap as a single stderr warning when an agent harness is detected. Run it whenever a harness comes up with no `squad_*` tools and you can't tell whether the room just isn't configured or the server is actually broken. It works even when the dependencies it's checking are missing — see below.
 
@@ -859,18 +859,39 @@ returns a `backlog` and `squad wait` prints a `backlog:` line pointing at
 `/squad:prune`, which runs:
 
 ```
-squad prune --dry-run                 # counts only, writes nothing
-squad prune [--older-than 7d] [--json]
+squad prune --dry-run                          # counts only, writes nothing
+squad prune [--older-than 7d] [--include-handoffs] [--json]
 ```
 
 It deletes messages, the routing rows of expired cross-room requests,
 delivered-reply records and stale claims older than `--older-than` (default:
-the window; `s`, `m`, `h`, `d`, `w` units). It keeps open goals, live claims,
-review requests, Science Cards, research nodes, integration state, members and
-every read cursor, plus any old message whose cross-room reply is still being
-delivered or that a relay target has not shipped yet. It prints what it
-dropped and what it kept. Unlike `squad clear`, it is safe during a live
-conversation.
+the window; `s`, `m`, `h`, `d`, `w` units). It keeps `kind: "handoff"`
+messages by default (pass `--include-handoffs` to prune aged handoffs too,
+reported under `kept.handoffs` / `handoffs` in the report), open goals, live
+claims, review requests, Science Cards, research nodes, integration state,
+members and every read cursor, plus any old message whose cross-room reply is
+still being delivered or that a relay target has not shipped yet. It prints
+what it dropped and what it kept. Unlike `squad clear`, it is safe during a
+live conversation.
+
+#### Prune-exempt handoff digests (`kind: "handoff"`)
+
+When a turn or workstream needs a lightweight durable summary without creating
+a full Science Card, post a handoff:
+
+```bash
+squad send --handoff --title "Parser fix: tests green" \
+  --artifact src/parser.ts --artifact tests/parser.test.mjs \
+  "Tokenizer rewrite done. Next: update docs/parser.md."
+```
+
+MCP clients call `squad_send` with `kind: "handoff"` and optional `title` /
+`artifacts`. Handoffs stay stored in `messages` under `kind = 'handoff'`,
+survive `squad prune` unless `--include-handoffs` is passed, stay searchable in
+the FTS5 index, and are surfaced automatically in `squad_join` (and
+`squad join --as`) as `handoffs` — the latest `N` (default `5`, configurable
+via `handoff_limit`) in chronological order even when older than
+`SQUAD_RETENTION_DAYS`.
 
 Deleting rows does not shrink `squad.db` on its own: SQLite keeps their pages
 for reuse. A prune that deleted something therefore follows them with a
@@ -921,11 +942,12 @@ card #7	QUESTION	Retention window	[retention] [window] Does it keep handoffs?
 - **Every word must appear** (words are ANDed); `word*` matches a prefix and
   `"a phrase"` an exact phrase. There is no boolean syntax: `cat OR dog` also
   requires the word "or".
-- **`--kind`** narrows what is searched: `chat` and `system` are message
-  kinds, `card` is Science Cards (title, question and narrative fields); give
-  one or several, comma-separated. The default is all three. `--sender` keeps
-  only one sender's messages. `--limit` (default 20, at most 100) bounds the
-  hits per source, while the count line still reports every match.
+- **`--kind`** narrows what is searched: `chat`, `system` and `handoff` are
+  message kinds, `card` is Science Cards (title, question and narrative
+  fields); give one or several, comma-separated. The default is all four.
+  `--sender` keeps only one sender's messages. `--limit` (default 20, at most
+  100) bounds the hits per source, while the count line still reports every
+  match.
 - **A read.** Search never moves a read cursor and opens no presence, so it
   can run from a side task without consuming what the main loop is waiting
   for. It ignores `SQUAD_RETENTION_DAYS`.

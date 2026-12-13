@@ -244,7 +244,7 @@ test("search finds stored messages of any age, with id, time, sender, kind and a
 
   const r = searchRoom(db, "retention window");
   assert.equal(r.query, "retention window");
-  assert.deepEqual(r.kinds, ["chat", "system", "card"]);
+  assert.deepEqual(r.kinds, ["chat", "system", "handoff", "card"]);
   assert.equal(r.sender, null);
   assert.equal(r.limit, DEFAULT_SEARCH_LIMIT);
   assert.equal(r.message_matches, 2);
@@ -327,18 +327,24 @@ test("kinds, sender and limit narrow a search while the totals count every match
   assert.throws(() => searchRoom(db, "needle", { limit: MAX_SEARCH_LIMIT + 1 }), /limit/);
   assert.throws(() => searchRoom(db, "needle", { limit: 1.5 }), /limit/);
   assert.throws(() => searchRoom(db, "needle", { kinds: [] }), /kind/);
-  assert.throws(() => searchRoom(db, "needle", { kinds: ["handoff"] }), /kind/);
+  assert.throws(() => searchRoom(db, "needle", { kinds: ["bogus"] }), /kind/);
   assert.throws(() => searchRoom(db, "???"), /no searchable words/);
   assert.equal(searchRoom(db, "needle", { kinds: ["chat", "chat", "card"] }).kinds.join(","), "chat,card");
+
+  const handoff = peer.send("needle handoff", "handoff");
+  assert.deepEqual(ids(searchRoom(db, "needle", { kinds: ["handoff"] })), [handoff.id]);
 
   // A kind this build does not name (one a later build adds) is in the default
   // scope; an explicit --kind means exactly the kinds named.
   const later = Number(
     db
-      .prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('peer', 'handoff', 'needle five', '2026-01-01T00:00:00.000Z')")
+      .prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('peer', 'future', 'needle five', '2026-01-01T00:00:00.000Z')")
       .run().lastInsertRowid,
   );
-  assert.deepEqual(sorted(ids(searchRoom(db, "needle"))), sorted([...chat, system].map((m) => m.id).concat([later])));
+  assert.deepEqual(
+    sorted(ids(searchRoom(db, "needle"))),
+    sorted([...chat, system, handoff].map((m) => m.id).concat([later])),
+  );
   assert.equal(searchRoom(db, "needle", { kinds: ["chat", "system"] }).message_matches, 4);
 });
 
@@ -1019,7 +1025,7 @@ test("the MCP tool squad_search reads the same index and leaves the caller's cur
       {},
       { query: "" },
       { query: "???" },
-      { query: "retention", kind: ["handoff"] },
+      { query: "retention", kind: ["bogus"] },
       { query: "retention", limit: 0 },
       { query: "retention", limit: MAX_SEARCH_LIMIT + 1 },
       { query: "retention", bogus: true },

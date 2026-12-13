@@ -36,6 +36,7 @@ import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
 import { formatPruneReport, parseDuration, retentionMs } from "./retention.js";
+import { formatHandoff, parseHandoff, type ParsedHandoff } from "./handoff.js";
 import {
   DEFAULT_SEARCH_LIMIT,
   MAX_SEARCH_LIMIT,
@@ -143,9 +144,55 @@ const SUB_USAGE: Record<string, string> = {
   "node create": "usage: squad node create --json '<fields>'",
   "node revision": "usage: squad node revision <id> <revision>",
   "node compact": "usage: squad node compact",
+  "send --handoff": "usage: squad send --handoff [--title <text>] [--artifact <path>]... <text...>",
   "send --reply": "usage: squad send --reply <message-id> <text...>",
   "send --retry": "usage: squad send --retry <delivery-id>",
 };
+
+export function parseHandoffSendArgs(args: string[]): {
+  title: string | null;
+  artifacts: string[];
+  body: string;
+} {
+  const usage = SUB_USAGE["send --handoff"]!;
+  if (args[0] !== "--handoff") throw new Error(usage);
+  let title: string | null = null;
+  const artifacts: string[] = [];
+  let i = 1;
+  while (i < args.length) {
+    const a = args[i]!;
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (!a.startsWith("--")) break;
+    if (a === "--title" || a.startsWith("--title=")) {
+      if (title !== null) throw new Error(`${usage} (--title may only be given once)`);
+      const raw = a === "--title" ? args[++i] : a.slice("--title=".length);
+      if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--title needs a value)`);
+      title = raw.trim();
+      i++;
+    } else if (a === "--artifact" || a.startsWith("--artifact=")) {
+      const raw = a === "--artifact" ? args[++i] : a.slice("--artifact=".length);
+      if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--artifact needs a value)`);
+      artifacts.push(raw.trim());
+      i++;
+    } else {
+      throw new Error(`${usage} (unrecognized flag '${a}')`);
+    }
+  }
+  const body = args.slice(i).join(" ").trim();
+  if (!body) throw new Error(usage);
+  try {
+    formatHandoff(body, {
+      ...(title !== null ? { title } : {}),
+      ...(artifacts.length ? { artifacts } : {}),
+    });
+  } catch (err) {
+    throw new Error(`${err instanceof Error ? err.message : String(err)}\n${usage}`);
+  }
+  return { title, artifacts, body };
+}
 
 const JOIN_USAGE =
   "usage: squad join --as <label> [--json]\n" +
@@ -155,14 +202,21 @@ const JOIN_USAGE =
   "  line to use for later squad send / read / wait calls. Refuses 'human', reserved names,\n" +
   "  an existing persona's exact name, and a shell that already has SQUAD_PERSONA set.";
 
-/** `squad prune [--older-than <duration>] [--dry-run] [--json]` (#404). */
-export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: boolean; json: boolean } {
+/** `squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json]` (#404, #426). */
+export function parsePruneArgs(args: string[]): {
+  olderThanMs: number;
+  dryRun: boolean;
+  includeHandoffs: boolean;
+  json: boolean;
+} {
   let olderThanMs: number | null = null;
   let dryRun = false;
+  let includeHandoffs = false;
   let json = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--dry-run") dryRun = true;
+    else if (a === "--include-handoffs") includeHandoffs = true;
     else if (a === "--json") json = true;
     else if (a === "--older-than" && i + 1 < args.length) olderThanMs = parseDuration(args[++i]);
     else if (a.startsWith("--older-than=")) olderThanMs = parseDuration(a.slice("--older-than=".length));
@@ -173,7 +227,7 @@ export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: b
     if (olderThanMs === null)
       throw new Error("squad prune: SQUAD_RETENTION_DAYS=0 turns the window off; pass --older-than <duration>");
   }
-  return { olderThanMs, dryRun, json };
+  return { olderThanMs, dryRun, includeHandoffs, json };
 }
 
 /** Parse `squad read --around <id> [--context <k>] [--json]` flags (#418). */
@@ -319,9 +373,9 @@ const COMMAND_USAGE: Record<string, string> = {
     "usage: squad outline render|status [path]|publish <request-key> [path] [--build-timeout-ms N]",
   path: "usage: squad path (print the database path)",
   prune:
-    "usage: squad prune [--older-than <duration>] [--dry-run] [--json] (delete messages, expired " +
+    "usage: squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json] (delete messages, expired " +
     "cross-room requests and stale claims older than the window, default SQUAD_RETENTION_DAYS; " +
-    "duration like 3d, 36h, 2w)",
+    "duration like 3d, 36h, 2w; keeps kind='handoff' messages unless --include-handoffs is passed)",
   read:
     "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor) | " +
     "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease)",
@@ -329,7 +383,9 @@ const COMMAND_USAGE: Record<string, string> = {
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
   search: SEARCH_USAGE,
   send:
-    "usage: squad send [--room <repo-path>] <text...> | squad send --reply <message-id> <text...> | " +
+    "usage: squad send [--room <repo-path>] <text...> | " +
+    "squad send --handoff [--title <text>] [--artifact <path>]... <text...> | " +
+    "squad send --reply <message-id> <text...> | " +
     "squad send --retry <delivery-id>",
   steward: "usage: squad steward <status|tick>",
   tail: "usage: squad tail (follow the room live; Ctrl-C to stop)",
@@ -345,6 +401,12 @@ Human CLI usage:
   squad bank <attempt-id> [--build-timeout-ms N]  Integrate exact committed work; selected paths must be clean against configured HEAD
   squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)
   squad send <text...>        Post a message to the room
+  squad send --handoff [--title <text>] [--artifact <path>]... <text...>
+                               Post a prune-exempt turn/workstream handoff
+                               summary (kind: 'handoff'). Preserved across
+                               'squad prune' by default and surfaced in the
+                               'squad_join' / 'squad join' handoff digest even
+                               past SQUAD_RETENTION_DAYS
   squad send --room <repo-path> <text...>
                                Post into another repo's existing room (leading
                                args only; fails if that repo has no room yet).
@@ -368,7 +430,7 @@ Human CLI usage:
                                its id and '>' marking the target. Also reads history
                                older than the retention window; touches no cursor and
                                no presence lease
-  squad search <query> [--kind chat,system,card] [--sender <persona>]
+  squad search <query> [--kind chat,system,handoff,card] [--sender <persona>]
                                 [--limit N] [--json]
                                 Search everything the room still stores,
                                 including history that has aged past the
@@ -467,14 +529,16 @@ Human CLI usage:
   squad clear                 Wipe messages, goals, claims, cursors, members,
                                presence sessions, divergence rounds/submissions,
                                and review requests
-  squad prune [--older-than <duration>] [--dry-run] [--json]
+  squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json]
                                Delete what has aged out: messages, unanswered
                                cross-room requests (expired; no reply is sent)
                                and claims whose holder has been gone longer
                                than the window (default SQUAD_RETENTION_DAYS;
-                               duration like 3d, 36h, 2w). Never touches open
-                               goals, live claims, open reviews, Science
-                               Cards, nodes, integration state or cursors.
+                               duration like 3d, 36h, 2w). Keeps handoffs
+                               (kind='handoff') unless --include-handoffs is
+                               passed, and never touches open goals, live
+                               claims, open reviews, Science Cards, nodes,
+                               integration state or cursors.
                                --dry-run prints the counts and writes nothing;
                                a real prune also vacuums what it deleted back
                                to disk and reports bytes_before/after/freed
@@ -612,15 +676,30 @@ function routeNote(m: Message): string {
   }
 }
 
+function fmtHandoff(time: string, sender: string, parsed: ParsedHandoff, suffix = ""): string {
+  const prefix = `${time} <${sender}> [handoff]`;
+  const head = parsed.title
+    ? `${prefix} ${parsed.title}${suffix}`
+    : `${prefix} ${parsed.body}${suffix}`;
+  const lines = [head];
+  if (parsed.title && parsed.body) {
+    for (const line of parsed.body.split("\n")) lines.push(`  ${line}`);
+  }
+  if (parsed.artifacts.length > 0) {
+    lines.push(`  artifacts: ${parsed.artifacts.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
 function fmt(m: Message): string {
   const time = m.ts.slice(11, 19);
   // Collapsed system messages (#59) carry occurrences > 1: surface the
   // repeat count and last-seen time instead of silently showing only the
   // latest occurrence with no indication earlier ones ever happened.
   const suffix = (m.occurrences > 1 ? ` (seen ${m.occurrences} times, last at ${time})` : "") + routeNote(m);
-  return m.kind === "system"
-    ? `${time} -- ${m.body}${suffix}`
-    : `${time} <${m.sender}> ${m.body}${suffix}`;
+  if (m.kind === "system") return `${time} -- ${m.body}${suffix}`;
+  if (m.kind === "handoff") return fmtHandoff(time, m.sender, parseHandoff(m.body), suffix);
+  return `${time} <${m.sender}> ${m.body}${suffix}`;
 }
 
 interface DoctorCheck {
@@ -937,6 +1016,11 @@ function planRoomSend(rest: string[]): RoomSendPlan {
       "--room cannot be combined with --reply/--retry: a reply is routed by the request's own metadata; " +
         "run 'squad send --reply <id>' inside the room that received the request",
     );
+  if (rest[0] === "--handoff")
+    throw new Error(
+      "--room cannot be combined with --handoff: handoffs belong to the room you are working in; " +
+        "run 'squad send --handoff ...' inside that room",
+    );
   return { sourceDir, sourceExists, targetDir };
 }
 
@@ -1123,7 +1207,15 @@ async function runJoinCommand(rest: string[]): Promise<void> {
     out.push(joined.claims.length ? "claims:" : "claims: none");
     for (const c of joined.claims) out.push(`  ${c.path}\t${c.persona}${c.stale ? " (stale)" : ""}`);
     out.push(joined.recent.length ? "recent:" : "recent: none");
-    for (const m of joined.recent.slice(-10)) out.push(`  ${fmt(m)}`);
+    for (const m of joined.recent.slice(-10)) {
+      for (const line of fmt(m).split("\n")) out.push(`  ${line}`);
+    }
+    if (joined.handoffs.length) {
+      out.push("handoffs:");
+      for (const h of joined.handoffs) {
+        for (const line of fmtHandoff(h.ts.slice(11, 19), h.sender, h).split("\n")) out.push(`  ${line}`);
+      }
+    }
     if (joined.backlog) out.push(`backlog: ${joined.backlog.hint}`);
     out.push("", "Use this identity for later calls:", `export SQUAD_PERSONA=${squad.persona} SQUAD_SESSION_ID=${identityId}`);
     process.stdout.write(`${out.join("\n")}\n`);
@@ -1643,7 +1735,8 @@ export async function runCli(argv: string[]): Promise<void> {
         );
         break;
       }
-      const body = rest.join(" ").trim();
+      const handoffArgs = rest[0] === "--handoff" ? parseHandoffSendArgs(rest) : null;
+      const body = handoffArgs ? handoffArgs.body : rest.join(" ").trim();
       if (!body) throw new Error(COMMAND_USAGE.send);
       guardImplicitHuman(resolved.authenticated);
       warnReplyGap();
@@ -1659,7 +1752,12 @@ export async function runCli(argv: string[]): Promise<void> {
         )
         .get(squad.persona, squad.persona);
       if (!known) squad.check();
-      const m = squad.send(body);
+      const m = handoffArgs
+        ? squad.send(handoffArgs.body, "handoff", {
+            ...(handoffArgs.title !== null ? { title: handoffArgs.title } : {}),
+            ...(handoffArgs.artifacts.length ? { artifacts: handoffArgs.artifacts } : {}),
+          })
+        : squad.send(body);
       console.log(fmt(m));
       // Peek only: the notice must never consume what it announces. stderr
       // keeps stdout pipe-clean.
