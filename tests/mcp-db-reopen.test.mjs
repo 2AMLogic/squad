@@ -1,0 +1,364 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const entry = resolve("dist/index.js");
+
+async function connectMcp(room, extra = {}) {
+  const env = { ...process.env, SQUAD_DIR: room, ...extra };
+  if (!("SQUAD_PERSONA" in extra)) delete env.SQUAD_PERSONA;
+  if (!("SQUAD_SESSION_ID" in extra)) delete env.SQUAD_SESSION_ID;
+  if (!("SQUAD_PROVIDER" in extra)) delete env.SQUAD_PROVIDER;
+  if (!("SQUAD_MODEL" in extra)) delete env.SQUAD_MODEL;
+  if (!("SQUAD_RELAY_ENDPOINT" in extra)) delete env.SQUAD_RELAY_ENDPOINT;
+  for (const [k, v] of Object.entries(extra)) if (v === null) delete env[k];
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [entry],
+    env,
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "reopen-test", version: "1" });
+  await client.connect(transport);
+  return { client, transport };
+}
+
+async function callTool(client, name, args = {}) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.ok(!result.isError, JSON.stringify(result));
+  return JSON.parse(result.content[0].text);
+}
+
+function runCli(room, args, extra = {}) {
+  const env = { ...process.env, SQUAD_DIR: room, ...extra };
+  if (!("SQUAD_PERSONA" in extra)) delete env.SQUAD_PERSONA;
+  if (!("SQUAD_SESSION_ID" in extra)) delete env.SQUAD_SESSION_ID;
+  const result = spawnSync(process.execPath, [entry, ...args], { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return result.stdout;
+}
+
+function readChatMessages(dbFile) {
+  const db = new DatabaseSync(dbFile);
+  try {
+    return db
+      .prepare("SELECT sender, body FROM messages WHERE kind = 'chat' ORDER BY id ASC")
+      .all()
+      .map((r) => ({ sender: r.sender, body: r.body }));
+  } finally {
+    db.close();
+  }
+}
+
+function assertCleanShutdown(room, persona, sessionId = null) {
+  const dbFile = join(room, "squad.db");
+  const db = new DatabaseSync(dbFile);
+  try {
+    if (sessionId) {
+      const row = db.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(sessionId);
+      assert.ok(row, `expected session row ${sessionId}`);
+      assert.ok(row.left_ts, "MCP session should be marked left on shutdown");
+    } else {
+      const sessions = db.prepare("SELECT left_ts FROM sessions WHERE persona = ?").all(persona);
+      assert.ok(sessions.length >= 1, `expected session rows for ${persona}`);
+      for (const s of sessions) assert.ok(s.left_ts, "session should be marked left on shutdown");
+    }
+    assert.equal(db.prepare("SELECT count(*) AS n FROM mcp_holders").get().n, 0);
+  } finally {
+    db.close();
+  }
+  const wal = join(room, "squad.db-wal");
+  assert.ok(!existsSync(wal) || statSync(wal).size === 0, "WAL should be checkpointed on shutdown");
+}
+
+function dbInode(dbFile) {
+  const st = statSync(dbFile, { bigint: true });
+  return `${st.dev}:${st.ino}`;
+}
+
+async function startMockCollector() {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      try {
+        const parsed = JSON.parse(raw);
+        for (const rl of parsed.resourceLogs ?? []) {
+          for (const sl of rl.scopeLogs ?? []) {
+            for (const rec of sl.logRecords ?? []) {
+              if (rec.body?.stringValue !== undefined) bodies.push(rec.body.stringValue);
+            }
+          }
+        }
+      } catch {}
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  return {
+    endpoint: `http://127.0.0.1:${port}/v1/logs`,
+    bodies,
+    close: () => new Promise((resolveClose) => server.close(resolveClose)),
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(predicate(), "condition timed out");
+}
+
+test("MCP server reopens replaced .squad/squad.db after directory move and CLI recreation", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-reopen-"));
+  const room = join(base, ".squad");
+  const movedAside = join(base, ".squad-old");
+  let session = null;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    const pid = session.transport.pid;
+    assert.ok(pid);
+
+    const before = await callTool(session.client, "squad_send", { body: "mcp-before" });
+    assert.equal(before.body, "mcp-before");
+    const oldInode = dbInode(join(room, "squad.db"));
+
+    renameSync(room, movedAside);
+    runCli(room, ["send", "cli-after"], { SQUAD_PERSONA: "cli-b" });
+    const newInode = dbInode(join(room, "squad.db"));
+    assert.notEqual(newInode, oldInode);
+
+    const after = await callTool(session.client, "squad_send", { body: "mcp-after" });
+    assert.equal(after.body, "mcp-after");
+
+    const checked = await callTool(session.client, "squad_check");
+    assert.deepEqual(
+      checked.messages.filter((m) => m.kind === "chat").map((m) => ({ sender: m.sender, body: m.body })),
+      [{ sender: "cli-b", body: "cli-after" }],
+    );
+
+    assert.deepEqual(readChatMessages(join(room, "squad.db")), [
+      { sender: "cli-b", body: "cli-after" },
+      { sender: "mcp-a", body: "mcp-after" },
+    ]);
+    assert.deepEqual(readChatMessages(join(movedAside, "squad.db")), [
+      { sender: "mcp-a", body: "mcp-before" },
+    ]);
+
+    const who = runCli(room, ["who"]);
+    assert.match(who, new RegExp(`pid ${pid}\\b`));
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, "mcp-a");
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("MCP server recreates missing .squad directory before CLI runs and shares the new database", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-missing-"));
+  const room = join(base, ".squad");
+  let session = null;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    const pid = session.transport.pid;
+    assert.ok(pid);
+
+    await callTool(session.client, "squad_send", { body: "mcp-before" });
+    const oldInode = dbInode(join(room, "squad.db"));
+
+    rmSync(room, { recursive: true, force: true });
+    assert.equal(existsSync(room), false);
+
+    const recreated = await callTool(session.client, "squad_send", { body: "mcp-after" });
+    assert.equal(recreated.id, 1);
+    assert.equal(existsSync(join(room, "squad.db")), true);
+    const newInode = dbInode(join(room, "squad.db"));
+    assert.notEqual(newInode, oldInode);
+
+    runCli(room, ["send", "cli-after"], { SQUAD_PERSONA: "cli-b" });
+
+    const checked = await callTool(session.client, "squad_check");
+    assert.deepEqual(
+      checked.messages.filter((m) => m.kind === "chat").map((m) => ({ sender: m.sender, body: m.body })),
+      [{ sender: "cli-b", body: "cli-after" }],
+    );
+    assert.deepEqual(readChatMessages(join(room, "squad.db")), [
+      { sender: "mcp-a", body: "mcp-after" },
+      { sender: "cli-b", body: "cli-after" },
+    ]);
+
+    const who = runCli(room, ["who"]);
+    assert.match(who, new RegExp(`pid ${pid}\\b`));
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, "mcp-a");
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("MCP server reopens squad.db after in-place unlink and recreation", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-unlink-"));
+  const room = join(base, ".squad");
+  let session = null;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    await callTool(session.client, "squad_send", { body: "mcp-before" });
+    const dbFile = join(room, "squad.db");
+    const oldInode = dbInode(dbFile);
+
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const target = `${dbFile}${suffix}`;
+      if (existsSync(target)) unlinkSync(target);
+    }
+
+    runCli(room, ["send", "cli-after"], { SQUAD_PERSONA: "cli-b" });
+    assert.notEqual(dbInode(dbFile), oldInode);
+
+    await callTool(session.client, "squad_send", { body: "mcp-after" });
+    const checked = await callTool(session.client, "squad_check");
+    assert.deepEqual(
+      checked.messages.filter((m) => m.kind === "chat").map((m) => m.body),
+      ["cli-after"],
+    );
+    assert.deepEqual(readChatMessages(dbFile), [
+      { sender: "cli-b", body: "cli-after" },
+      { sender: "mcp-a", body: "mcp-after" },
+    ]);
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, "mcp-a");
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("MCP reopen preserves automatic identity and rebinds opportunisticRelay to the new database", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-relay-reopen-"));
+  const room = join(base, ".squad");
+  const movedAside = join(base, ".squad-old");
+  const collector = await startMockCollector();
+  let session = null;
+  try {
+    session = await connectMcp(room, {
+      SQUAD_PROVIDER: "openai",
+      SQUAD_MODEL: "gpt-6",
+      SQUAD_RELAY_ENDPOINT: collector.endpoint,
+    });
+
+    const joined = await callTool(session.client, "squad_join");
+    assert.match(joined.persona, /^openai-gpt-6-[a-f0-9]{4}$/);
+    assert.ok(joined.identity_id);
+
+    await callTool(session.client, "squad_send", { body: "relay-before" });
+    await waitFor(() => collector.bodies.includes("relay-before"));
+
+    renameSync(room, movedAside);
+    runCli(room, ["send", "cli-relay-after"], { SQUAD_PERSONA: "cli-b" });
+
+    const sentAfter = await callTool(session.client, "squad_send", { body: "relay-after" });
+    assert.equal(sentAfter.sender, joined.persona);
+
+    await waitFor(
+      () => collector.bodies.includes("cli-relay-after") && collector.bodies.includes("relay-after"),
+    );
+
+    runCli(room, ["send", "cli-same-identity"], { SQUAD_SESSION_ID: joined.identity_id });
+    assert.deepEqual(readChatMessages(join(room, "squad.db")), [
+      { sender: "cli-b", body: "cli-relay-after" },
+      { sender: joined.persona, body: "relay-after" },
+      { sender: joined.persona, body: "cli-same-identity" },
+    ]);
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, joined.persona, sentAfter.session_id);
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    await collector.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("MCP server cleanly recreates squad.db when only squad.db is unlinked while WAL sidecars remain", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-unlink-only-"));
+  const room = join(base, ".squad");
+  let session = null;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    await callTool(session.client, "squad_join", { persona: "mcp-a-2" });
+    await callTool(session.client, "squad_send", { body: "mcp-before" });
+    const dbFile = join(room, "squad.db");
+    const oldInode = dbInode(dbFile);
+
+    unlinkSync(dbFile);
+
+    const recreated = await callTool(session.client, "squad_send", { body: "mcp-after" });
+    assert.equal(recreated.sender, "mcp-a-2");
+    assert.equal(recreated.id, 1);
+    assert.notEqual(dbInode(dbFile), oldInode);
+
+    runCli(room, ["send", "cli-after"], { SQUAD_PERSONA: "cli-b" });
+    const checked = await callTool(session.client, "squad_check");
+    assert.deepEqual(
+      checked.messages.filter((m) => m.kind === "chat").map((m) => ({ sender: m.sender, body: m.body })),
+      [{ sender: "cli-b", body: "cli-after" }],
+    );
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, "mcp-a-2");
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("long-polling squad_check reopens replaced database mid-wait and delivers CLI messages", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-wait-reopen-"));
+  const room = join(base, ".squad");
+  const movedAside = join(base, ".squad-old");
+  let session = null;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+    await callTool(session.client, "squad_join");
+
+    const waitPromise = callTool(session.client, "squad_check", { wait_seconds: 6 });
+    await new Promise((r) => setTimeout(r, 250));
+    renameSync(room, movedAside);
+    runCli(room, ["send", "cli-during-wait"], { SQUAD_PERSONA: "cli-b" });
+
+    const checked = await waitPromise;
+    assert.deepEqual(
+      checked.messages.filter((m) => m.kind === "chat").map((m) => ({ sender: m.sender, body: m.body })),
+      [{ sender: "cli-b", body: "cli-during-wait" }],
+    );
+
+    await session.client.close();
+    session = null;
+    assertCleanShutdown(room, "mcp-a");
+  } finally {
+    if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});

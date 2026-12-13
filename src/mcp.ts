@@ -2,7 +2,7 @@ import { identityFromEnv, PERSONA_PATTERN } from "./identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { openDb, dbPath } from "./db.js";
+import { openDbHandle, closeDbHandle, reopenDbHandle, dbHandleIsCurrent, dbPath, type DbHandle } from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
   Squad,
@@ -31,14 +31,31 @@ function json(data: unknown) {
 
 export async function runMcpServer(): Promise<void> {
   const pinned = process.env.SQUAD_PERSONA || undefined;
-  const db = openDb();
-  const squad = new Squad(db, pinned, identityFromEnv());
+  let handle: DbHandle | null = openDbHandle();
+  const squad = new Squad(handle.db, pinned, identityFromEnv());
   // Opportunistic relay (#113): after each message insert, schedule a
   // fire-and-forget pass to any SQUAD_RELAY_ENDPOINT. A no-op when unset, and
   // never able to block or fail the tool call that inserted the message.
-  squad.onMessageInserted = opportunisticRelay(db);
+  squad.onMessageInserted = opportunisticRelay(handle.db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.58" });
+  const reopenIfReplaced = (): void => {
+    if (handle !== null && dbHandleIsCurrent(handle)) return;
+    const stale = handle;
+    handle = null;
+    handle = reopenDbHandle(stale, (nextDb) => squad.rebindDb(nextDb));
+    squad.onMessageInserted = opportunisticRelay(handle.db);
+    try {
+      squad.registerHolder();
+    } catch {}
+  };
+
+  const server = new McpServer({ name: "squad", version: "0.19.59" });
+  const registerToolBase = server.registerTool.bind(server);
+  server.registerTool = ((name, config, cb) =>
+    registerToolBase(name, config, (async (...args: unknown[]) => {
+      reopenIfReplaced();
+      return await (cb as (...a: unknown[]) => unknown)(...args);
+    }) as typeof cb)) as McpServer["registerTool"];
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -485,7 +502,10 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ wait_seconds, peek }) => {
-      const messages = await squad.checkWait(wait_seconds ?? 0, { peek });
+      const messages = await squad.checkWait(wait_seconds ?? 0, {
+        peek,
+        onPoll: reopenIfReplaced,
+      });
       return json({ messages, ...squad.checkSummary() });
     },
   );
@@ -956,18 +976,16 @@ export async function runMcpServer(): Promise<void> {
     setTimeout(() => process.exit(0), 3000).unref();
     // Leave only our own session: leave() with none would end every live
     // session of the persona.
-    try {
-      if (squad.session()) squad.leave();
-    } catch {}
-    try {
-      squad.unregisterHolder();
-    } catch {}
-    try {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    } catch {}
-    try {
-      db.close();
-    } catch {}
+    if (handle !== null) {
+      try {
+        if (squad.session()) squad.leave();
+      } catch {}
+      try {
+        squad.unregisterHolder();
+      } catch {}
+      closeDbHandle(handle);
+      handle = null;
+    }
     process.exit(0);
   };
   server.server.onclose = shutdown;

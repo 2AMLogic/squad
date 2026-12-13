@@ -591,6 +591,19 @@ export class Squad {
   private _persona: string;
   private automaticIdentity: AgentIdentity | null;
 
+  rebindDb(db: DatabaseSync): void {
+    if (this.automaticIdentity) {
+      const reserved = reserveAutomaticPersona(db, this.automaticIdentity, {
+        prefer: this._persona,
+      });
+      this._persona = reserved.persona;
+      this.labelOpen =
+        this.labelOpen && reserved.minted && !this.automaticIdentity.model?.trim();
+    }
+    this.db = db;
+    this._roomDir = undefined;
+  }
+
   /**
    * Called after a message row is inserted (#113) -- src/mcp.ts sets this to
    * `opportunisticRelay(db)` so a live server ships room chat as it happens.
@@ -1360,12 +1373,16 @@ export class Squad {
    * Long-poll variant of check: waits up to waitSeconds for something new
    * before returning. Still pull-only — the caller always initiates.
    */
-  async checkWait(waitSeconds: number, opts: { peek?: boolean } = {}): Promise<Message[]> {
+  async checkWait(
+    waitSeconds: number,
+    opts: { peek?: boolean; onPoll?: () => void } = {},
+  ): Promise<Message[]> {
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
       const messages = this.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
       await new Promise((r) => setTimeout(r, 700));
+      opts.onPoll?.();
     }
   }
 

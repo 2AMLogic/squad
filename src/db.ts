@@ -1,7 +1,7 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -545,6 +545,88 @@ export function squadDir(): string {
 
 export function dbPath(): string {
   return join(squadDir(), "squad.db");
+}
+
+export interface DbHandle {
+  db: DatabaseSync;
+  descriptor: number;
+  dev: bigint;
+  ino: bigint;
+}
+
+export function openDbHandle(): DbHandle {
+  const db = openDb();
+  let descriptor: number | null = null;
+  try {
+    descriptor = openSync(dbPath(), "r");
+    const st = fstatSync(descriptor, { bigint: true });
+    return { db, descriptor, dev: st.dev, ino: st.ino };
+  } catch (err) {
+    if (descriptor !== null) {
+      try {
+        closeSync(descriptor);
+      } catch {}
+    }
+    try {
+      db.close();
+    } catch {}
+    throw err;
+  }
+}
+
+export function closeDbHandle(handle: DbHandle): void {
+  try {
+    handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {}
+  try {
+    handle.db.close();
+  } catch {}
+  try {
+    closeSync(handle.descriptor);
+  } catch {}
+}
+
+export function reopenDbHandle(
+  stale: DbHandle | null,
+  onOpen?: (db: DatabaseSync) => void,
+): DbHandle {
+  if (stale !== null) {
+    try {
+      stale.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {}
+    try {
+      stale.db.close();
+    } catch {}
+  }
+  try {
+    const reopened = openDbHandle();
+    try {
+      onOpen?.(reopened.db);
+    } catch (err) {
+      closeDbHandle(reopened);
+      throw err;
+    }
+    return reopened;
+  } finally {
+    if (stale !== null) {
+      try {
+        closeSync(stale.descriptor);
+      } catch {}
+    }
+  }
+}
+
+export function dbHandleIsCurrent(handle: DbHandle): boolean {
+  try {
+    const opened = fstatSync(handle.descriptor, { bigint: true });
+    if (opened.nlink === 0n) return false;
+    const at = statSync(dbPath(), { bigint: true });
+    return at.isFile() && at.dev === handle.dev && at.ino === handle.ino;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw err;
+  }
 }
 
 /**
