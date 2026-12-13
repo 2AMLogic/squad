@@ -58,7 +58,7 @@ const POLICY_SHAPE =
 
 /** The canonical room an allowlist entry names. */
 function canonicalEntry(entry: string, policyRoot: string): string {
-  const abs = resolve(policyRoot, entry);
+  const abs = resolve(policyRoot, entry.trim());
   return roomDirForPath(abs) ?? canonicalRoomDir(abs);
 }
 
@@ -93,7 +93,7 @@ export function loadRoutingPolicy(
     if (value === undefined) return null;
     if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v.trim()))
       fail(`"${key}" must be an array of non-empty path strings`);
-    return (value as string[]).map((entry) => canonicalEntry(entry.trim(), policyRoot));
+    return (value as string[]).map((entry) => canonicalEntry(entry, policyRoot));
   };
   return {
     accept_from: list("accept_from"),
@@ -138,13 +138,26 @@ export function assertContextReadAllowed(targetRoom: string, callerRoom: string,
   const caller = canonicalRoomDir(callerRoom);
   const list = policy.allow_context_reads_from;
   if (list?.includes(caller)) return;
+
+  // A room stored inside another checkout can resolve to that checkout's
+  // room when the storage path is used as an allowlist entry.
+  let entry: string | undefined;
+  try {
+    if (canonicalEntry(caller, targetRoom) === caller) entry = JSON.stringify(caller);
+  } catch {
+    // An unresolvable path cannot be suggested as an entry.
+  }
+  const readerPath = entry ?? "the requesting room's checkout path";
   const file = join(targetRoom, ROUTING_POLICY_FILE);
+  const newPolicy = entry
+    ? `{"allow_context_reads_from": [${entry}]}`
+    : `an "allow_context_reads_from" list containing ${readerPath}`;
   const why =
     policy.file === null
-      ? `: it has no ${ROUTING_POLICY_FILE}. To opt in, create ${file} with {"allow_context_reads_from": ["${caller}"]}`
+      ? `: it has no ${ROUTING_POLICY_FILE}. To opt in, create ${file} with ${newPolicy}`
       : list === null
-        ? ` (routing policy ${policy.file}: "allow_context_reads_from" is not set). To opt in, add "${caller}" to that list`
-        : ` (routing policy ${policy.file}: "allow_context_reads_from"${list.length ? "" : " is empty"}); add "${caller}" to it to opt in`;
+        ? ` (routing policy ${policy.file}: "allow_context_reads_from" is not set). To opt in, add ${readerPath} to that list`
+        : ` (routing policy ${policy.file}: "allow_context_reads_from"${list.length ? "" : " is empty"}); add ${readerPath} to it to opt in`;
   throw new Error(`the room at ${targetRoom} does not allow context reads from ${caller}${why}; nothing was read`);
 }
 

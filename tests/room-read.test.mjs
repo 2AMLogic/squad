@@ -710,6 +710,47 @@ const call = async (client, name, args = {}) => {
   return result;
 };
 
+test("a reader with custom room storage is directed to allowlist its checkout path", async () => {
+  const upstream = upstreamRoom("guidance-target");
+  const reader = callerRoom("guidance-reader");
+  const storage = callerRoom("guidance-storage");
+  const readerData = join(storage, "room-data");
+  const clients = [];
+  try {
+    renameSync(roomOf(reader), readerData);
+    symlinkSync(readerData, roomOf(reader), "dir");
+    const client = await connect(reader, clients);
+    const query = ["query", "--room", upstream, "SELECT 1 AS fixture", "--json"];
+    const env = { SQUAD_PERSONA: "alice" };
+    const search = { query: "retention window", room: upstream };
+    const checkDenied = async () => {
+      const cliDenial = stderrOf(query, { cwd: reader, env });
+      const mcpDenial = await client.callTool({ name: "squad_search", arguments: search });
+      assert.equal(mcpDenial.isError, true);
+      for (const denial of [cliDenial, mcpDenial.content[0].text]) {
+        assert.match(denial, /"allow_context_reads_from".*the requesting room's checkout path/);
+        assert.ok(!denial.includes(JSON.stringify(readerData)), denial);
+      }
+    };
+
+    await checkDenied();
+    policy(upstream, { allow_context_reads_from: [] });
+    await checkDenied();
+
+    policy(upstream, { allow_context_reads_from: [reader] });
+    assert.deepEqual(loadRoutingPolicy(roomOf(upstream)).allow_context_reads_from, [readerData]);
+    const allowed = cli(query, { cwd: reader, env });
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.deepEqual(JSON.parse(allowed.stdout).rows, [{ fixture: 1 }]);
+    const found = await call(client, "squad_search", search);
+    assert.equal(JSON.parse(found.content[1].text).message_matches, 1);
+    assert.match(stderrOf(query, { cwd: storage, env }), /does not allow context reads from/);
+  } finally {
+    await Promise.allSettled(clients.map((client) => client.close()));
+    for (const repo of [upstream, reader, storage]) rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("squad_search, squad_read_context and squad_node_get take room; an allowed read leads with the boundary note", async () => {
   const upstream = upstreamRoom();
   const caller = seedRoom("mcp-caller", { messages: [["alice", "caller note"]] });
