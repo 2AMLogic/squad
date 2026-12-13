@@ -9,6 +9,17 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-13
+
+- **PR #424**: feat: add SQLite FTS5 room search CLI and MCP tool
+- **PR #423**: feat(room-doctor): add storage footprint diagnostics
+- **PR #422**: feat: vacuum after squad prune and report the bytes it freed
+- **PR #421**: feat: add stateless neighbor-context read (squad read --around)
+- **Issue #420** (closed): [Epic #416] Storage footprint & uncompacted-snapshot diagnostics in squad doctor --room
+- **Issue #419** (closed): [Epic #416] Reclaim filesystem space after squad prune (VACUUM / incremental_vacuum)
+- **Issue #418** (closed): [Epic #415] Stateless ±K neighbor-context read (squad read --around / squad_read_context)
+- **Issue #417** (closed): [Epic #415] SQLite FTS5 index + squad search / squad_search
+
 ### 2026-12-09
 
 - **PR #410**: ci: tag v<VERSION> on green main so linked installs can fetch it
