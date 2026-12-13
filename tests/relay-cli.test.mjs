@@ -496,7 +496,13 @@ const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 async function mockSafehoused(t) {
   const dir = mkdtempSync(join(tmpdir(), "squad-cli-sh-"));
   const socketPath = join(dir, "safehoused.sock");
-  const state = { send: "ack", error: "sending to room: M_UNKNOWN" };
+  const state = {
+    send: "ack",
+    error: "sending to room: M_UNKNOWN",
+    inbox: [],
+    retainInbox: false,
+    echoSends: false,
+  };
   const requests = [];
   const connections = [];
   const server = createUnixServer((sock) => {
@@ -524,14 +530,29 @@ async function mockSafehoused(t) {
           reply({ ok: true, rooms: [{ room_id: "!fleet:example.org", encrypted: true }] });
           continue;
         }
+        if (req.op === "check") {
+          const messages = state.retainInbox ? [...state.inbox] : state.inbox.splice(0, state.inbox.length);
+          reply({ ok: true, advanced: !req.peek, messages, more_available: false, remaining: 0 });
+          continue;
+        }
         if (state.send === "reject") reply({ ok: false, error: state.error });
-        else
+        else {
+          const eventId = `$event_${requests.length}`;
+          if (state.echoSends) {
+            state.inbox.push({
+              room_id: "!fleet:example.org",
+              event_id: eventId,
+              sender: "@safehoused:example.org",
+              envelope: { v: 1, from: "squad", to: req.to ?? "*", type: req.type, body: req.body },
+            });
+          }
           reply({
             ok: true,
-            event_id: `$event_${requests.length}`,
+            event_id: eventId,
             room_id: "!fleet:example.org",
             type: req.type,
           });
+        }
       }
     });
     sock.on("error", () => {});
@@ -782,4 +803,167 @@ test("a live MCP server relays squad_send to safehouse, and a missing daemon doe
   const res = await deadCall("squad_send", { body: "nobody listening" });
   assert.ok(!res.isError, JSON.stringify(res));
   assert.match(res.content[0].text, /nobody listening/);
+});
+
+// --- Phase 3 (#433): inbound sync across MCP and CLI read paths -------------
+
+test("live MCP squad_join and squad_check pull inbound safehouse envelopes, suppress echoes, and degrade when daemon is down", async (t) => {
+  const daemon = await mockSafehoused(t);
+  daemon.state.echoSends = true;
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org",
+    event_id: "$join_in_1",
+    sender: "@alice:example.org",
+    envelope: { v: 1, from: "@alice:example.org", to: "*", type: "chat", body: "hello before join" },
+  });
+
+  const dir = freshRoom(t);
+  const call = await mcpClient(t, dir, safehouseEnv(daemon.socketPath));
+
+  const joined = await call("squad_join");
+  assert.ok(!joined.isError, JSON.stringify(joined));
+  const joinPayload = JSON.parse(joined.content[0].text);
+  assert.equal(joinPayload.safehouse_warning, undefined);
+  assert.ok(
+    joinPayload.recent.some((m) => m.sender === "alice@example.org" && m.body === "hello before join"),
+    JSON.stringify(joinPayload.recent),
+  );
+
+  // Send outbound via MCP; mock echoes it into inbox with the same event_id.
+  const sent = await call("squad_send", { body: "outbound from claude" });
+  assert.ok(!sent.isError, JSON.stringify(sent));
+  await waitFor(
+    () => daemon.bodies().some((b) => b.startsWith("claude: outbound from claude\n")),
+    "outbound relay to echo",
+  );
+  // Queue a remote reply from a peer also named `claude` on another host, plus a duplicate.
+  daemon.state.inbox.push(
+    {
+      room_id: "!fleet:example.org",
+      event_id: "$check_in_1",
+      sender: "@studio:example.org",
+      envelope: { v: 1, from: "claude", to: "*", type: "chat", body: "remote peer reply" },
+    },
+    {
+      room_id: "!fleet:example.org",
+      event_id: "$check_in_1",
+      sender: "@studio:example.org",
+      envelope: { v: 1, from: "claude", to: "*", type: "chat", body: "remote peer reply" },
+    },
+  );
+
+  const checked = await call("squad_check");
+  assert.ok(!checked.isError, JSON.stringify(checked));
+  const checkPayload = JSON.parse(checked.content[0].text);
+  assert.equal(checkPayload.safehouse_warning, undefined);
+  assert.equal(checkPayload.messages.length, 1, "outbound echo suppressed and duplicate event_id collapsed");
+  assert.equal(checkPayload.messages[0].sender, "claude@studio:example.org");
+  assert.equal(checkPayload.messages[0].body, "remote peer reply");
+
+  // Long-poll squad_check wakes promptly when a remote message arrives mid-wait.
+  setTimeout(() => {
+    daemon.state.inbox.push({
+      room_id: "!fleet:example.org",
+      event_id: "$longpoll_in_1",
+      sender: "@alice:example.org",
+      envelope: { v: 1, from: "@alice:example.org", to: "*", type: "chat", body: "arrived during wait_seconds" },
+    });
+  }, 200);
+  const longPolled = await call("squad_check", { wait_seconds: 5 });
+  assert.ok(!longPolled.isError, JSON.stringify(longPolled));
+  const lpPayload = JSON.parse(longPolled.content[0].text);
+  assert.equal(lpPayload.messages.length, 1);
+  assert.equal(lpPayload.messages[0].body, "arrived during wait_seconds");
+
+  // Daemon-down degradation: squad_join and squad_check still succeed with a non-fatal warning.
+  const deadDir = freshRoom(t);
+  seed(deadDir, ["local message still readable"]);
+  const deadCall = await mcpClient(t, deadDir, safehouseEnv(missingSafehouseSocket(t)));
+
+  const deadJoin = await deadCall("squad_join");
+  assert.ok(!deadJoin.isError, JSON.stringify(deadJoin));
+  const deadJoinPayload = JSON.parse(deadJoin.content[0].text);
+  assert.match(deadJoinPayload.safehouse_warning, /unreachable/);
+  assert.ok(deadJoinPayload.recent.some((m) => m.body === "local message still readable"));
+
+  const deadCheck = await deadCall("squad_check");
+  assert.ok(!deadCheck.isError, JSON.stringify(deadCheck));
+  const deadCheckPayload = JSON.parse(deadCheck.content[0].text);
+  assert.match(deadCheckPayload.safehouse_warning, /unreachable/);
+  assert.deepEqual(deadCheckPayload.messages, []);
+});
+
+test("CLI squad read, squad wait, and squad join pull inbound safehouse envelopes and degrade with non-fatal warnings", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const dir = freshRoom(t);
+  const env = { SQUAD_DIR: dir, SQUAD_PERSONA: "claude", ...safehouseEnv(daemon.socketPath) };
+
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org",
+    event_id: "$cli_read_1",
+    sender: "@alice:example.org",
+    envelope: { v: 1, from: "@alice:example.org", to: "*", type: "chat", body: "from element to squad read" },
+  });
+
+  const readRes = await runCli(["read"], env);
+  assert.equal(readRes.status, 0, readRes.stdout + readRes.stderr);
+  assert.equal(readRes.stderr, "");
+  assert.match(readRes.stdout, /<alice@example\.org> from element to squad read/);
+
+  // Re-delivering the same event_id on a second `squad read` inserts nothing new.
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org",
+    event_id: "$cli_read_1",
+    sender: "@alice:example.org",
+    envelope: { v: 1, from: "@alice:example.org", to: "*", type: "chat", body: "from element to squad read" },
+  });
+  const readAgain = await runCli(["read"], env);
+  assert.equal(readAgain.status, 0, readAgain.stdout + readAgain.stderr);
+  assert.equal(readAgain.stdout.trim().split("\n").length, 1, "deduped across squad read invocations");
+
+  // `squad wait` wakes on an inbound safehouse envelope.
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org",
+    event_id: "$cli_wait_1",
+    sender: "@studio:example.org",
+    envelope: { v: 1, from: "claude", to: "*", type: "chat", body: "@claude please check" },
+  });
+  const waitRes = await runCli(["wait", "--max", "0", "--json"], env);
+  assert.equal(waitRes.status, 0, waitRes.stdout + waitRes.stderr);
+  const waitJson = JSON.parse(waitRes.stdout);
+  assert.equal(waitJson.woke, true);
+  assert.equal(waitJson.safehouse_warning, undefined);
+  assert.ok(waitJson.messages.some((m) => m.sender === "claude@studio:example.org" && m.body === "@claude please check"));
+
+  // `squad join --as` pulls inbound envelopes before printing catch-up.
+  const joinDir = freshRoom(t);
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org",
+    event_id: "$cli_join_1",
+    sender: "@alice:example.org",
+    envelope: { v: 1, from: "@alice:example.org", to: "*", type: "chat", body: "visible in cli join" },
+  });
+  const joinRes = await runCli(["join", "--as", "codex", "--json"], {
+    SQUAD_DIR: joinDir,
+    ...safehouseEnv(daemon.socketPath),
+  });
+  assert.equal(joinRes.status, 0, joinRes.stdout + joinRes.stderr);
+  const joinJson = JSON.parse(joinRes.stdout);
+  assert.equal(joinJson.safehouse_warning, undefined);
+  assert.ok(joinJson.join.recent.some((m) => m.body === "visible in cli join"));
+
+  // Daemon-down degradation: squad read and squad wait succeed with non-fatal warnings.
+  const deadEnv = { SQUAD_DIR: dir, SQUAD_PERSONA: "claude", ...safehouseEnv(missingSafehouseSocket(t)) };
+  const deadRead = await runCli(["read"], deadEnv);
+  assert.equal(deadRead.status, 0, deadRead.stdout + deadRead.stderr);
+  assert.match(deadRead.stderr, /warning:.*unreachable/);
+  assert.match(deadRead.stdout, /from element to squad read/);
+
+  const deadWait = await runCli(["wait", "--max", "0"], deadEnv);
+  assert.ok([0, 2, 3].includes(deadWait.status), deadWait.stdout + deadWait.stderr);
+  assert.match(deadWait.stdout, /warning:.*unreachable/);
+
+  const deadWaitJson = await runCli(["wait", "--max", "0", "--json"], deadEnv);
+  assert.ok([0, 2, 3].includes(deadWaitJson.status), deadWaitJson.stdout + deadWaitJson.stderr);
+  assert.match(JSON.parse(deadWaitJson.stdout).safehouse_warning, /unreachable/);
 });

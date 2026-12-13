@@ -5,11 +5,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { openDb } from "../dist/db.js";
+import { openDb, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import { pruneRoom } from "../dist/retention.js";
+import { formatWait, runWait, WAIT_EXIT } from "../dist/wait.js";
 import {
   opportunisticRelay,
+  opportunisticSafehouseSync,
+  qualifySafehouseSender,
   registerRelayTargets,
   relayConfigFromEnv,
   relayConfigsFromEnv,
@@ -17,6 +20,7 @@ import {
   relayStatus,
   safehouseConfigFromEnv,
   safehouseMessageId,
+  syncSafehouseInbound,
   toSendRequest,
 } from "../dist/relay.js";
 
@@ -60,6 +64,20 @@ async function mockSafehoused(t, opts = {}) {
     garbage: false,
     /** Added to the id of every send reply, to desync the stream. */
     idOffset: 0,
+    /** How a `check` is answered: "ok", "reject", "hang", or "drop". */
+    check: "ok",
+    /** The `error` string of a rejected check. */
+    checkError: "mailbox unavailable",
+    /** Pending mailbox entries returned by `check` (consumed unless `checkPeek` / `retainInbox`). */
+    inbox: [],
+    /** When > 0, cap each `check` reply to this many entries and set `more_available: true`. */
+    checkPageSize: null,
+    /** When true, `check` does not drain `inbox` (simulates replay / duplicate delivery). */
+    retainInbox: false,
+    /** Async push lines written before each `check` reply. */
+    checkPushes: 0,
+    /** When true, every acknowledged `send` is also appended to `inbox` with the same `event_id`. */
+    echoSends: false,
   };
   const requests = [];
   const connections = [];
@@ -90,7 +108,7 @@ async function mockSafehoused(t, opts = {}) {
           device_id: "DEVICEID",
           known_types: ["chat", "task", "handoff", "ack", "completion", "digest"],
           version: "0.0.0",
-          ops: ["hello", "members", "list_rooms", "send", "read"],
+          ops: ["hello", "members", "list_rooms", "send", "read", "check"],
         });
       else
         reply({ ok: false, error: `persona ${JSON.stringify(req.persona)} not in allowlist (config \`personas\`)` });
@@ -98,6 +116,34 @@ async function mockSafehoused(t, opts = {}) {
     }
     if (req.op === "members") return reply(state.members);
     if (req.op === "list_rooms") return reply(state.listing);
+    if (req.op === "check") {
+      if (state.check === "drop") return sock.destroy();
+      if (state.check === "hang") return;
+      const answerCheck = () => {
+        for (let i = 0; i < state.checkPushes; i++)
+          sock.write(
+            `${JSON.stringify({
+              event: "message",
+              room_id: ROOM_ID,
+              envelope: { v: 1, from: "someone_else", to: "*", type: "chat", body: "pushed during check" },
+            })}\n`,
+          );
+        if (state.check === "reject") return reply({ ok: false, error: state.checkError });
+        const limit = state.checkPageSize ?? state.inbox.length;
+        const batch = state.retainInbox ? state.inbox.slice(0, limit) : state.inbox.splice(0, limit);
+        const remaining = state.retainInbox ? 0 : state.inbox.length;
+        reply({
+          ok: true,
+          advanced: !req.peek,
+          messages: batch,
+          more_available: remaining > 0,
+          remaining,
+        });
+      };
+      if (state.delay) setTimeout(answerCheck, state.delay);
+      else answerCheck();
+      return;
+    }
     if (req.op !== "send" || req.room !== ROOM_ID) return reply({ ok: false, error: "unexpected destination or op" });
     let how = state.send;
     if (state.ackRemaining !== null) {
@@ -120,11 +166,20 @@ async function mockSafehoused(t, opts = {}) {
         );
       if (how === "reject") return reply({ ok: false, error: state.error });
       const id = req.id + state.idOffset;
+      const eventId = `$event_${requests.length}`;
+      if (state.echoSends) {
+        state.inbox.push({
+          room_id: ROOM_ID,
+          event_id: eventId,
+          sender: "@safehoused:example.org",
+          envelope: { v: 1, from: "squad", to: req.to ?? "*", type: req.type, body: req.body },
+        });
+      }
       sock.write(
         `${JSON.stringify({
           id,
           ok: true,
-          event_id: `$event_${requests.length}`,
+          event_id: eventId,
           room_id: "!fleet:example.org",
           type: state.degradeTo ?? req.type,
           ...(state.degradeTo ? { degraded_from: req.type } : {}),
@@ -145,6 +200,7 @@ async function mockSafehoused(t, opts = {}) {
     state,
     requests,
     sends: () => requests.filter((r) => r.op === "send"),
+    checks: () => requests.filter((r) => r.op === "check"),
     hellos: () => requests.filter((r) => r.op === "hello"),
     connectionCount: () => connections.length,
   };
@@ -1087,4 +1143,410 @@ test("an invalid safehouse config is reported once on stderr and never fails the
   });
   assert.equal(passes.length, 0, "an invalid config relays nothing");
   assert.equal(warned.length, 1);
+});
+
+// --- Phase 3 (#433): inbound safehouse mailbox sync & remote_event_id dedup ---
+
+function mailboxEntry(overrides = {}) {
+  const { envelope, ...rest } = overrides;
+  return {
+    room_id: ROOM_ID,
+    event_id: "$remote_1",
+    sender: "@alice:example.org",
+    envelope: {
+      v: 1,
+      from: "@alice:example.org",
+      to: "*",
+      type: "chat",
+      body: "hello from phone",
+      ...envelope,
+    },
+    ...rest,
+  };
+}
+
+test("safehouse_events persists remote_event_id with an index outside ROOM_TABLES without moving SCHEMA_VERSION", (t) => {
+  const { db } = room(t);
+  assert.equal(SCHEMA_VERSION, 11);
+  assert.ok(!ROOM_TABLES.includes("safehouse_events"), "host-transport-scoped table stays out of ROOM_TABLES");
+  const cols = db.prepare("PRAGMA table_info(safehouse_events)").all().map((c) => c.name);
+  assert.ok(cols.includes("remote_event_id"), `remote_event_id column present: ${cols.join(", ")}`);
+  const indexes = db.prepare("PRAGMA index_list(safehouse_events)").all();
+  const indexedCols = indexes.flatMap((idx) =>
+    db.prepare(`PRAGMA index_info(${JSON.stringify(idx.name)})`).all().map((c) => c.name),
+  );
+  assert.ok(indexedCols.includes("remote_event_id"), "remote_event_id must be indexed");
+});
+
+test("qualifySafehouseSender always yields qualified <from>@<host-or-matrix> attribution", () => {
+  assert.equal(qualifySafehouseSender("@alice:example.org", "@alice:example.org"), "alice@example.org");
+  assert.equal(qualifySafehouseSender("claude", "@studio:example.org"), "claude@studio:example.org");
+  assert.equal(qualifySafehouseSender("human", "@alice:example.org"), "human@alice:example.org");
+  assert.equal(qualifySafehouseSender("claude", "studio-box"), "claude@studio-box");
+  assert.equal(qualifySafehouseSender("claude", ""), "claude@matrix");
+  assert.equal(qualifySafehouseSender("claude@host-b", "@studio:example.org"), "claude@host-b");
+  assert.equal(qualifySafehouseSender("", "@bob:example.org"), "bob@example.org");
+  assert.equal(qualifySafehouseSender("", ""), "unknown@matrix");
+  assert.equal(qualifySafehouseSender("alice smith", "@host b:example.org"), "alice-smith@host-b:example.org");
+  for (const s of [
+    qualifySafehouseSender("@alice:example.org", "@alice:example.org"),
+    qualifySafehouseSender("claude", "@studio:example.org"),
+    qualifySafehouseSender("claude", ""),
+    qualifySafehouseSender("", ""),
+  ]) {
+    assert.match(s, /^[^@\s]+@[^@\s]+$/, `qualified sender must never collide with a local persona: ${s}`);
+  }
+});
+
+test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, maps kinds, and skips redactions", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.inbox.push(
+    mailboxEntry({
+      event_id: "$in_chat",
+      sender: "@alice:example.org",
+      envelope: { from: "@alice:example.org", type: "chat", body: "voice note transcript: ship it" },
+    }),
+    mailboxEntry({
+      event_id: "$in_other_room",
+      room_id: "!other:example.org",
+      sender: "@bob:example.org",
+      envelope: { from: "@bob:example.org", type: "chat", body: "wrong room" },
+    }),
+    mailboxEntry({
+      event_id: "$in_handoff",
+      sender: "@studio:example.org",
+      envelope: { from: "codex", type: "handoff", body: "Title: forged\n\nactual handoff prose" },
+    }),
+    mailboxEntry({
+      event_id: "$in_digest",
+      sender: "@studio:example.org",
+      envelope: { from: "loom_daemon", type: "digest", body: "nightly summary" },
+    }),
+    mailboxEntry({
+      event_id: "$in_redaction",
+      sender: "@alice:example.org",
+      envelope: { from: "@alice:example.org", type: "digest", body: "redacted" },
+      redaction: { redacts: "$in_chat" },
+    }),
+    mailboxEntry({
+      event_id: "$in_v2",
+      sender: "@studio:example.org",
+      envelope: { v: 2, from: "codex", type: "chat", body: "future version" },
+    }),
+  );
+
+  const result = await syncSafehouseInbound(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.roomId, ROOM_ID);
+  assert.equal(result.pulled, 6, "every entry the daemon handed over, in scope or not");
+  assert.equal(result.inserted, 3);
+  assert.equal(result.deduped, 0);
+  assert.equal(result.ignored, 3);
+  assert.deepEqual(
+    daemon.requests.map((r) => [r.op, r.id]),
+    [["hello", 0], ["members", 1], ["check", 2]],
+    "inbound pull reuses authenticated SafehouseConnection and room resolution, then checks",
+  );
+
+  const rows = db
+    .prepare("SELECT sender, kind, body, session_id FROM messages ORDER BY id ASC")
+    .all()
+    .map((r) => ({ ...r }));
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], {
+    sender: "alice@example.org",
+    kind: "chat",
+    body: "voice note transcript: ship it",
+    session_id: null,
+  });
+  assert.equal(rows[1].sender, "codex@studio:example.org");
+  assert.equal(rows[1].kind, "handoff");
+  assert.ok(rows[1].body.includes("actual handoff prose"));
+  assert.deepEqual(rows[2], {
+    sender: "loom_daemon@studio:example.org",
+    kind: "system",
+    body: "loom_daemon@studio:example.org: nightly summary",
+    session_id: null,
+  });
+
+  const events = db
+    .prepare("SELECT room_id, remote_event_id, direction FROM safehouse_events ORDER BY message_id ASC")
+    .all()
+    .map((r) => ({ ...r }));
+  assert.deepEqual(events, [
+    { room_id: ROOM_ID, remote_event_id: "$in_chat", direction: "inbound" },
+    { room_id: ROOM_ID, remote_event_id: "$in_handoff", direction: "inbound" },
+    { room_id: ROOM_ID, remote_event_id: "$in_digest", direction: "inbound" },
+  ]);
+});
+
+test("interleaved push lines during check are skipped and multi-page check drains over one connection", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.checkPushes = 2;
+  daemon.state.checkPageSize = 1;
+  daemon.state.inbox.push(
+    mailboxEntry({ event_id: "$p1", envelope: { body: "first page" } }),
+    mailboxEntry({ event_id: "$p2", envelope: { body: "second page" } }),
+  );
+
+  const result = await syncSafehouseInbound(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.inserted, 2);
+  assert.equal(daemon.connectionCount(), 1);
+  assert.equal(daemon.checks().length, 2);
+  assert.deepEqual(
+    db.prepare("SELECT body FROM messages ORDER BY id ASC").all().map((r) => r.body),
+    ["first page", "second page"],
+  );
+});
+
+test("deduplicates by remote_event_id across repeated pulls and duplicate entries in one batch", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.retainInbox = true;
+  daemon.state.inbox.push(
+    mailboxEntry({ event_id: "$dup_1", envelope: { body: "delivered twice" } }),
+    mailboxEntry({ event_id: "$dup_1", envelope: { body: "delivered twice" } }),
+  );
+
+  const first = await syncSafehouseInbound(db, config);
+  assert.equal(first.status, "ok");
+  assert.equal(first.inserted, 1);
+  assert.equal(first.deduped, 1);
+
+  const second = await syncSafehouseInbound(db, config);
+  assert.equal(second.status, "ok");
+  assert.equal(second.inserted, 0);
+  assert.equal(second.deduped, 2);
+
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 1);
+});
+
+test("outbound sends record remote_event_id and suppress echoes, while inbound rows never re-relay outbound", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.echoSends = true;
+  seed(db, [{ sender: "claude", body: "local outbound message" }]);
+
+  const shipped = await relayOnce(db, config);
+  assert.equal(shipped.status, "ok");
+  assert.equal(shipped.shipped, 1);
+  const recorded = db.prepare("SELECT room_id, remote_event_id, message_id, direction FROM safehouse_events").all();
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].direction, "outbound");
+  assert.equal(recorded[0].message_id, 1);
+  assert.equal(daemon.state.inbox.length, 1, "mock echoed the outbound send into the mailbox");
+
+  // Add a genuine remote reply from a peer with the same local persona name.
+  daemon.state.inbox.push(
+    mailboxEntry({
+      event_id: "$peer_reply",
+      sender: "@studio:example.org",
+      envelope: { from: "claude", type: "chat", body: "reply from remote claude" },
+    }),
+  );
+
+  const synced = await syncSafehouseInbound(db, config);
+  assert.equal(synced.status, "ok");
+  assert.equal(synced.inserted, 1, "outbound echo suppressed; only remote reply inserted");
+  assert.equal(synced.deduped, 1);
+
+  // Local persona `claude` must see the remote reply despite matching bare name.
+  const localClaude = new Squad(db, "claude");
+  const unread = localClaude.check();
+  assert.equal(unread.length, 1);
+  assert.equal(unread[0].sender, "claude@studio:example.org");
+  assert.equal(unread[0].body, "reply from remote claude");
+
+  // Outbound relay must NOT re-ship the inbound message back to the same safehouse room.
+  assert.equal(relayStatus(db, config.target).lag, 0, "inbound safehouse rows do not count as outbound lag");
+  const secondRelay = await relayOnce(db, config);
+  assert.equal(secondRelay.status, "ok");
+  assert.equal(secondRelay.shipped, 0, "inbound message is skipped by outbound relay");
+  assert.equal(secondRelay.cursor, 2, "cursor still advances past the inbound message");
+  assert.equal(daemon.sends().length, 1, "no second outbound send");
+});
+
+test("outbound echo with lost send reply is still suppressed by this room's source_id tag, while other rooms pass", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ sender: "claude", body: "sent before crash" }]);
+
+  // Simulate send reaching the room, then reply dropped before remote_event_id was recorded.
+  const orig = await relayOnce(db, config);
+  assert.equal(orig.shipped, 1);
+  const sentBody = daemon.sends()[0].body;
+  // Clear safehouse_events to simulate a lost send ack before DB write.
+  db.prepare("DELETE FROM safehouse_events").run();
+
+  daemon.state.inbox.push(
+    mailboxEntry({
+      event_id: "$lost_ack_echo",
+      sender: "@safehoused:example.org",
+      envelope: { from: "squad", type: "chat", body: sentBody },
+    }),
+    mailboxEntry({
+      event_id: "$other_squad_msg",
+      sender: "@otherhost:example.org",
+      envelope: {
+        from: "squad",
+        type: "chat",
+        body: "codex: hello from another repo\n\n[squad.message_id=other-repo@00000000-0000-4000-8000-000000000001/9]",
+      },
+    }),
+  );
+
+  const synced = await syncSafehouseInbound(db, config);
+  assert.equal(synced.inserted, 1);
+  assert.equal(synced.deduped, 1);
+  const rows = db.prepare("SELECT sender, body FROM messages ORDER BY id ASC").all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].sender, "squad@otherhost:example.org");
+  assert.ok(rows[1].body.includes("hello from another repo"));
+});
+
+test("opportunisticSafehouseSync is inert when unconfigured and degrades cleanly when daemon is down", async (t) => {
+  const { db } = room(t);
+  const disabled = await opportunisticSafehouseSync(db, { env: {} });
+  assert.equal(disabled.status, "disabled");
+  assert.equal(disabled.warning, undefined);
+
+  const missing = missingSocket(t);
+  const down = await opportunisticSafehouseSync(db, {
+    env: { SQUAD_RELAY_SAFEHOUSE_SOCKET: missing, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM },
+  });
+  assert.equal(down.status, "failed");
+  assert.match(down.warning, /unreachable/);
+
+  const badConfig = await opportunisticSafehouseSync(db, {
+    env: { SQUAD_RELAY_SAFEHOUSE_SOCKET: "relative.sock", SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM },
+  });
+  assert.equal(badConfig.status, "failed");
+  assert.match(badConfig.warning, /absolute path/);
+});
+
+test("runWait wakes on inbound safehouse message and degrades cleanly with warning when daemon is stopped", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM };
+  const claude = new Squad(db, "claude");
+  claude.join();
+
+  let now = 1_700_000_000_000;
+  let polls = 0;
+  const clock = {
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+      polls += 1;
+      if (polls === 1) {
+        daemon.state.inbox.push(
+          mailboxEntry({
+            event_id: "$wake_mention",
+            sender: "@alice:example.org",
+            envelope: { from: "@alice:example.org", type: "chat", body: "@claude please review PR" },
+          }),
+        );
+      }
+    },
+  };
+
+  const woke = await runWait(claude, db, { maxSeconds: 30, pollMs: 1000, clock, env });
+  assert.equal(woke.exit, WAIT_EXIT.woke);
+  assert.equal(woke.woke, true);
+  assert.ok(woke.reasons.includes("mention"));
+  assert.equal(woke.messages.length, 1);
+  assert.equal(woke.messages[0].sender, "alice@example.org");
+  assert.equal(woke.safehouse_warning, undefined);
+
+  // When the daemon is stopped, runWait still completes cleanly with a non-fatal warning.
+  const missing = missingSocket(t);
+  const degraded = await runWait(claude, db, {
+    maxSeconds: 0,
+    clock,
+    env: { SQUAD_RELAY_SAFEHOUSE_SOCKET: missing, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM },
+  });
+  assert.equal(degraded.exit, WAIT_EXIT.quiet);
+  assert.match(degraded.safehouse_warning, /unreachable/);
+  const rendered = formatWait(degraded, (m) => `<${m.sender}> ${m.body}`);
+  assert.match(rendered, /warning: .*unreachable/);
+});
+
+test("pruned inbound messages stay deduplicated if replayed, and alias changes never re-relay inbound rows", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const aliasConfig = configFor(daemon);
+  daemon.state.retainInbox = true;
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$aged_in", envelope: { body: "old inbound" } }));
+
+  assert.equal((await syncSafehouseInbound(db, aliasConfig)).inserted, 1);
+
+  // Even when the configured room spec switches from alias (#fleet:example.org) to display name (Fleet),
+  // outbound relay resolves the same room id and never echoes the inbound message back out.
+  const nameConfig = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: "Fleet" });
+  const relayed = await relayOnce(db, nameConfig);
+  assert.equal(relayed.status, "ok");
+  assert.equal(relayed.shipped, 0);
+  assert.equal(daemon.sends().length, 0);
+
+  // Age and prune the message; replaying the same remote_event_id must still dedup.
+  db.prepare("UPDATE messages SET ts = ?").run(new Date(Date.now() - 10 * DAY).toISOString());
+  const pruned = pruneRoom(db, { olderThanMs: 3 * DAY });
+  assert.equal(pruned.messages, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+
+  const replayed = await syncSafehouseInbound(db, aliasConfig);
+  assert.equal(replayed.status, "ok");
+  assert.equal(replayed.inserted, 0);
+  assert.equal(replayed.deduped, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+});
+
+test("inbound check failure modes (rejected check, unresolvable room, dropped socket, timeout) degrade cleanly", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { timeoutMs: 120 });
+
+  daemon.state.check = "reject";
+  const rejected = await syncSafehouseInbound(db, config);
+  assert.equal(rejected.status, "failed");
+  assert.match(rejected.warning, /mailbox unavailable/);
+
+  daemon.state.check = "drop";
+  const dropped = await syncSafehouseInbound(db, config);
+  assert.equal(dropped.status, "failed");
+  assert.match(dropped.warning, /closed the connection/);
+
+  daemon.state.check = "hang";
+  const hung = await syncSafehouseInbound(db, config);
+  assert.equal(hung.status, "failed");
+  assert.match(hung.warning, /no reply within/);
+
+  daemon.state.check = "ok";
+  daemon.state.members = { ok: false, error: "room not joined" };
+  const unresolvable = await syncSafehouseInbound(db, config);
+  assert.equal(unresolvable.status, "failed");
+  assert.match(unresolvable.warning, /could not resolve room/);
+});
+
+test("opening an existing room database that predates safehouse_events adds the table and indexes without data loss", (t) => {
+  const { db } = room(t);
+  seed(db, [{ sender: "claude", body: "existing local history" }]);
+  db.exec("DROP TABLE safehouse_events");
+  db.close();
+
+  const reopened = openDb();
+  t.after(() => reopened.close());
+  assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "existing local history");
+  const cols = reopened.prepare("PRAGMA table_info(safehouse_events)").all().map((c) => c.name);
+  assert.ok(cols.includes("remote_event_id"));
+  const indexes = reopened.prepare("PRAGMA index_list(safehouse_events)").all().map((i) => i.name);
+  assert.ok(indexes.includes("safehouse_events_remote_event_id"));
 });

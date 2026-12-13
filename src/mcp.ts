@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { openDb, dbPath } from "./db.js";
-import { opportunisticRelay } from "./relay.js";
+import { opportunisticRelay, opportunisticSafehouseSync } from "./relay.js";
 import {
   DEFAULT_JOIN_HANDOFFS,
   MAX_HANDOFF_ARTIFACTS,
@@ -54,7 +54,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.65" });
+  const server = new McpServer({ name: "squad", version: "0.19.66" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -377,7 +377,10 @@ export async function runMcpServer(): Promise<void> {
         "join under already has another live session, the result says so. A repeated identical " +
         "'system' message from the same sender (e.g. a recurring startup-failure notice) occupies " +
         "one slot in the returned history, not one per occurrence — check its occurrences field " +
-        "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event.",
+        "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event. " +
+        "When a local safehouse socket and room are configured, opportunistically pulls pending " +
+        "inbound envelopes before reading history (degrading cleanly with safehouse_warning if " +
+        "the daemon is unreachable).",
       inputSchema: {
         persona: z
           .string()
@@ -423,12 +426,15 @@ export async function runMcpServer(): Promise<void> {
         "Explicit persona: identity_id is null. Use the returned persona as SQUAD_PERSONA " +
         "for CLI calls and reconnects; any previous automatic token still identifies the old name.",
       );
+      const sync = await opportunisticSafehouseSync(db);
+      if (sync.warning) notes.push(sync.warning);
       const joined = squad.join(30, handoff_limit ?? DEFAULT_JOIN_HANDOFFS);
       if (joined.identity_collision) notes.push(joined.identity_collision.note);
       return json({
         persona: squad.persona,
         identity_id: squad.identityId,
         ...(notes.length ? { note: notes.join(" ") } : {}),
+        ...(sync.warning ? { safehouse_warning: sync.warning } : {}),
         db: dbPath(),
         ...joined,
       });
@@ -530,7 +536,9 @@ export async function runMcpServer(): Promise<void> {
         "polling. Keep wait_seconds at 25 or below unless the MCP tool timeout has been raised. " +
         "A repeated identical 'system' message from the same sender collapses into a single " +
         "returned message with an occurrences count (> 1) and ts refreshed to the most recent " +
-        "occurrence, instead of one entry per repeat.",
+        "occurrence, instead of one entry per repeat. When a local safehouse socket and room " +
+        "are configured, opportunistically pulls pending inbound envelopes before reading local " +
+        "messages (degrading cleanly with safehouse_warning if the daemon is unreachable).",
       inputSchema: {
         wait_seconds: z
           .number()
@@ -546,8 +554,24 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ wait_seconds, peek }) => {
-      const messages = await squad.checkWait(wait_seconds ?? 0, { peek });
-      return json({ messages, ...squad.checkSummary() });
+      const waitSec = wait_seconds ?? 0;
+      let safehouseWarning: string | undefined;
+      const messages = await squad.checkWait(waitSec, {
+        peek,
+        beforeCheck: async (remainingMs) => {
+          const overrides =
+            waitSec > 0 && remainingMs > 0
+              ? { timeoutMs: Math.max(250, Math.min(3_000, remainingMs)) }
+              : undefined;
+          const sync = await opportunisticSafehouseSync(db, overrides ? { overrides } : {});
+          safehouseWarning = sync.warning;
+        },
+      });
+      return json({
+        messages,
+        ...squad.checkSummary(),
+        ...(safehouseWarning ? { safehouse_warning: safehouseWarning } : {}),
+      });
     },
   );
 

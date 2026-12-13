@@ -441,6 +441,27 @@ CREATE TABLE IF NOT EXISTS relay_source (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   source_id TEXT NOT NULL
 );
+-- Matrix event ids of the messages that crossed a Safehouse target (#433):
+-- 'outbound' for a message this room relayed (the event id the daemon's send
+-- reply named, or an echo recognized by this room's relay_source tag) and
+-- 'inbound' for one pulled from the daemon's check RPC. (room_id,
+-- remote_event_id) is the primary key and remote_event_id is indexed, which
+-- is the dedup record: an envelope is inserted at most once and an outbound
+-- echo is never re-inserted. Host-transport state like relay_cursors and
+-- relay_source: outside ROOM_TABLES, so clear/export/import leave it alone
+-- and SCHEMA_VERSION does not move. Rows outlive pruned messages so a
+-- redelivered event never resurrects deleted history.
+CREATE TABLE IF NOT EXISTS safehouse_events (
+  room_id TEXT NOT NULL,
+  remote_event_id TEXT NOT NULL,
+  message_id INTEGER,
+  direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+  target TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (room_id, remote_event_id)
+);
+CREATE INDEX IF NOT EXISTS safehouse_events_remote_event_id ON safehouse_events (remote_event_id);
+CREATE INDEX IF NOT EXISTS safehouse_events_message_id ON safehouse_events (message_id);
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.

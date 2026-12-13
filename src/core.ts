@@ -1481,11 +1481,17 @@ export class Squad {
 
   /**
    * Long-poll variant of check: waits up to waitSeconds for something new
-   * before returning. Still pull-only — the caller always initiates.
+   * before returning. Still pull-only — the caller always initiates. An
+   * optional `beforeCheck` hook runs before each local read (used by the MCP
+   * server to pull pending safehouse envelopes).
    */
-  async checkWait(waitSeconds: number, opts: { peek?: boolean } = {}): Promise<Message[]> {
+  async checkWait(
+    waitSeconds: number,
+    opts: { peek?: boolean; beforeCheck?: (remainingMs: number) => Promise<void> } = {},
+  ): Promise<Message[]> {
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
+      await opts.beforeCheck?.(Math.max(0, deadline - Date.now()));
       const messages = this.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
       await new Promise((r) => setTimeout(r, 700));
