@@ -311,38 +311,50 @@ test("the operator's own CLI call reads a sibling room with no policy, on search
   }
 });
 
-test("a repo and its symlinked .squad resolve relative read permissions from the repo root", async () => {
-  const team = callerRoom("team");
-  const storage = callerRoom("storage");
-  const reader = callerRoom("reader");
-  const teamData = join(storage, "room-data");
-  const clients = [];
-  try {
-    renameSync(roomOf(team), teamData);
-    symlinkSync(teamData, roomOf(team), "dir");
-    for (const repo of [team, storage]) policy(repo, { allow_context_reads_from: [relative(repo, reader)] });
+for (const externalStorage of [false, true]) {
+  const layout = externalStorage ? "custom storage" : "in-repo storage";
+  test(`a shared room resolves relative read permissions from its owning checkout (${layout})`, async () => {
+    const team = callerRoom("team");
+    const storage = callerRoom("storage");
+    const reader = callerRoom("reader");
+    const alias = join(storage, "team-alias");
+    const teamData = externalStorage ? join(storage, "room-data") : roomOf(team);
+    const clients = [];
+    try {
+      if (externalStorage) {
+        renameSync(roomOf(team), teamData);
+        symlinkSync(teamData, roomOf(team), "dir");
+      }
+      execFileSync("git", ["init", "-q", alias]);
+      symlinkSync(relative(alias, roomOf(team)), roomOf(alias), "dir");
+      for (const repo of [team, storage]) policy(repo, { allow_context_reads_from: [relative(repo, reader)] });
 
-    const client = await connect(reader, clients);
-    const query = ["query", "SELECT body FROM messages WHERE kind = 'chat'", "--json"];
-    for (const target of [team, roomOf(team)]) {
-      const result = cli(withRoom(query, relative(reader, target)), { cwd: reader, env: { SQUAD_PERSONA: "alice" } });
-      assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout).rows, [{ body: "team note" }], target);
-      assert.equal(diagnostics(result.stderr), `squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${teamData})`);
+      const client = await connect(reader, clients);
+      const unlisted = await connect(storage, clients);
+      const query = ["query", "SELECT body FROM messages WHERE kind = 'chat'", "--json"];
+      for (const target of [team, roomOf(team), alias, roomOf(alias)]) {
+        const result = cli(withRoom(query, relative(reader, target)), { cwd: reader, env: { SQUAD_PERSONA: "alice" } });
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout).rows, [{ body: "team note" }], target);
+        assert.equal(diagnostics(result.stderr), `squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${teamData})`);
 
-      const search = await call(client, "squad_search", { query: "team note", room: target });
-      assert.ok(search.content[0].text.includes(EXTERNAL_ROOM_NOTE));
-      assert.ok(search.content[0].text.includes(teamData));
-      assert.equal(JSON.parse(search.content[1].text).message_matches, 1);
+        const search = await call(client, "squad_search", { query: "team note", room: target });
+        assert.ok(search.content[0].text.includes(EXTERNAL_ROOM_NOTE));
+        assert.ok(search.content[0].text.includes(teamData));
+        assert.equal(JSON.parse(search.content[1].text).message_matches, 1);
 
-      const refused = stderrOf(withRoom(query, target), { cwd: storage, env: { SQUAD_PERSONA: "alice" } });
-      assert.match(refused, /does not allow context reads from/);
+        const refused = stderrOf(withRoom(query, target), { cwd: storage, env: { SQUAD_PERSONA: "alice" } });
+        assert.match(refused, /does not allow context reads from/);
+        const denied = await unlisted.callTool({ name: "squad_search", arguments: { query: "team note", room: target } });
+        assert.equal(denied.isError, true);
+        assert.match(denied.content[0].text, /does not allow context reads from/);
+      }
+    } finally {
+      await Promise.allSettled(clients.map((client) => client.close()));
+      for (const repo of [team, storage, reader]) rmSync(repo, { recursive: true, force: true });
     }
-  } finally {
-    await Promise.allSettled(clients.map((client) => client.close()));
-    for (const repo of [team, storage, reader]) rmSync(repo, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 test("an agent's CLI call reads a sibling room only when its routing.json names the caller's room", () => {
   const upstream = upstreamRoom();
@@ -598,7 +610,7 @@ test("--room on a read is a leading argument, and only the read forms take it", 
   const env = { SQUAD_PERSONA: "alice" };
   try {
     const id = messageIds(upstream)[0];
-    const cards = rows(upstream, "SELECT COUNT(*) AS n FROM science_cards").n;
+    const cards = rows(upstream, "SELECT COUNT(*) AS n FROM science_cards")[0].n;
     // Later in the arguments, --room is what it always was: an unknown flag, or text.
     assert.match(stderrOf(["search", "retention", "--room", upstream], { cwd: caller, env }), /usage: squad search/);
     assert.match(stderrOf(["read", "--around", String(id), "--room", upstream], { cwd: caller, env }), /usage: squad read/);
@@ -629,7 +641,7 @@ test("--room on a read is a leading argument, and only the read forms take it", 
     assert.match(stderrOf(["search", "--room", upstream], { cwd: caller, env }), /usage: squad search/);
     assert.match(stderrOf(["node", "--room", upstream, "show", "x"], { cwd: caller, env }), /positive integer/);
     assert.match(stderrOf(["query", "--room", upstream, "DELETE FROM messages"], { cwd: caller, env }), /not allowed/);
-    assert.equal(rows(upstream, "SELECT COUNT(*) AS n FROM science_cards").n, cards, "a refused node action created nothing");
+    assert.equal(rows(upstream, "SELECT COUNT(*) AS n FROM science_cards")[0].n, cards, "a refused node action created nothing");
 
     // --help right after the flag is answered with usage, before anything is opened.
     for (const cmd of ["search", "read", "node", "query"]) {

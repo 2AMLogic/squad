@@ -1,7 +1,7 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -1015,17 +1015,32 @@ export function canonicalRoomDir(dir: string): string {
 
 /**
  * Locate the owning repo and canonical room for a repo, a directory inside
- * it, or its explicit `.squad` path. Resolve the containing repo before
- * following its `.squad` link, since the room may be stored in another repo.
- * Other directory links are followed before repo discovery. Returns null
- * outside a repo.
+ * it, or its explicit `.squad` path. A checkout can share another checkout's
+ * room, and the owner can store that room outside its repo. Relative policy
+ * entries belong to the checkout whose `.squad` provides the room.
  */
 export function roomLocationForPath(path: string): { repoRoot: string; dir: string } | null {
   const abs = resolve(path);
   const start = basename(abs) === ".squad" ? dirname(abs) : abs;
   const repoRoot = findRepoRoot(canonicalRoomDir(start));
   if (!repoRoot) return null;
-  return { repoRoot, dir: canonicalRoomDir(join(repoRoot, ".squad")) };
+  let roomPath = join(repoRoot, ".squad");
+  const dir = canonicalRoomDir(roomPath);
+  if (basename(dir) === ".squad") return { repoRoot: dirname(dir), dir };
+
+  // For custom storage, retain the last checkout's .squad on the way there.
+  let owner = repoRoot;
+  const visited = new Set<string>();
+  while (roomPath !== dir) {
+    if (visited.has(roomPath)) throw new Error(`cyclic room symlink at ${roomPath}`);
+    visited.add(roomPath);
+    const target = readlinkSync(roomPath);
+    const targetPath = isAbsolute(target) ? target : `${dirname(roomPath)}${sep}${target}`;
+    // Resolve the parent first, so a final .squad symlink stays visible.
+    roomPath = join(realpathSync(dirname(targetPath)), basename(targetPath));
+    if (basename(roomPath) === ".squad") owner = dirname(roomPath);
+  }
+  return { repoRoot: owner, dir };
 }
 
 export function roomDirForPath(path: string): string | null {
