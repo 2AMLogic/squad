@@ -1,7 +1,7 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -552,6 +552,7 @@ export interface DbHandle {
   descriptor: number;
   dev: bigint;
   ino: bigint;
+  resolvedPath: string;
   sidecars: Array<{ path: string; file: BigIntStats | null }>;
 }
 
@@ -586,6 +587,23 @@ function sidecarIdentity(file: BigIntStats | null): string | null {
   return file === null ? null : `${file.dev}:${file.ino}:${file.birthtimeNs}`;
 }
 
+function walHeader(path: string): string | null {
+  // The 32-byte WAL header carries the salts that change whenever the log is
+  // reset. Copying a different WAL over the same inode changes them.
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const buffer = Buffer.alloc(32);
+    const read = readSync(fd, buffer, 0, 32, 0);
+    return read === 32 ? buffer.toString("hex") : null;
+  } catch (error) {
+    if (missingPath(error)) return null;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 export function openDbHandle(): DbHandle {
   return retryRoomOpen(() => {
     const path = prepareRoomPath();
@@ -594,8 +612,8 @@ export function openDbHandle(): DbHandle {
     const descriptor = openSync(path, "a+");
     try {
       const file = fstatSync(descriptor, { bigint: true });
-      const { db, sidecars } = openRoomDatabase(path, file);
-      return { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
+      const { db, sidecars, resolvedPath } = openRoomDatabase(path, file);
+      return { db, descriptor, dev: file.dev, ino: file.ino, resolvedPath, sidecars };
     } catch (error) {
       closeSync(descriptor);
       throw error;
@@ -650,7 +668,17 @@ export function dbHandleHasMovedWithWal(handle: DbHandle): boolean {
   // moved as a unit can still be cleaned through those descriptors. An
   // unlinked DB or old sidecars still at the live names are unsafe to write.
   return fstatSync(handle.descriptor, { bigint: true }).nlink > 0n &&
-    handle.sidecars.every(({ path, file }) => file !== null && !sameFile(file, databaseFileStat(path)));
+    (dbHandleRoomIsIntact(handle) ||
+      handle.sidecars.every(({ path, file }) => file !== null && !sameFile(file, databaseFileStat(path))));
+}
+
+// The original room is untouched at the path SQLite resolved when it opened:
+// the database and both sidecars are still the files this handle recorded.
+// This is the state after a directory symlink is switched to another room, where
+// the old room's WAL is not shared with any replacement.
+function dbHandleRoomIsIntact(handle: DbHandle): boolean {
+  return sameFile(handle, databaseFileStat(handle.resolvedPath)) &&
+    handle.sidecars.every(({ path, file }) => file !== null && sameFile(file, databaseFileStat(path)));
 }
 
 /**
@@ -1022,7 +1050,7 @@ function openRoomDatabase(
   path: string,
   file: BigIntStats,
   initialize = migrateDb,
-): Pick<DbHandle, "db" | "sidecars"> {
+): Pick<DbHandle, "db" | "sidecars" | "resolvedPath"> {
   // SQLite uses the resolved filename for its sidecars. Use the same paths
   // for the snapshot, cleanup and lock, including when CLI uses the target
   // directly and MCP reaches it through a symlink.
@@ -1050,18 +1078,19 @@ function openRoomDatabase(
         state_inode TEXT NOT NULL,
         db_inode TEXT NOT NULL,
         wal_file TEXT,
-        shm_file TEXT
+        shm_file TEXT,
+        wal_header TEXT
       );
     `);
     const columns = state.prepare("PRAGMA table_info(room_file)").all();
-    for (const column of ["wal_file", "shm_file"]) {
+    for (const column of ["wal_file", "shm_file", "wal_header"]) {
       if (!columns.some(({ name }) => name === column)) {
         state.exec(`ALTER TABLE room_file ADD COLUMN ${column} TEXT`);
       }
     }
     const stateInode = `${stateFile.dev}:${stateFile.ino}`;
     const dbInode = `${file.dev}:${file.ino}`;
-    const recorded = state.prepare("SELECT state_inode, db_inode, wal_file, shm_file FROM room_file WHERE id = 1").get();
+    const recorded = state.prepare("SELECT state_inode, db_inode, wal_file, shm_file, wal_header FROM room_file WHERE id = 1").get();
     // A copied state file has no authority over this room's WAL. When
     // replacing a database, discard only sidecars recorded for the old file.
     const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
@@ -1069,6 +1098,18 @@ function openRoomDatabase(
     for (const [index, sidecar] of sidecarPaths.entries()) {
       const current = assertCurrent();
       const existing = sidecarIdentity(databaseFileStat(sidecar));
+      if (
+        replaced && index === 0 && existing !== null && existing === previousSidecars[0] &&
+        recorded?.wal_header && walHeader(sidecar) !== recorded.wal_header
+      ) {
+        // Same WAL inode but different log contents: it was overwritten after
+        // we recorded it, so it may hold a restored database's committed
+        // frames. Refuse rather than guess and discard them.
+        throw new Error(
+          `${sidecar} changed since squad recorded it and may belong to the restored database; ` +
+            `stop all squad processes and remove ${sidecar} and ${sidecarPaths[1]} (or the restored database) before reopening`,
+        );
+      }
       if (current.size !== 0n && !(replaced && existing !== null && existing === previousSidecars[index])) {
         continue;
       }
@@ -1085,16 +1126,17 @@ function openRoomDatabase(
     const sidecars = sidecarPaths.map((path) => ({ path, file: databaseFileStat(path) }));
     assertCurrent();
     const [wal, shm] = sidecars.map(({ file }) => sidecarIdentity(file));
+    const header = sidecars[0].file === null ? null : walHeader(sidecars[0].path);
     if (
       recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode ||
-      recorded.wal_file !== wal || recorded.shm_file !== shm
+      recorded.wal_file !== wal || recorded.shm_file !== shm || recorded.wal_header !== header
     ) {
       state.prepare(
-        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, wal_file, shm_file) VALUES (1, ?, ?, ?, ?)",
-      ).run(stateInode, dbInode, wal, shm);
+        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, wal_file, shm_file, wal_header) VALUES (1, ?, ?, ?, ?, ?)",
+      ).run(stateInode, dbInode, wal, shm, header);
     }
     state.exec("COMMIT");
-    return { db, sidecars };
+    return { db, sidecars, resolvedPath };
   } catch (error) {
     if (db !== undefined) closeConnection(db);
     assertCurrent();

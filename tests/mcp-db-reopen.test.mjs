@@ -598,3 +598,84 @@ test("long-polling squad_check reopens replaced database mid-wait and delivers C
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("restoring a snapshot over existing WAL and SHM files does not discard its committed frames", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-restore-existing-sidecars-"));
+  const room = join(base, ".squad");
+  const backup = join(base, "backup");
+  const backupFile = join(backup, "squad.db");
+  const stagedFile = join(base, "snapshot.db");
+  const dbFile = join(room, "squad.db");
+  const files = ["", "-wal", "-shm"];
+  let session;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "old" });
+    await callTool(session.client, "squad_send", { body: "original" });
+    // Abrupt stop: the destination keeps its WAL and SHM on disk.
+    process.kill(session.transport.pid, "SIGKILL");
+    await session.client.close().catch(() => {});
+    session = undefined;
+    assert.ok(existsSync(`${dbFile}-wal`) && existsSync(`${dbFile}-shm`));
+
+    runCli(backup, ["send", "checkpointed-backup"], { SQUAD_PERSONA: "backup" });
+    const writer = new DatabaseSync(backupFile);
+    try {
+      writer.exec("PRAGMA wal_autocheckpoint = 0");
+      writer.prepare("UPDATE messages SET body = ? WHERE kind = 'chat'").run("committed-in-wal");
+      for (const suffix of files) cpSync(`${backupFile}${suffix}`, `${stagedFile}${suffix}`);
+    } finally {
+      writer.close();
+    }
+    renameSync(stagedFile, dbFile);
+    // Copy into the existing sidecars so their inode and birth time survive.
+    for (const suffix of files.slice(1)) {
+      fs.writeFileSync(`${dbFile}${suffix}`, fs.readFileSync(`${stagedFile}${suffix}`));
+    }
+    assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
+
+    // Ownership is ambiguous: either keep the frames or refuse before touching them.
+    const result = spawnSync(process.execPath, [entry, "send", "after"], {
+      env: cliEnv(room, { SQUAD_PERSONA: "cli" }),
+      encoding: "utf8",
+    });
+    if (result.status === 0) {
+      assert.deepEqual(readChatMessages(dbFile), [
+        { sender: "backup", body: "committed-in-wal" },
+        { sender: "cli", body: "after" },
+      ]);
+    } else {
+      assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
+    }
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("switching a room symlink retires the MCP holder in the old room", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-symlink-switch-"));
+  const roomA = join(base, "room-a");
+  const roomB = join(base, "room-b");
+  const link = join(base, "room");
+  let session;
+  try {
+    runCli(roomA, ["send", "seed-a"], { SQUAD_PERSONA: "seed" });
+    runCli(roomB, ["send", "seed-b"], { SQUAD_PERSONA: "seed" });
+    symlinkSync(roomA, link);
+    session = await connectMcp(link, { SQUAD_PERSONA: "mcp-a" });
+    const pid = session.transport.pid;
+    await callTool(session.client, "squad_send", { body: "in-a" });
+    assert.match(runCli(roomA, ["who"]), new RegExp(`pid ${pid}\\b`));
+
+    symlinkSync(roomB, `${link}.next`);
+    renameSync(`${link}.next`, link);
+    await callTool(session.client, "squad_send", { body: "in-b" });
+
+    assert.deepEqual(readChatMessages(join(roomB, "squad.db")).map((m) => m.body), ["seed-b", "in-b"]);
+    assert.doesNotMatch(runCli(roomA, ["who"]), new RegExp(`pid ${pid}\\b`));
+    assert.match(runCli(roomB, ["who"]), new RegExp(`pid ${pid}\\b`));
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
