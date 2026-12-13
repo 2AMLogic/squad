@@ -370,6 +370,31 @@ function bulkyRoom(count = 600) {
 
 const freedLine = /disk: [\d.]+ [KM]B before, [\d.]+ [KM]B after \(squad\.db \+ -wal\): [\d.]+ [KM]B freed/;
 
+test("the prune summary reports measured disk changes even when another connection changes the size", () => {
+  const db = freshRoom();
+  const base = new Squad(db, "alice").prune({ olderThanMs: 3 * DAY });
+  db.close();
+
+  for (const [overrides, afterKB, expected] of [
+    [{ dry_run: true, messages: 1 }, 276, "grew by 20 KB (dry run)"],
+    [{}, 276, "grew by 20 KB (nothing deleted)"],
+    [{ messages: 1 }, 276, "grew by 20 KB"],
+    [{ dry_run: true }, 240, "shrank by 16 KB (dry run)"],
+    [{}, 240, "shrank by 16 KB (nothing deleted)"],
+    [{ messages: 1, vacuum_deferred: "room busy" }, 276, "grew by 20 KB; vacuum deferred: room busy"],
+  ]) {
+    const report = {
+      ...base,
+      ...overrides,
+      bytes_before: 256 * 1024,
+      bytes_after: afterKB * 1024,
+      bytes_freed: (256 - afterKB) * 1024,
+    };
+    const line = formatPruneReport(report).trimEnd().split("\n").at(-1);
+    assert.equal(line, `disk: 256 KB before, ${afterKB} KB after (squad.db + -wal): ${expected}`);
+  }
+});
+
 test("a prune that deletes rows returns their pages to the filesystem and reports the bytes", () => {
   const { db, bob } = bulkyRoom();
   const before = roomBytes(db);

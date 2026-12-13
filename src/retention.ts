@@ -357,15 +357,20 @@ function formatBytes(bytes: number): string {
   return bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${Math.round(bytes)} B`;
 }
 
-/** The report's last line: what the prune did to the room's size on disk (#419). */
+/** The room's measured size change, including any concurrent writes (#419). */
 function diskLine(r: PruneReport): string {
   const files = "(squad.db + -wal)";
-  if (r.vacuum_deferred !== null)
-    return `disk: ${formatBytes(r.bytes_before)} before, ${formatBytes(r.bytes_after)} after ${files}; vacuum deferred: ${r.vacuum_deferred}`;
-  if (r.dry_run) return `disk: ${formatBytes(r.bytes_before)} ${files}, unchanged (dry run)`;
-  if (deletedRows(r) === 0)
-    return `disk: ${formatBytes(r.bytes_before)} ${files}, unchanged (nothing deleted)`;
-  return `disk: ${formatBytes(r.bytes_before)} before, ${formatBytes(r.bytes_after)} after ${files}: ${formatBytes(r.bytes_freed)} freed`;
+  const before = formatBytes(r.bytes_before);
+  const context = r.dry_run ? " (dry run)" : deletedRows(r) === 0 ? " (nothing deleted)" : "";
+  const deferred = r.vacuum_deferred === null ? "" : `; vacuum deferred: ${r.vacuum_deferred}`;
+  if (r.bytes_before === r.bytes_after)
+    return `disk: ${before} ${files}, unchanged${context}${deferred}`;
+
+  const delta = formatBytes(Math.abs(r.bytes_freed));
+  let change = `${delta} freed`;
+  if (r.bytes_freed < 0) change = `grew by ${delta}`;
+  else if (context || deferred) change = `shrank by ${delta}`;
+  return `disk: ${before} before, ${formatBytes(r.bytes_after)} after ${files}: ${change}${context}${deferred}`;
 }
 
 /** The human-readable `squad prune` report. */

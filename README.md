@@ -875,6 +875,8 @@ for reuse. A prune that deleted something therefore follows them with a
 `VACUUM` and truncates the write-ahead log, so the space goes back to the
 filesystem, and the report (text and `--json`) ends with the room's size on
 disk: `bytes_before`, `bytes_after` and `bytes_freed` for `squad.db` + `-wal`.
+These measurements include concurrent writes. If the room grows during a
+prune, the text report shows the growth and `bytes_freed` is negative.
 Should another connection hold the room at that moment, the prune still
 succeeds and says so in `vacuum_deferred`: new rows reuse the freed pages, and
 `squad node compact` on a quiet room returns the space. A dry run, or a prune
