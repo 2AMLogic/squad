@@ -25,6 +25,8 @@ function run(repo, codexHome, args, env = {}) {
   delete clean.CLAUDE_CODE_ENTRYPOINT;
   delete clean.ANTIGRAVITY_AGENT;
   delete clean.ANTIGRAVITY_CONVERSATION_ID;
+  delete clean.OPENCODE;
+  delete clean.OPENCODE_SESSION_ID;
   delete clean.SQUAD_DIR;
   return spawnSync(process.execPath, [entry, ...args], {
     cwd: repo,
@@ -68,6 +70,19 @@ test("names the missing hook when only tools are configured", () => {
     assert.doesNotMatch(res.stderr, /no squad entry in \.mcp\.json/);
   } finally {
     cleanup(repo, codexHome);
+  }
+});
+
+test("OpenCode local sends and reads omit the Claude Code setup warning", (t) => {
+  const { repo, codexHome } = setup();
+  t.after(() => cleanup(repo, codexHome));
+  for (const marker of ["OPENCODE", "OPENCODE_SESSION_ID"]) {
+    const env = { [marker]: "1", SQUAD_PERSONA: "reader" };
+    for (const args of [["send", "hello"], ["read"], ["read", "--around", "1"]]) {
+      const res = run(repo, codexHome, args, env);
+      assert.equal(res.status, 0, res.stderr);
+      assert.doesNotMatch(res.stderr, /Claude Code in this repo|install\.sh --inbox/);
+    }
   }
 });
 

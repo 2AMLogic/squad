@@ -1284,10 +1284,11 @@ function nodeInteger(raw: string | undefined): number {
   return Number(raw);
 }
 
+const CLAUDE_CODE_MARKERS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+
 /** Env markers an agent harness exports into the shell it runs the CLI from. */
 const AGENT_HARNESS_MARKERS = [
-  "CLAUDECODE",
-  "CLAUDE_CODE_ENTRYPOINT",
+  ...CLAUDE_CODE_MARKERS,
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
   // OpenCode's shell tool exports these into every command it runs.
@@ -1388,10 +1389,10 @@ function quiet(): boolean {
   return v !== undefined && v !== "" && v !== "0";
 }
 
-/** Warn once on stderr when this agent harness cannot receive replies in this repo (#204). */
+/** Warn once on stderr when Claude Code cannot receive replies in this repo (#204). */
 function warnReplyGap(): void {
   if (quiet()) return;
-  const line = replyGapWarning(AGENT_HARNESS_MARKERS);
+  const line = replyGapWarning(CLAUDE_CODE_MARKERS);
   if (line) process.stderr.write(line);
 }
 

@@ -154,6 +154,8 @@ function cli(args, env = {}) {
     "CLAUDE_CODE_ENTRYPOINT",
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
   ])
     if (!(key in env)) delete merged[key];
   return spawnSync(process.execPath, [entry, ...args], {

@@ -44,6 +44,8 @@ const HARNESS_MARKERS = [
   "CODEX_SESSION_ID",
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
+  "OPENCODE",
+  "OPENCODE_SESSION_ID",
 ];
 const MESSAGES = [
   ["bob", "the retention window hides old messages"],
