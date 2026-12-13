@@ -1144,7 +1144,7 @@ Configure the bridge through the environment, or through `<room>/safehouse.json`
 { "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
 ```
 
-Configure both a socket and a room to enable the bridge. A partial or malformed configuration makes `squad relay` exit non-zero; a live MCP server reports outbound configuration errors once on stderr, and read paths degrade with a non-fatal warning. `SQUAD_RELAY_KINDS` selects which outbound messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, the last delivery error, and the host-transport-scoped `safehouse_events` table recording seen Matrix event IDs (`remote_event_id`) outside `ROOM_TABLES` (leaving exports and `SCHEMA_VERSION` unchanged).
+Configure both a socket and a room to enable the bridge. A partial or malformed configuration makes `squad relay` exit non-zero; a live MCP server reports outbound configuration errors once on stderr, and read paths degrade with a non-fatal warning. `SQUAD_RELAY_KINDS` selects which outbound messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, the last delivery error, and seen Matrix event IDs (`remote_event_id`) in `safehouse_events`. When a room backup contains Safehouse provenance, import restores the links for inbound messages and reapplies known redactions. Backups from before Safehouse support remain compatible.
 
 What crosses the room, per message:
 

@@ -1252,8 +1252,8 @@ test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, m
   assert.equal(result.status, "ok");
   assert.equal(result.roomId, ROOM_ID);
   assert.equal(result.pulled, 6, "every entry the daemon handed over, in scope or not");
-  assert.equal(result.inserted, 3);
-  assert.equal(result.deduped, 0);
+  assert.equal(result.inserted, 2);
+  assert.equal(result.deduped, 1);
   assert.equal(result.ignored, 3);
   assert.deepEqual(
     daemon.requests.map((r) => [r.op, r.id]),
@@ -1296,6 +1296,9 @@ test("a redaction removes the imported copy and a deferred room's copy before it
     mailboxEntry({ event_id: "$a1", envelope: { body: "A doomed" } }),
     mailboxEntry({ room_id: other, event_id: "$b1", envelope: { body: "B doomed" } }),
     mailboxEntry({ event_id: "$a_keep", envelope: { body: "A kept" } }),
+  );
+  assert.equal((await syncSafehouseInbound(a.db, configFor(daemon))).inserted, 2);
+  daemon.state.inbox.push(
     mailboxEntry({ event_id: "$redact_a", redaction: { redacts: "$a1" } }),
     mailboxEntry({ room_id: other, event_id: "$redact_b", redaction: { redacts: "$b1" } }),
   );
@@ -1315,6 +1318,80 @@ test("a redaction removes the imported copy and a deferred room's copy before it
   const replay = await syncSafehouseInbound(a.db, configFor(daemon));
   assert.equal(replay.inserted, 0);
   assert.deepEqual(a.db.prepare("SELECT body FROM messages").all().map((r) => r.body), ["A kept"]);
+});
+
+test("acknowledging a deferred redaction removes the body before an interrupted room drain", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const other = "!other:example.org";
+  const daemon = await mockSafehoused(t, { rooms: { [other]: { ok: true, room_id: other } } });
+  const aConfig = configFor(daemon);
+  const bConfig = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other });
+  const withdrawn = mailboxEntry({
+    room_id: other, event_id: "$withdrawn", envelope: { body: "withdrawn before B polled" },
+  });
+  daemon.state.inbox.push(...Array.from({ length: 99 }, (_, i) =>
+    mailboxEntry({ room_id: other, event_id: `$queued_${i}` }),
+  ), withdrawn);
+  assert.equal((await syncSafehouseInbound(a.db, aConfig)).remaining, 0);
+
+  daemon.state.inbox.push(
+    mailboxEntry({ room_id: other, event_id: "$forget", redaction: { redacts: "$withdrawn" } }),
+    withdrawn,
+  );
+  assert.equal((await syncSafehouseInbound(a.db, aConfig)).status, "ok");
+  assert.equal(daemon.state.inbox.length, 0);
+  const base = join(process.env.XDG_STATE_HOME, "squad", "safehouse");
+  const inbox = new DatabaseSync(join(base, readdirSync(base)[0], "pending.db"), { readOnly: true });
+  try {
+    assert.equal(inbox.prepare("SELECT entry FROM pending WHERE event_id = '$withdrawn'").get(), undefined);
+  } finally {
+    inbox.close();
+  }
+
+  const controller = new AbortController();
+  const partial = await syncSafehouseInbound(b.db, bConfig, {
+    signal: controller.signal,
+    onInserted: () => controller.abort(),
+  });
+  assert.equal(partial.status, "failed", "the reader stopped after the first local commit");
+  assert.equal(partial.inserted, 99);
+  assert.equal(b.db.prepare("SELECT 1 FROM messages WHERE body = ?").get(withdrawn.envelope.body), undefined);
+
+  daemon.state.inbox.push(withdrawn);
+  const replay = await syncSafehouseInbound(b.db, bConfig);
+  assert.equal(replay.status, "ok");
+  assert.equal(replay.deduped, 1);
+  assert.equal(b.db.prepare("SELECT 1 FROM messages WHERE body = ?").get(withdrawn.envelope.body), undefined);
+});
+
+test("opening a legacy inbox removes bodies whose deferred redactions were already acknowledged", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const other = "!other:example.org";
+  const daemon = await mockSafehoused(t, { rooms: { [other]: { ok: true, room_id: other } } });
+  const oldMessage = mailboxEntry({ room_id: other, event_id: "$legacy" });
+  daemon.state.inbox.push(oldMessage);
+  assert.equal((await syncSafehouseInbound(a.db, configFor(daemon))).status, "ok");
+  const base = join(process.env.XDG_STATE_HOME, "squad", "safehouse");
+  const inbox = new DatabaseSync(join(base, readdirSync(base)[0], "pending.db"));
+  try {
+    const notice = mailboxEntry({
+      room_id: other, event_id: "$legacy_redaction", redaction: { redacts: oldMessage.event_id },
+    });
+    inbox.exec("DROP INDEX IF EXISTS pending_redaction_target");
+    inbox.prepare("INSERT INTO pending (room_id, event_id, entry) VALUES (?, ?, ?)")
+      .run(other, notice.event_id, JSON.stringify(notice));
+  } finally {
+    inbox.close();
+  }
+
+  daemon.state.inbox.push(oldMessage);
+  const drained = await syncSafehouseInbound(b.db, configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other }));
+  assert.equal(drained.status, "ok");
+  assert.equal(drained.inserted, 0);
+  assert.equal(drained.deduped, 1);
+  assert.equal(b.db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
 });
 
 test("interleaved push lines during check are skipped and multi-page check drains over one connection", async (t) => {
@@ -1705,6 +1782,41 @@ test("clear and import detach a reused message id while retaining the Matrix rep
   assert.match(daemon.sends()[0].body, /imported message/);
 });
 
+test("restoring a room export preserves inbound provenance for relay and later deletion", async (t) => {
+  const { db, root } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const inbound = mailboxEntry({ event_id: "$backed_up" });
+  daemon.state.inbox.push(inbound);
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+  const squad = new Squad(db, "claude");
+  const snapshot = join(root, "backup.db");
+  await squad.exportRoom(snapshot);
+  const legacyPath = join(root, "legacy-backup.db");
+  await squad.exportRoom(legacyPath);
+  const legacySnapshot = new DatabaseSync(legacyPath);
+  try {
+    legacySnapshot.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");
+  } finally {
+    legacySnapshot.close();
+  }
+
+  squad.clear();
+  squad.importRoom(snapshot);
+  assert.equal(relayStatus(db, config.target).lag, 0);
+  assert.equal((await relayOnce(db, config)).shipped, 0);
+  assert.equal(daemon.sends().length, 0);
+
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$forget_backup", redaction: { redacts: inbound.event_id } }));
+  assert.equal((await syncSafehouseInbound(db, config)).status, "ok");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+  squad.clear();
+  squad.importRoom(legacyPath);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0, "an older snapshot cannot resurrect a known redaction");
+  daemon.state.inbox.push(inbound);
+  assert.equal((await syncSafehouseInbound(db, config)).deduped, 1);
+});
+
 test("pruned inbound messages stay deduplicated if replayed, and alias changes never re-relay inbound rows", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
@@ -1775,4 +1887,17 @@ test("opening an existing room database that predates safehouse_events adds the 
   assert.ok(cols.includes("remote_event_id"));
   const indexes = reopened.prepare("PRAGMA index_list(safehouse_events)").all().map((i) => i.name);
   assert.ok(indexes.includes("safehouse_events_remote_event_id"));
+});
+
+test("opening a room with older Safehouse metadata adds the redaction flag without dropping replay records", (t) => {
+  const { db } = room(t);
+  db.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");
+  db.prepare(
+    "INSERT INTO safehouse_events (room_id, remote_event_id, direction, target, recorded_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(ROOM_ID, "$existing", "inbound", "safehouse:test", new Date().toISOString());
+  db.close();
+
+  const reopened = openDb();
+  t.after(() => reopened.close());
+  assert.equal(reopened.prepare("SELECT redacted FROM safehouse_events WHERE remote_event_id = ?").get("$existing").redacted, 0);
 });

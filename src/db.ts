@@ -21,10 +21,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
  *
- * A SCHEMA table deliberately kept *out* of ROOM_TABLES (relay_cursors, #112)
- * is invisible to clear()/exportRoom()/importRoom() and therefore does not
- * move this number: bumping it for such a table would reject every previously
- * produced export for no compatibility gain.
+ * Side tables outside ROOM_TABLES can evolve independently. For example,
+ * import leaves relay_cursors local and reads Safehouse provenance by name
+ * when present in a backup. Older exports still have a compatible room schema.
  *
  * 10 -> 11 (#144): the cross-room routing tables message_routes and
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
@@ -447,10 +446,9 @@ CREATE TABLE IF NOT EXISTS relay_source (
 -- 'inbound' for one pulled from the daemon's check RPC. (room_id,
 -- remote_event_id) is the primary key and remote_event_id is indexed, which
 -- is the dedup record: an envelope is inserted at most once and an outbound
--- echo is never re-inserted. Host-transport state like relay_cursors and
--- relay_source: outside ROOM_TABLES, so clear/export/import leave it alone
--- and SCHEMA_VERSION does not move. Rows outlive pruned messages so a
--- redelivered event never resurrects deleted history.
+-- echo is never re-inserted. Outside ROOM_TABLES: rows outlive clear and
+-- prune so a redelivered event never resurrects deleted history. A backup
+-- can also establish the Safehouse provenance of imported messages.
 CREATE TABLE IF NOT EXISTS safehouse_events (
   room_id TEXT NOT NULL,
   remote_event_id TEXT NOT NULL,
@@ -458,6 +456,7 @@ CREATE TABLE IF NOT EXISTS safehouse_events (
   direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
   target TEXT NOT NULL,
   recorded_at TEXT NOT NULL,
+  redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
   PRIMARY KEY (room_id, remote_event_id)
 );
 CREATE INDEX IF NOT EXISTS safehouse_events_remote_event_id ON safehouse_events (remote_event_id);
@@ -941,6 +940,21 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
 }
 
+function ensureSafehouseRedactionColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(safehouse_events)");
+  if (columns.all().some(c => c.name === "redacted")) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!columns.all().some(c => c.name === "redacted")) {
+      db.exec("ALTER TABLE safehouse_events ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1))");
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 /**
  * `wake_handles.runtime` gained 'opencode' (#233) and 'antigravity' (#398).
  * SQLite cannot ALTER a CHECK and CREATE TABLE IF NOT EXISTS leaves an
@@ -1023,6 +1037,7 @@ function migrateDb(db: DatabaseSync): void {
   ensureMessagesOccurrencesColumn(db);
   ensureMessagesSessionIdColumn(db);
   ensureRelayErrorColumns(db);
+  ensureSafehouseRedactionColumn(db);
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
   db.exec(SEARCH_SCHEMA);

@@ -2135,8 +2135,9 @@ export class Squad {
    *  - this room is not empty (any ROOM_TABLES row already present) --
    *    import is not a merge; run `squad clear` first
    *
-   * On success, every row in every ROOM_TABLES table is copied verbatim
-   * (ids included); SQLite's own AUTOINCREMENT bookkeeping picks up from the
+   * On success, every row in every ROOM_TABLES table is copied with its id.
+   * Safehouse provenance in the export is restored and known Matrix
+   * redactions are reapplied. SQLite's AUTOINCREMENT bookkeeping picks up from the
    * imported max id per table, so a post-import `squad send` etc. can never
    * collide with an imported row's id.
    *
@@ -2199,6 +2200,10 @@ export class Squad {
           this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }
+        if (srcTables.has("safehouse_events")) {
+          this.restoreSafehouseProvenance();
+          counts.messages = Number(this.db.prepare("SELECT COUNT(*) AS n FROM main.messages").get()!.n);
+        }
         this.db.exec("COMMIT");
       } catch (err) {
         this.db.exec("ROLLBACK");
@@ -2208,6 +2213,30 @@ export class Squad {
     } finally {
       this.db.exec("DETACH DATABASE import_src");
     }
+  }
+
+  private restoreSafehouseProvenance(): void {
+    const columns = this.db.prepare("PRAGMA import_src.table_info(safehouse_events)").all();
+    const redacted = columns.some(c => c.name === "redacted") ? "event.redacted" : "0";
+    // The backup must name the corresponding message. A matching integer id
+    // in the destination's existing transport records is insufficient.
+    this.db.exec(`
+      INSERT INTO main.safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at, redacted)
+      SELECT event.room_id, event.remote_event_id, message.id, 'inbound', event.target, event.recorded_at, ${redacted}
+      FROM import_src.safehouse_events AS event
+      LEFT JOIN import_src.messages AS message ON message.id = event.message_id
+      WHERE event.direction = 'inbound' AND (message.id IS NOT NULL OR ${redacted} = 1)
+      ON CONFLICT (room_id, remote_event_id) DO UPDATE SET
+        message_id = excluded.message_id,
+        direction = excluded.direction,
+        target = excluded.target,
+        redacted = max(safehouse_events.redacted, excluded.redacted)
+      WHERE safehouse_events.direction = 'inbound' OR excluded.message_id IS NOT NULL;
+      DELETE FROM main.messages WHERE id IN (
+        SELECT message_id FROM main.safehouse_events
+        WHERE direction = 'inbound' AND redacted = 1 AND message_id IS NOT NULL
+      );
+    `);
   }
 
   /** Open a divergence round; see `diverge.divergeOpen`. */

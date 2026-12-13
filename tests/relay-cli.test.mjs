@@ -536,7 +536,8 @@ async function mockSafehoused(t) {
           const remaining = state.inbox.length - messages.length;
           if (!req.peek && !state.retainInbox) state.inbox.splice(0, messages.length);
           const respond = () => reply({ ok: true, advanced: !req.peek, messages, more_available: remaining > 0, remaining });
-          if (state.checkDelay) setTimeout(respond, state.checkDelay);
+          if (state.onCheck) state.onCheck(respond);
+          else if (state.checkDelay) setTimeout(respond, state.checkDelay);
           else respond();
           continue;
         }
@@ -812,6 +813,25 @@ test("a live MCP server relays squad_send to safehouse, and a missing daemon doe
 });
 
 // --- Phase 3 (#433): inbound sync across MCP and CLI read paths -------------
+
+test("overlapping MCP joins on one connection report each requested persona", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const call = await mcpClient(t, freshRoom(t), safehouseEnv(daemon.socketPath));
+  let answerFirst;
+  daemon.state.onCheck = (respond) => {
+    answerFirst = respond;
+    delete daemon.state.onCheck;
+  };
+  const first = call("squad_join", { persona: "claude-1" });
+  await waitFor(() => answerFirst, "the first join's mailbox check");
+  const second = call("squad_join", { persona: "claude-2" });
+  await waitFor(() => daemon.requests.filter(r => r.op === "members").length === 2, "the second join's room lookup");
+  answerFirst();
+
+  const replies = await Promise.all([first, second]);
+  assert.ok(replies.every(reply => !reply.isError), JSON.stringify(replies));
+  assert.deepEqual(replies.map(reply => JSON.parse(reply.content[0].text).persona), ["claude-1", "claude-2"]);
+});
 
 test("live MCP squad_join and squad_check pull inbound safehouse envelopes, suppress echoes, and degrade when daemon is down", async (t) => {
   const daemon = await mockSafehoused(t);

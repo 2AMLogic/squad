@@ -411,6 +411,7 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ persona: requested, model, handoff_limit }) => {
+      const sync = await opportunisticSafehouseSync(db);
       const notes: string[] = [];
       if (requested && requested !== squad.persona) {
         const outcome = squad.requestPersona(requested, pinned ?? null);
@@ -426,7 +427,6 @@ export async function runMcpServer(): Promise<void> {
         "Explicit persona: identity_id is null. Use the returned persona as SQUAD_PERSONA " +
         "for CLI calls and reconnects; any previous automatic token still identifies the old name.",
       );
-      const sync = await opportunisticSafehouseSync(db);
       if (sync.warning) notes.push(sync.warning);
       const joined = squad.join(30, handoff_limit ?? DEFAULT_JOIN_HANDOFFS);
       if (joined.identity_collision) notes.push(joined.identity_collision.note);

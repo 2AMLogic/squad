@@ -1470,7 +1470,7 @@ type ParsedInboundEntry =
 
 /** Why a `check` entry is skipped without touching `safehouse_events`. */
 type IgnoredReason = "unsupported";
-type DeferredEntry = { kind: "defer"; roomId: string; eventId: string };
+type DeferredEntry = { kind: "defer"; roomId: string; eventId: string; redacts?: string };
 
 export interface SafehouseSyncOptions {
   signal?: AbortSignal;
@@ -1567,7 +1567,7 @@ function readInboundEntry(
         : null;
     const target = typeof redacts === "string" ? redacts.trim() : "";
     if (!target || target.length > 255 || hasControlCharacter(target)) return "unsupported";
-    if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId };
+    if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId, redacts: target };
     return { kind: "redact", eventId, redacts: target };
   }
   const envelope =
@@ -1610,6 +1610,7 @@ function ingestInboundPage(
   seen: StatementSync,
   insertMessage: StatementSync,
   insertEvent: StatementSync,
+  markRedacted: StatementSync,
   redactEvent: StatementSync,
   batch: ParsedInboundEntry[],
   roomId: string,
@@ -1629,12 +1630,16 @@ function ingestInboundPage(
   }
   try {
     const ts = new Date().toISOString();
+    // Apply controls first so a page containing both a body and its redaction
+    // never inserts that body. Unknown targets still need a replay marker.
     for (const item of batch) {
       if (item.kind === "redact") {
-        // Idempotent on replay. The event row stays, so the original never comes back.
+        markRedacted.run(roomId, item.redacts, target, ts);
         redactEvent.run(roomId, item.redacts);
-        continue;
       }
+    }
+    for (const item of batch) {
+      if (item.kind === "redact") continue;
       if (seen.get(roomId, item.eventId)) {
         deduped += 1;
         continue;
@@ -1686,6 +1691,12 @@ export async function syncSafehouseInbound(
       "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
         "VALUES (?, ?, ?, ?, ?, ?)",
     );
+    const markRedacted = db.prepare(
+      `INSERT INTO safehouse_events (room_id, remote_event_id, direction, target, recorded_at, redacted)
+       VALUES (?, ?, 'inbound', ?, ?, 1)
+       ON CONFLICT (room_id, remote_event_id) DO UPDATE SET redacted = 1
+       WHERE safehouse_events.direction = 'inbound'`,
+    );
     const redactEvent = db.prepare(
       "DELETE FROM messages WHERE id IN (SELECT message_id FROM safehouse_events " +
         "WHERE room_id = ? AND remote_event_id = ? AND direction = 'inbound' AND message_id IS NOT NULL)",
@@ -1710,7 +1721,7 @@ export async function syncSafehouseInbound(
         }
         const blocked = queueDeferred(inbox, deferred);
         const { insertedIds, deduped } = ingestInboundPage(
-          db, seen, insertMessage, insertEvent, redactEvent, batch, session.roomId, config.target,
+          db, seen, insertMessage, insertEvent, markRedacted, redactEvent, batch, session.roomId, config.target,
         );
         result.inserted += insertedIds.length;
         result.deduped += deduped;
