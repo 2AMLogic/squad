@@ -1043,13 +1043,13 @@ squad send --reply 7 "LGTM, one nit on line 40"
 
 ### Relaying room chat to an observability host (opt-in)
 
-A room normally never leaves the machine it lives on. Squad can also **relay room messages to any OTLP/HTTP logs endpoint** — SigNoz, or any other OpenTelemetry collector — so a room's conversation can be watched from a dashboard elsewhere. Relaying is **off by default**, and it is one-way: nothing on the dashboard side can write back into the room.
+A room normally never leaves the machine it lives on. Squad can also **relay room messages to any OTLP/HTTP logs endpoint** — SigNoz, or any other OpenTelemetry collector — so a room's conversation can be watched from a dashboard elsewhere. Relaying is **off by default**, and it is one-way: nothing on the dashboard side can write back into the room. The same relay can also target a local [safehouse](https://github.com/rjwalters/safehouse) daemon, which posts the room into an encrypted Matrix room; that is the next section.
 
 > **Enabling relay sends message bodies off this machine.** Every relayed message is shipped verbatim (plus sender, kind, room, repo path and host name) to the endpoint you configure. Only enable it for rooms whose chat you are comfortable storing on that host, and use `SQUAD_RELAY_KINDS` to narrow what leaves.
 
 | Variable | Meaning |
 |---|---|
-| `SQUAD_RELAY_ENDPOINT` | OTLP/HTTP logs endpoint, e.g. `https://ingest.us.signoz.cloud:443/v1/logs` or `http://localhost:4318/v1/logs`. Unset means relay is off. |
+| `SQUAD_RELAY_ENDPOINT` | OTLP/HTTP logs endpoint, e.g. `https://ingest.us.signoz.cloud:443/v1/logs` or `http://localhost:4318/v1/logs`. Unset means there is no OTLP target. |
 | `SQUAD_RELAY_HEADERS` | Auth headers, `name=value,name=value` (the `OTEL_EXPORTER_OTLP_HEADERS` convention), e.g. `signoz-ingestion-key=<key>`. Read from the environment on each pass and never written to `squad.db`, an export, or `.mcp.json` by the installer. |
 | `SQUAD_RELAY_ROOM_NAME` | The `squad.room` attribute on every record. Defaults to the name of the directory holding the room (the repo directory for `<repo>/.squad`), so all worktrees of a repo share one name. |
 | `SQUAD_RELAY_KINDS` | Comma-separated message kinds to relay, e.g. `chat` to skip system notices. Default: every kind. |
@@ -1080,6 +1080,60 @@ ORDER BY time DESC
 LIMIT 1 BY attributes_number['squad.message_id']
 LIMIT 500
 ```
+
+### Relaying room messages to a safehouse room (opt-in)
+
+The second kind of relay target is the sibling [safehouse](https://github.com/rjwalters/safehouse) daemon. When a room names a local `safehoused` socket, the relay ships each message to that daemon over its Unix socket as one `envelope-v1` `send` request, and the daemon posts it into the end-to-end-encrypted Matrix room it owns. Squad still holds no key and speaks no Matrix: the daemon is the only thing with credentials, and reaching it is gated by its socket's file permissions. Like the OTLP relay this is **off unless configured** and **one-way** — pulling remote replies back into the room, offloading attachments and reading pruned history are later steps.
+
+> **Enabling it sends message bodies off this machine.** They leave encrypted, but they leave: only configure it for rooms whose history you are comfortable storing on the homeserver safehouse is set up with, and use `SQUAD_RELAY_KINDS` to narrow what goes.
+
+Configure the target through the environment, or through `<room>/safehouse.json` (the room's `.squad` directory, next to `squad.db`). Each key resolves from the environment first, then from the file:
+
+| Key | Environment variable | Meaning |
+|---|---|---|
+| `socket` | `SQUAD_RELAY_SAFEHOUSE_SOCKET` | Path of the daemon's Unix socket, e.g. `/run/user/1000/safehoused.sock`. Must be absolute. |
+| `room` | `SQUAD_RELAY_SAFEHOUSE_ROOM` | The Matrix room to relay into: an id, a name or an alias, whichever way safehoused resolves it. |
+| `persona` | `SQUAD_RELAY_SAFEHOUSE_PERSONA` | The persona squad says `hello` as (default `squad`). safehoused accepts only the personas in its `personas` allowlist, which it reads once at boot. |
+
+```json
+{ "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
+```
+
+Configure both a socket and a room to enable the target. A partial or malformed configuration makes `squad relay` exit non-zero. A live MCP server reports the configuration error once on stderr. `SQUAD_RELAY_KINDS` selects which messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, and the last delivery error.
+
+What reaches the room, per message:
+
+| squad message | envelope `type` |
+|---|---|
+| `chat` | `chat` |
+| `handoff` | `handoff` |
+| `system` — goal and review transitions, claims, Science Card and node events, and the rest | `digest`: narration nobody is expected to answer |
+
+Every message is addressed to everyone (`to: "*"`): a low-priority broadcast that wakes no agent. safehoused stamps `from` with the hello persona for all of them, so the body leads with the squad sender, and ends with the message's idempotency key as a paragraph of its own:
+
+```
+claude: landed the fix, running the suite
+
+[squad.message_id=my-repo@d84f5f7f-b307-45a2-be33-60bde37afb2b/42]
+```
+
+The first eligible message gives the source database a persistent identity. Its prefix comes from `SQUAD_RELAY_ROOM_NAME` or the repository directory name, and its UUID distinguishes databases with the same name. Moving the database or changing the label preserves the identity. Readers can deduplicate on the full source identity and message number.
+
+The broadcast has one consequence worth knowing before pointing a room at a shared daemon: safehoused files each relayed message into the mailbox of every *other* persona in its `personas` allowlist, so agents on that host which read a safehouse mailbox will see the room's traffic. Give squad a daemon of its own, or leave a shared one out of its target, if that is not wanted.
+
+Run it exactly like the OTLP relay — `squad relay --once`, `squad relay --follow`, or nothing at all when a live MCP server has the target configured. Every pass drains every configured target, each with its own cursor and lease, and `squad relay status` shows each one.
+
+**Delivery and failure.** Before contacting either destination, Squad registers both cursors so that pruning respects the slower destination from the first backfill. Excluded rows advance the cursor even while the daemon is offline. At the first eligible row of each pass, Squad connects, completes `hello`, and asks `members` to resolve the configured room. It checks that `list_rooms` reports encryption enabled for that exact room ID and addresses every send on the connection to that ID. A lookup failure, missing encryption status, or unencrypted destination stops the pass before the first body leaves Squad.
+
+Each eligible message advances the cursor only after the daemon answers `ok`. A missing socket, a refused handshake or send, or a timeout (10 s per request by default) also stops delivery.
+
+- The cursor stays before the first unacknowledged eligible message. The next pass resumes there.
+- `squad relay status` shows the reason under `last error` and the backlog as `lag`, until a pass catches up and clears it.
+- `squad prune` keeps every message above the lowest relay cursor, so an archive that is behind holds its messages on disk — the same rule as for the OTLP target, in force from the target's first pass on.
+
+A message the daemon will never take — one larger than the homeserver's event limit, for instance — stops that target until it is dealt with. That is deliberate: the alternative is dropping it from the archive. Delivery is at-least-once, so when a send reaches the room but its reply is lost the retry puts the same `squad.message_id` there twice, and a reader of the room de-duplicates on it.
+
+Because the prune gate respects this target, a room backed by safehouse can lower `SQUAD_RETENTION_DAYS` — but only once a pass has caught up, because a message pruned before it was relayed is gone for good.
 
 ## Science Cards: an end-to-end example
 

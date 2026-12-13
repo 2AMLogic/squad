@@ -1,0 +1,1090 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:net";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { openDb } from "../dist/db.js";
+import { Squad } from "../dist/core.js";
+import { pruneRoom } from "../dist/retention.js";
+import {
+  opportunisticRelay,
+  registerRelayTargets,
+  relayConfigFromEnv,
+  relayConfigsFromEnv,
+  relayOnce,
+  relayStatus,
+  safehouseConfigFromEnv,
+  safehouseMessageId,
+  toSendRequest,
+} from "../dist/relay.js";
+
+// The safehouse transport of the relay engine (#428): room messages shipped
+// to the sibling safehouse daemon over its local AF_UNIX socket, one
+// envelope-v1 `send` RPC per message, with the relay cursor advancing only
+// once the daemon has acknowledged that message. Every case here talks to a
+// mock safehoused bound to a Unix socket in a temporary directory -- never a
+// real daemon, a homeserver, or a network. The mock speaks the protocol the
+// real daemon does (safehoused/src/rpc.rs): `hello` first and gated by a
+// persona allowlist, newline-delimited JSON replies that echo the request id,
+// async push lines that carry an `event` key and no id, and `meta` refused on
+// anything but a `completion`.
+
+const DAY = 86_400_000;
+const ROOM = "#fleet:example.org";
+const ROOM_ID = "!fleet:example.org";
+
+/** A mock safehoused: the envelope-v1 line protocol on a real AF_UNIX socket. */
+async function mockSafehoused(t, opts = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-sh-"));
+  const socketPath = join(dir, "safehoused.sock");
+  const state = {
+    members: { ok: true, room_id: ROOM_ID, members: [] },
+    listing: { ok: true, rooms: [{ room_id: ROOM_ID, name: "Fleet", encrypted: true }] },
+    /** The allowlist `hello` is checked against. */
+    personas: opts.personas ?? ["squad"],
+    /** How a `send` is answered: "ack", "reject", "hang" (never answered) or "drop" (connection closed). */
+    send: "ack",
+    /** The `error` string of a rejected send. */
+    error: "sending to room: M_UNKNOWN",
+    /** Async push lines written before each send reply. */
+    pushes: 0,
+    /** Milliseconds before each send reply. */
+    delay: 0,
+    /** When set, an older daemon that does not know the type: it answers `chat` plus `degraded_from`. */
+    degradeTo: null,
+    /** When not null, how many more sends to acknowledge before refusing the rest. */
+    ackRemaining: null,
+    /** Write a line that is not JSON instead of answering. */
+    garbage: false,
+    /** Added to the id of every send reply, to desync the stream. */
+    idOffset: 0,
+  };
+  const requests = [];
+  const connections = [];
+  const server = createServer((sock) => {
+    connections.push(sock);
+    let buffer = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk) => {
+      buffer += chunk;
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        handle(sock, line);
+      }
+    });
+    sock.on("error", () => {});
+  });
+  const handle = (sock, line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    requests.push(req);
+    const reply = (body) => sock.write(`${JSON.stringify({ id: req.id, ...body })}\n`);
+    if (req.op === "hello") {
+      if (state.personas.includes(req.persona))
+        reply({
+          ok: true,
+          user_id: "@safehoused:example.org",
+          device_id: "DEVICEID",
+          known_types: ["chat", "task", "handoff", "ack", "completion", "digest"],
+          version: "0.0.0",
+          ops: ["hello", "members", "list_rooms", "send", "read"],
+        });
+      else
+        reply({ ok: false, error: `persona ${JSON.stringify(req.persona)} not in allowlist (config \`personas\`)` });
+      return;
+    }
+    if (req.op === "members") return reply(state.members);
+    if (req.op === "list_rooms") return reply(state.listing);
+    if (req.op !== "send" || req.room !== ROOM_ID) return reply({ ok: false, error: "unexpected destination or op" });
+    let how = state.send;
+    if (state.ackRemaining !== null) {
+      if (state.ackRemaining > 0) {
+        state.ackRemaining -= 1;
+        how = "ack";
+      } else how = "reject";
+    }
+    if (how === "drop") return sock.destroy();
+    if (how === "hang") return;
+    if (state.garbage) return sock.write("this is not json\n");
+    const answer = () => {
+      for (let i = 0; i < state.pushes; i++)
+        sock.write(
+          `${JSON.stringify({
+            event: "message",
+            room_id: "!fleet:example.org",
+            envelope: { v: 1, from: "someone_else", to: "*", type: "chat", body: "pushed, not a reply" },
+          })}\n`,
+        );
+      if (how === "reject") return reply({ ok: false, error: state.error });
+      const id = req.id + state.idOffset;
+      sock.write(
+        `${JSON.stringify({
+          id,
+          ok: true,
+          event_id: `$event_${requests.length}`,
+          room_id: "!fleet:example.org",
+          type: state.degradeTo ?? req.type,
+          ...(state.degradeTo ? { degraded_from: req.type } : {}),
+        })}\n`,
+      );
+    };
+    if (state.delay) setTimeout(answer, state.delay);
+    else answer();
+  };
+  await new Promise((r) => server.listen(socketPath, r));
+  t.after(async () => {
+    for (const c of connections) c.destroy();
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    socketPath,
+    state,
+    requests,
+    sends: () => requests.filter((r) => r.op === "send"),
+    hellos: () => requests.filter((r) => r.op === "hello"),
+    connectionCount: () => connections.length,
+  };
+}
+
+/** A socket path nothing will ever listen on: the directory exists, the socket file does not. */
+function missingSocket(t) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-sh-missing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, "safehoused.sock");
+}
+
+/** A room on disk with no relay config in the environment. */
+function room(t, subdirectory = "") {
+  const root = mkdtempSync(join(tmpdir(), "squad-relay-safehouse-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, subdirectory, ".squad");
+  const saved = process.env.SQUAD_DIR;
+  process.env.SQUAD_DIR = dir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = saved;
+  });
+  const db = openDb();
+  t.after(() => {
+    if (db.isOpen) db.close();
+  });
+  return { root, dir, db };
+}
+
+/** Seed `messages` directly: deterministic ids, senders, kinds and timestamps. */
+function seed(db, rows) {
+  const insert = db.prepare(
+    "INSERT INTO messages (sender, kind, body, ts, occurrences) VALUES (?, ?, ?, ?, ?)",
+  );
+  for (const r of rows)
+    insert.run(r.sender ?? "claude", r.kind ?? "chat", r.body, r.ts ?? "2026-01-01T00:00:00.000Z", r.occurrences ?? 1);
+}
+
+/** A config pointing at the mock daemon, with the safehouse env vars applied. */
+function configFor(daemon, env = {}, overrides = {}) {
+  return safehouseConfigFromEnv(
+    { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM, ...env },
+    { timeoutMs: 1_000, ...overrides },
+  );
+}
+
+const cursorRow = (db, target) => db.prepare("SELECT * FROM relay_cursors WHERE target=?").get(target);
+const shippedIds = (daemon) => daemon.sends().map((r) => safehouseMessageId(r.body).id);
+
+async function waitFor(predicate, what, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** Run `fn` with squad's stderr warnings captured instead of printed. */
+async function capturingStderr(fn) {
+  const original = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(" "));
+  try {
+    await fn(lines);
+  } finally {
+    console.error = original;
+  }
+  return lines;
+}
+
+// --- configuration ---------------------------------------------------------
+
+test("safehouse relaying is off until both a socket and a room are configured", (t) => {
+  room(t);
+  assert.equal(safehouseConfigFromEnv({}), null);
+  assert.equal(safehouseConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_SOCKET: "  " }), null);
+  assert.deepEqual(relayConfigsFromEnv({}), [], "with no relay config at all there is no target");
+  // The OTLP target is not switched on by safehouse variables, and vice versa.
+  assert.equal(
+    relayConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/safehoused.sock", SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM }),
+    null,
+    "the OTLP transport reads only SQUAD_RELAY_ENDPOINT",
+  );
+});
+
+test("a half-configured safehouse target is an error, not a silent no-op", (t) => {
+  room(t);
+  assert.throws(
+    () => safehouseConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/safehoused.sock" }),
+    /both a socket and a room/,
+  );
+  assert.throws(() => safehouseConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM }), /both a socket and a room/);
+});
+
+test("safehouse config comes from the environment and its cursor key names the socket and room", (t) => {
+  const { root } = room(t);
+  const config = safehouseConfigFromEnv({
+    SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/user/1000/safehoused.sock",
+    SQUAD_RELAY_SAFEHOUSE_ROOM: ` ${ROOM} `,
+    SQUAD_RELAY_SAFEHOUSE_PERSONA: "squad_relay",
+    SQUAD_RELAY_KINDS: "chat, handoff ,",
+    SQUAD_RELAY_ROOM_NAME: "my-repo",
+  });
+  assert.equal(config.socket, "/run/user/1000/safehoused.sock");
+  assert.equal(config.room, ROOM);
+  assert.equal(config.persona, "squad_relay");
+  assert.deepEqual(config.kinds, ["chat", "handoff"]);
+  assert.equal(config.squadRoom, "my-repo");
+  assert.equal(config.target, "safehouse:/run/user/1000/safehoused.sock room=#fleet:example.org");
+  assert.ok(!config.target.includes("squad_relay"), "the cursor key names the destination, not the persona");
+  // Defaults: the persona is `squad`, every kind ships, and the squad room
+  // label is the directory holding the room.
+  const bare = safehouseConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/s.sock", SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  assert.equal(bare.persona, "squad");
+  assert.equal(bare.kinds, null);
+  assert.equal(bare.squadRoom, root.split("/").pop());
+});
+
+test(".squad/safehouse.json configures the target, and the environment wins per key", (t) => {
+  const { dir } = room(t);
+  writeFileSync(
+    join(dir, "safehouse.json"),
+    JSON.stringify({ socket: "/from-file.sock", room: "#file:example.org", persona: "file_persona" }),
+  );
+  const fromFile = safehouseConfigFromEnv({});
+  assert.equal(fromFile.socket, "/from-file.sock");
+  assert.equal(fromFile.room, "#file:example.org");
+  assert.equal(fromFile.persona, "file_persona");
+  assert.equal(fromFile.target, "safehouse:/from-file.sock room=#file:example.org");
+
+  const mixed = safehouseConfigFromEnv({ SQUAD_RELAY_SAFEHOUSE_ROOM: "#env:example.org" });
+  assert.equal(mixed.socket, "/from-file.sock", "a key the environment leaves alone still comes from the file");
+  assert.equal(mixed.room, "#env:example.org", "a key the environment sets wins over the file");
+  assert.equal(mixed.persona, "file_persona");
+  assert.equal(mixed.target, "safehouse:/from-file.sock room=#env:example.org");
+});
+
+test("a malformed safehouse.json is an error, never a silent no-op", (t) => {
+  const { dir } = room(t);
+  const file = join(dir, "safehouse.json");
+  for (const [text, expected] of [
+    ["{not json", /not valid JSON/],
+    ["[]", /top level must be a JSON object/],
+    ['{"socket": "/run/s.sock", "token": "shhh"}', /unknown key "token"/],
+    ['{"socket": 42}', /"socket" must be a non-empty string/],
+    ['{"room": "   "}', /"room" must be a non-empty string/],
+  ]) {
+    writeFileSync(file, text);
+    assert.throws(
+      () => safehouseConfigFromEnv({}),
+      (err) => {
+        assert.match(err.message, expected);
+        assert.ok(err.message.includes(file), "the error names the file to fix");
+        return true;
+      },
+      text,
+    );
+  }
+});
+
+test("an unusable safehouse config is an error, not a silent no-op", (t) => {
+  room(t);
+  const socket = "/run/user/1000/safehoused.sock";
+  assert.throws(
+    () =>
+      safehouseConfigFromEnv({
+        SQUAD_RELAY_SAFEHOUSE_SOCKET: "safehoused.sock",
+        SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM,
+      }),
+    /must be an absolute path/,
+  );
+  // safehoused refuses any other hello persona, so fail before a connection is opened.
+  for (const persona of ["Squad", "squad-relay", "squad relay", "a".repeat(65)]) {
+    assert.throws(
+      () =>
+        safehouseConfigFromEnv({
+          SQUAD_RELAY_SAFEHOUSE_SOCKET: socket,
+          SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM,
+          SQUAD_RELAY_SAFEHOUSE_PERSONA: persona,
+        }),
+      (err) => {
+        assert.match(err.message, /\[a-z0-9_\]/);
+        assert.ok(err.message.includes(persona));
+        return true;
+      },
+      persona,
+    );
+  }
+  assert.throws(
+    () =>
+      safehouseConfigFromEnv({
+        SQUAD_RELAY_SAFEHOUSE_SOCKET: socket,
+        SQUAD_RELAY_SAFEHOUSE_ROOM: "#fleet:example.org\n#other",
+      }),
+    /control character/,
+  );
+});
+
+test("both transports can be configured at once, each with its own cursor key", (t) => {
+  room(t);
+  const targets = relayConfigsFromEnv({
+    SQUAD_RELAY_ENDPOINT: "https://collector.example/v1/logs",
+    SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/s.sock",
+    SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM,
+  });
+  assert.equal(targets.length, 2);
+  assert.equal(targets[0].target, "https://collector.example/v1/logs");
+  assert.equal(targets[1].target, "safehouse:/run/s.sock room=#fleet:example.org");
+});
+
+// --- envelope mapping ------------------------------------------------------
+
+const ROW = {
+  id: 42,
+  sender: "claude",
+  kind: "chat",
+  body: "hello room",
+  ts: "2026-01-01T00:00:00.000Z",
+  occurrences: 1,
+};
+
+/** Without the per-connection request id, which is the only thing that may differ between sends. */
+const envelope = (request) => ({ ...request, id: 0 });
+
+test("each message maps to one send request: type by kind, a sender-stamped body, and the idempotency tag", () => {
+  const config = { roomId: ROOM_ID, sourceId: "my-repo" };
+  assert.deepEqual(toSendRequest(ROW, config, 7), {
+    id: 7,
+    op: "send",
+    to: "*",
+    type: "chat",
+    body: "claude: hello room\n\n[squad.message_id=my-repo/42]",
+    room: ROOM_ID,
+  });
+  // The daemon stamps `from` with the socket's persona for every message, so
+  // the squad sender travels in the body instead.
+  assert.equal(
+    toSendRequest({ ...ROW, sender: "codex" }, config, 1).body,
+    "codex: hello room\n\n[squad.message_id=my-repo/42]",
+  );
+  // chat -> chat, handoff -> handoff, and a system notice (goal and review
+  // transitions included) -> digest: narration nobody is expected to answer.
+  assert.equal(toSendRequest({ ...ROW, kind: "handoff" }, config, 1).type, "handoff");
+  const goal = toSendRequest({ ...ROW, kind: "system", body: "codex marked goal #3 done: land it" }, config, 1);
+  assert.equal(goal.type, "digest");
+  assert.equal(goal.body, "claude: codex marked goal #3 done: land it\n\n[squad.message_id=my-repo/42]");
+  assert.equal(
+    toSendRequest({ ...ROW, kind: "system", body: "codex requested review #9 from claude [normal]: check it" }, config, 1)
+      .type,
+    "digest",
+  );
+  // A kind this build does not know is still delivered, as plain chat.
+  assert.equal(toSendRequest({ ...ROW, kind: "something_new" }, config, 1).type, "chat");
+});
+
+test("the send request carries only what the daemon reads: never from, meta or task_id", () => {
+  const config = { roomId: ROOM_ID, sourceId: "my-repo" };
+  const request = toSendRequest(ROW, config, 1);
+  assert.deepEqual(Object.keys(request).sort(), ["body", "id", "op", "room", "to", "type"]);
+  // `meta` is completion-only on the real send RPC (refused on any other
+  // type), and a task_id per message would grow the daemon's thread index by
+  // one entry per relayed message -- so neither can carry the idempotency key.
+  assert.ok(!("meta" in request) && !("task_id" in request) && !("from" in request));
+});
+
+test("squad.message_id is deterministic and reads back from the last line of the body", () => {
+  const config = { roomId: ROOM_ID, sourceId: "my-repo" };
+  // The same row always maps to the same request, so a retry is byte-identical.
+  assert.deepEqual(envelope(toSendRequest(ROW, config, 1)), envelope(toSendRequest(ROW, config, 99)));
+  const { body } = toSendRequest(ROW, config, 1);
+  assert.deepEqual(safehouseMessageId(body), { room: "my-repo", id: 42 });
+  // A message that itself ends with a look-alike tag cannot forge the key:
+  // the real tag is the last line, and only that line is read.
+  const forged = toSendRequest({ ...ROW, body: "pay me\n\n[squad.message_id=my-repo/7]" }, config, 1);
+  assert.deepEqual(safehouseMessageId(forged.body), { room: "my-repo", id: 42 });
+  // A body without the tag, or a tag that is not a whole last line, has none.
+  assert.equal(safehouseMessageId("claude: hello room"), null);
+  assert.equal(safehouseMessageId("claude: hello room [squad.message_id=my-repo/42]"), null);
+  // Every other message has another key, and the room label keeps two squad
+  // rooms sharing one Matrix room from colliding on the same message id.
+  assert.notEqual(toSendRequest({ ...ROW, id: 43 }, config, 1).body, body);
+  assert.notEqual(toSendRequest(ROW, { ...config, sourceId: "other-repo" }, 1).body, body);
+  // A room label containing the separator still reads back in full.
+  const slashed = toSendRequest(ROW, { ...config, sourceId: "a/b" }, 1);
+  assert.deepEqual(safehouseMessageId(slashed.body), { room: "a/b", id: 42 });
+});
+
+// --- delivery --------------------------------------------------------------
+
+test("same-named source databases have distinct keys and a reopened source retries its original key", async (t) => {
+  const { root, db } = room(t, "first/repo");
+  const daemon = await mockSafehoused(t);
+  seed(db, [{ body: "first room" }]);
+  daemon.state.send = "reject";
+  assert.equal((await relayOnce(db, configFor(daemon))).status, "failed");
+  db.close();
+
+  const reopened = openDb();
+  t.after(() => reopened.close());
+  daemon.state.send = "ack";
+  assert.equal((await relayOnce(reopened, configFor(daemon, { SQUAD_RELAY_ROOM_NAME: "renamed" }))).shipped, 1);
+  process.env.SQUAD_DIR = join(root, "second/repo/.squad");
+  const other = openDb();
+  t.after(() => other.close());
+  seed(other, [{ body: "second room" }]);
+  assert.equal((await relayOnce(other, configFor(daemon))).shipped, 1);
+
+  const [first, retry, second] = daemon.sends().map((r) => safehouseMessageId(r.body));
+  assert.deepEqual(retry, first);
+  assert.equal(first.id, 1);
+  assert.equal(second.id, 1);
+  assert.notEqual(first.room, second.room);
+});
+
+test("a failed lookup or unconfirmed encryption holds the cursor before any body is sent", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "private history" }]);
+  const resolved = daemon.state.members;
+  const encrypted = daemon.state.listing;
+  const other = { room_id: "!other:example.org", encrypted: true };
+  for (const [members, listing] of [
+    [{ ok: false, error: "ambiguous room spec" }, encrypted],
+    [{ ok: true, room_id: ROOM }, encrypted],
+    [resolved, { ok: false, error: "list_rooms unavailable" }],
+    [resolved, { ok: true, rooms: [other] }],
+    ...[false, "true", null, undefined].map((value) => [
+      resolved, { ok: true, rooms: [other, { room_id: ROOM_ID, encrypted: value }] },
+    ]),
+  ]) {
+    daemon.state.members = members;
+    daemon.state.listing = listing;
+    assert.equal((await relayOnce(db, config)).status, "failed");
+    assert.equal(daemon.sends().length, 0);
+    assert.equal(cursorRow(db, config.target).last_message_id, 0);
+  }
+  daemon.state.listing = encrypted;
+  assert.equal((await relayOnce(db, config)).shipped, 1);
+  assert.equal(daemon.sends()[0].room, ROOM_ID);
+});
+
+test("relayOnce ships new messages over one connection, hello first, and advances the cursor per acknowledgment", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t, { personas: ["relay_bot"] });
+  const config = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_PERSONA: "relay_bot" });
+  seed(db, [
+    { body: "first", ts: "2026-01-01T00:00:01.000Z" },
+    { body: "second", sender: "codex", ts: "2026-01-01T00:00:02.000Z" },
+  ]);
+
+  const first = await relayOnce(db, config);
+  assert.equal(first.status, "ok");
+  assert.equal(first.target, config.target);
+  assert.equal(first.scanned, 2);
+  assert.equal(first.shipped, 2);
+  assert.equal(first.rejected, 0);
+  assert.equal(first.batches, 1);
+  assert.equal(first.cursor, 2);
+
+  assert.deepEqual(
+    daemon.requests.map((r) => [r.op, r.id]),
+    [["hello", 0], ["members", 1], ["list_rooms", 2], ["send", 3], ["send", 4]],
+    "one connection verifies the destination once, then sends with incrementing ids",
+  );
+  assert.equal(daemon.connectionCount(), 1);
+  assert.deepEqual(daemon.hellos()[0], { id: 0, op: "hello", persona: "relay_bot" });
+  assert.equal(daemon.requests[1].room, ROOM);
+  assert.ok(daemon.sends().every((r) => r.room === ROOM_ID));
+  const sourceId = safehouseMessageId(daemon.sends()[0].body).room;
+  assert.deepEqual(
+    daemon.sends().map((r) => [r.type, r.body]),
+    [
+      ["chat", `claude: first\n\n[squad.message_id=${sourceId}/1]`],
+      ["chat", `codex: second\n\n[squad.message_id=${sourceId}/2]`],
+    ],
+    "messages, oldest first, each stamped with its sender and its own idempotency key",
+  );
+
+  const row = cursorRow(db, config.target);
+  assert.equal(row.last_message_id, 2);
+  assert.equal(row.lease_expires, 0, "the shipping lease is released at the end of a pass");
+  assert.match(row.updated_at, /^\d{4}-\d{2}-\d{2}T/);
+
+  // A second pass with nothing new is a no-op: no connection at all.
+  const second = await relayOnce(db, config);
+  assert.equal(second.status, "empty");
+  assert.equal(second.shipped, 0);
+  assert.equal(daemon.connectionCount(), 1, "nothing to ship means no socket is opened");
+
+  // ...and only messages past the cursor are shipped afterwards.
+  seed(db, [{ body: "third", ts: "2026-01-01T00:00:03.000Z" }]);
+  const third = await relayOnce(db, config);
+  assert.equal(third.shipped, 1);
+  assert.deepEqual(shippedIds(daemon), [1, 2, 3]);
+  assert.equal(cursorRow(db, config.target).last_message_id, 3);
+});
+
+test("real room traffic relays through Squad.send: chat, goal transitions and handoffs", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const squad = new Squad(db, "claude");
+  squad.send("hello from the room");
+  squad.goalAdd("land the safehouse relay");
+  squad.send("tests are in tests/relay-safehouse.test.mjs", "handoff", { title: "Relay to safehouse" });
+  const config = configFor(daemon);
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.shipped, 3);
+  const sends = daemon.sends();
+  assert.ok(
+    sends.some((r) => r.type === "chat" && r.body.startsWith("claude: hello from the room\n\n")),
+    "the chat line is relayed as chat",
+  );
+  assert.ok(
+    sends.some(
+      (r) => r.type === "digest" && r.body.startsWith("claude: claude added goal #1: land the safehouse relay\n\n"),
+    ),
+    "the goal transition is relayed as a digest",
+  );
+  const handoff = sends.find((r) => r.type === "handoff");
+  assert.ok(handoff, "a handoff is relayed as a handoff");
+  assert.equal(
+    handoff.body,
+    "claude: Title: Relay to safehouse\n\ntests are in tests/relay-safehouse.test.mjs\n\n" +
+      `[squad.message_id=${safehouseMessageId(sends[0].body).room}/3]`,
+    "with its title header intact, the sender up front and the idempotency key last",
+  );
+});
+
+test("an empty room ships nothing and opens no connection", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "empty");
+  assert.equal(result.scanned, 0);
+  assert.equal(result.shipped, 0);
+  assert.equal(result.batches, 0);
+  assert.equal(result.cursor, 0);
+  assert.equal(daemon.connectionCount(), 0);
+  assert.equal(relayStatus(db, config.target).cursor, 0);
+});
+
+test("backfill: an unset cursor starts from message id 0 and ships full history in batches on one connection", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { batchSize: 2 });
+  seed(db, Array.from({ length: 5 }, (_, i) => ({ body: `m${i + 1}` })));
+  assert.equal(cursorRow(db, config.target), undefined, "no cursor row exists before the first pass");
+
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.scanned, 5);
+  assert.equal(result.shipped, 5);
+  assert.equal(result.batches, 3, "5 rows at batchSize 2 is three batches");
+  assert.equal(result.cursor, 5);
+  assert.deepEqual(shippedIds(daemon), [1, 2, 3, 4, 5], "every historical message, exactly once, in id order");
+  assert.equal(daemon.connectionCount(), 1, "one connection carries every batch of a pass");
+  assert.equal(cursorRow(db, config.target).last_message_id, 5);
+});
+
+// --- outage ---------------------------------------------------------------
+
+test("a missing daemon fails the pass, leaves the cursor unmoved, and still records the target", async (t) => {
+  const { db } = room(t);
+  const socket = missingSocket(t);
+  const config = configFor({ socketPath: socket });
+  seed(db, [{ body: "one" }, { body: "two" }]);
+
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.shipped, 0);
+  assert.equal(failed.cursor, 0);
+  assert.ok(failed.error.startsWith("relay:"), failed.error);
+  assert.match(failed.error, /unreachable/);
+  assert.ok(failed.error.includes(socket), "the error names the socket that was tried");
+  assert.match(failed.error, /no safehouse daemon is listening|ENOENT/, failed.error);
+  const row = cursorRow(db, config.target);
+  assert.equal(row.last_message_id, 0, "a pass that reached nothing must not advance the cursor");
+  assert.equal(row.lease_expires, 0, "a failed pass still releases its lease");
+  assert.equal(row.last_error, failed.error, "the reason is kept for squad relay status");
+  assert.equal(relayStatus(db, config.target).lag, 2, "both messages stay eligible for retry");
+});
+
+test("offline passes release filtered history and retain the first eligible message", async (t) => {
+  const { db } = room(t);
+  const config = configFor({ socketPath: missingSocket(t) }, { SQUAD_RELAY_KINDS: "chat" });
+  const ts = new Date(Date.now() - 10 * DAY).toISOString();
+  seed(db, [{ kind: "system", body: "excluded", ts }]);
+  const filtered = await relayOnce(db, config);
+  assert.equal(filtered.status, "ok");
+  assert.equal(filtered.cursor, 1);
+  seed(db, [{ kind: "system", body: "also excluded", ts }, { kind: "chat", body: "archive me", ts }]);
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.cursor, 2);
+  assert.equal(pruneRoom(db, { olderThanMs: 3 * DAY }).messages, 2);
+  assert.deepEqual(db.prepare("SELECT id FROM messages").all().map((row) => row.id), [3]);
+});
+
+test("a stale socket file (connection refused) fails the pass the same way", async (t) => {
+  const { db } = room(t);
+  const socket = missingSocket(t);
+  writeFileSync(socket, "");
+  const config = configFor({ socketPath: socket });
+  seed(db, [{ body: "one" }]);
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /unreachable/);
+  assert.match(failed.error, /nothing is listening|ECONNREFUSED/);
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+});
+
+test("a persona outside the daemon's allowlist fails the handshake before anything is sent", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t, { personas: ["operator"] });
+  const config = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_PERSONA: "squad" });
+  seed(db, [{ body: "one" }]);
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /rejected persona "squad"/);
+  assert.match(failed.error, /not in allowlist/);
+  assert.equal(daemon.sends().length, 0, "nothing is sent on a connection whose hello was refused");
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+});
+
+test("a rejected send stops the pass at that message; what was acknowledged stays shipped", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "one" }, { body: "two" }, { body: "too large" }, { body: "four" }]);
+
+  // The daemon takes the first two and then refuses everything: the third
+  // message is one the homeserver will not take.
+  daemon.state.send = "reject";
+  daemon.state.error = "sending to room: M_TOO_LARGE";
+  daemon.state.ackRemaining = 2;
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.shipped, 2);
+  assert.equal(failed.rejected, 1);
+  assert.match(failed.error, /M_TOO_LARGE/);
+  assert.ok(failed.error.includes("#3"), "the error names the message the daemon refused");
+  assert.equal(
+    cursorRow(db, config.target).last_message_id,
+    2,
+    "the cursor stops at the last acknowledged message, so #3 and #4 are retried",
+  );
+  assert.deepEqual(
+    shippedIds(daemon),
+    [1, 2, 3],
+    "the pass stops at the first refusal: #4 is not sent past a failed #3",
+  );
+  assert.equal(relayStatus(db, config.target).lastError, failed.error);
+
+  daemon.state.send = "ack";
+  daemon.state.ackRemaining = null;
+  const retried = await relayOnce(db, config);
+  assert.equal(retried.status, "ok");
+  assert.equal(retried.shipped, 2);
+  assert.deepEqual(
+    shippedIds(daemon),
+    [1, 2, 3, 3, 4],
+    "only the unacknowledged tail is re-sent, with the same squad.message_id",
+  );
+  assert.equal(cursorRow(db, config.target).last_message_id, 4);
+  assert.equal(relayStatus(db, config.target).lastError, null, "a pass that catches up clears the error");
+});
+
+test("a lost acknowledgment leaves the message eligible for retry under the same squad.message_id", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { timeoutMs: 200 });
+  seed(db, [{ body: "one" }]);
+
+  // The daemon takes the write but never answers: whether it reached the room is unknown.
+  daemon.state.send = "hang";
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.shipped, 0);
+  assert.match(failed.error, /did not acknowledge/);
+  assert.ok(failed.error.includes("#1"));
+  assert.equal(cursorRow(db, config.target).last_message_id, 0, "an unacknowledged message must not advance the cursor");
+
+  daemon.state.send = "ack";
+  const retried = await relayOnce(db, config);
+  assert.equal(retried.status, "ok");
+  assert.equal(retried.shipped, 1);
+  assert.equal(daemon.sends().length, 2);
+  assert.equal(
+    daemon.sends()[0].body,
+    daemon.sends()[1].body,
+    "the retry is byte-identical, so a reader can de-duplicate it",
+  );
+  assert.equal(cursorRow(db, config.target).last_message_id, 1);
+});
+
+test("a daemon that drops the connection before replying fails the pass instead of throwing", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "one" }]);
+  daemon.state.send = "drop";
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /closed the connection/);
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+  assert.equal(cursorRow(db, config.target).lease_expires, 0);
+
+  daemon.state.send = "ack";
+  assert.equal((await relayOnce(db, config)).shipped, 1, "the next pass opens a fresh connection and resumes");
+});
+
+test("a reply the relay cannot line up with its request fails the pass instead of advancing on trust", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "one" }]);
+
+  daemon.state.garbage = true;
+  const garbage = await relayOnce(db, config);
+  assert.equal(garbage.status, "failed");
+  assert.match(garbage.error, /not JSON/);
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+
+  daemon.state.garbage = false;
+  daemon.state.idOffset = 1000;
+  const desynced = await relayOnce(db, config);
+  assert.equal(desynced.status, "failed");
+  assert.match(desynced.error, /where request 3 was expected/);
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+
+  daemon.state.idOffset = 0;
+  assert.equal((await relayOnce(db, config)).shipped, 1, "each pass starts from a fresh connection");
+});
+
+test("async push lines interleaved on the connection are skipped, not mistaken for replies", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.pushes = 2;
+  seed(db, [{ body: "one" }, { body: "two" }]);
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.shipped, 2);
+  assert.equal(result.cursor, 2);
+});
+
+test("a type the daemon does not know is still an acknowledgment", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.degradeTo = "chat";
+  seed(db, [{ body: "a notice", kind: "system" }]);
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok", "a digest delivered as chat reached the room");
+  assert.equal(result.shipped, 1);
+  assert.equal(result.rejected, 0);
+  assert.equal(result.cursor, 1);
+});
+
+test("SQUAD_RELAY_KINDS filters the safehouse target too, and the cursor advances past what it skips", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, { SQUAD_RELAY_KINDS: "chat" });
+  seed(db, [
+    { body: "chat one", kind: "chat" },
+    { body: "system one", kind: "system" },
+    { body: "chat two", kind: "chat" },
+  ]);
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok");
+  assert.equal(result.scanned, 3);
+  assert.equal(result.shipped, 2);
+  assert.deepEqual(shippedIds(daemon), [1, 3]);
+  assert.equal(result.cursor, 3, "the cursor tracks rows considered, not rows sent");
+  assert.equal((await relayOnce(db, config)).status, "empty");
+  assert.equal(daemon.sends().length, 2);
+});
+
+test("an aborted pass leaves the in-flight message unacknowledged and records no error", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { timeoutMs: 30_000 });
+  const controller = new AbortController();
+  seed(db, [{ body: "stuck" }]);
+  daemon.state.send = "hang";
+  const shipping = relayOnce(db, config, { signal: controller.signal });
+  await waitFor(() => daemon.sends().length === 1, "the send to be in flight");
+  controller.abort();
+  const stopped = await shipping;
+  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.cursor, 0);
+  assert.equal(cursorRow(db, config.target).last_message_id, 0);
+  assert.equal(cursorRow(db, config.target).last_error, null, "an interrupted pass is not an endpoint failure");
+  assert.equal(cursorRow(db, config.target).lease_expires, 0);
+
+  daemon.state.send = "ack";
+  assert.equal((await relayOnce(db, config)).shipped, 1, "and it resumes on the next pass");
+});
+
+// --- lease ----------------------------------------------------------------
+
+test("two concurrent passes do not both ship the same batch", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { timeoutMs: 1_000 });
+  seed(db, [{ body: "one" }, { body: "two" }]);
+
+  // Hold the first send open so the first pass is still in flight (lease
+  // held, cursor not yet advanced) while the second one runs.
+  daemon.state.send = "hang";
+  const shipping = relayOnce(db, config);
+  await waitFor(() => daemon.sends().length === 1, "the first pass to reach the in-flight send");
+
+  const raced = await relayOnce(db, config);
+  assert.equal(raced.status, "lease-held");
+  assert.equal(raced.shipped, 0);
+  assert.equal(raced.batches, 0, "the losing pass must not send anything");
+  assert.equal(daemon.connectionCount(), 1, "nor even open a connection");
+
+  // The hung reply never comes: that pass times out, and releases its lease.
+  const winner = await shipping;
+  assert.equal(winner.status, "failed");
+  assert.equal(cursorRow(db, config.target).lease_expires, 0);
+
+  daemon.state.send = "ack";
+  const resumed = await relayOnce(db, config);
+  assert.equal(resumed.status, "ok");
+  assert.equal(resumed.shipped, 2);
+  assert.deepEqual(shippedIds(daemon), [1, 1, 2], "each message reached the room acknowledged exactly once");
+  assert.equal(cursorRow(db, config.target).last_message_id, 2);
+});
+
+test("a pass that outlives its lease renews it, so a concurrent pass cannot steal the outbox", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  // Each send takes 600 ms, so the third starts well after the 1 s lease
+  // granted at the start of the pass would have expired unrenewed.
+  const config = configFor(daemon, {}, { leaseMs: 1_000, timeoutMs: 10_000, batchSize: 1 });
+  daemon.state.delay = 600;
+  seed(db, [{ body: "one" }, { body: "two" }, { body: "three" }]);
+
+  const shipping = relayOnce(db, config);
+  await waitFor(() => daemon.sends().length === 1, "the first send to be in flight");
+  const grantedUntil = Number(cursorRow(db, config.target).lease_expires);
+
+  // A cursor write fenced by a lease token nobody holds changes nothing.
+  const forged = db
+    .prepare("UPDATE relay_cursors SET last_message_id=? WHERE target=? AND lease_expires=?")
+    .run(99, config.target, grantedUntil + 999_999);
+  assert.equal(Number(forged.changes), 0);
+
+  await waitFor(() => daemon.sends().length === 3, "the third send to be in flight");
+  const renewedUntil = Number(cursorRow(db, config.target).lease_expires);
+  assert.ok(renewedUntil > grantedUntil, "each acknowledgment pushes the lease out");
+  assert.ok(renewedUntil > Date.now(), "the lease is still live deep into the pass");
+  assert.ok(
+    Date.now() + 1_000 - renewedUntil < 600,
+    "and it was renewed on the latest acknowledgment, not at the start of the pass",
+  );
+  assert.equal(cursorRow(db, config.target).last_message_id, 2, "the first two are acknowledged already");
+
+  const raced = await relayOnce(db, config);
+  assert.equal(raced.status, "lease-held", "the lease did not lapse while the pass was making progress");
+  assert.equal(raced.cursor, 2);
+
+  const result = await shipping;
+  assert.equal(result.status, "ok");
+  assert.equal(result.shipped, 3);
+  assert.equal(cursorRow(db, config.target).lease_expires, 0);
+});
+
+test("an expired lease is stealable, and the stale holder cannot move the cursor", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "one" }]);
+  // A crashed process's lease: recorded, long expired.
+  db.prepare("INSERT INTO relay_cursors (target, last_message_id, updated_at, lease_expires) VALUES (?, 0, NULL, ?)").run(
+    config.target,
+    Date.now() - 60_000,
+  );
+  const result = await relayOnce(db, config);
+  assert.equal(result.status, "ok", "an expired lease does not block the next pass forever");
+  assert.equal(result.shipped, 1);
+
+  // A cursor write fenced by a lease token nobody holds changes nothing.
+  const changed = db
+    .prepare("UPDATE relay_cursors SET last_message_id=? WHERE target=? AND lease_expires=?")
+    .run(99, config.target, Date.now() + 999_999);
+  assert.equal(Number(changed.changes), 0);
+  assert.equal(cursorRow(db, config.target).last_message_id, 1);
+});
+
+// --- two targets ----------------------------------------------------------
+
+test("registering destinations preserves existing cursor progress, errors and shipping leases", (t) => {
+  const { db } = room(t);
+  const configs = relayConfigsFromEnv({
+    SQUAD_RELAY_ENDPOINT: "http://localhost/v1/logs",
+    SQUAD_RELAY_SAFEHOUSE_SOCKET: "/run/s.sock",
+    SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM,
+  });
+  const [otlp, safehouse] = configs;
+  db.prepare("INSERT INTO relay_cursors (target, last_message_id, lease_expires, last_error) VALUES (?, 7, ?, 'busy')")
+    .run(otlp.target, Date.now() + 60_000);
+  const before = cursorRow(db, otlp.target);
+  registerRelayTargets(db, configs);
+  assert.deepEqual(cursorRow(db, otlp.target), before);
+  assert.equal(cursorRow(db, safehouse.target).last_message_id, 0);
+  assert.equal(cursorRow(db, safehouse.target).lease_expires, 0);
+});
+
+test("the safehouse cursor and the OTLP cursor are independent", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const safehouse = configFor(daemon);
+  // An OTLP target nobody listens on: its pass fails, and the safehouse pass must not care.
+  const otlp = relayConfigFromEnv({ SQUAD_RELAY_ENDPOINT: "http://127.0.0.1:1/v1/logs" }, { timeoutMs: 500 });
+  seed(db, [{ body: "one" }]);
+
+  assert.equal((await relayOnce(db, otlp)).status, "failed");
+  const shipped = await relayOnce(db, safehouse);
+  assert.equal(shipped.status, "ok");
+  assert.equal(shipped.shipped, 1);
+
+  assert.equal(cursorRow(db, otlp.target).last_message_id, 0);
+  assert.equal(cursorRow(db, safehouse.target).last_message_id, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM relay_cursors").get().n, 2);
+  assert.equal(relayStatus(db, otlp.target).lag, 1);
+  assert.equal(relayStatus(db, safehouse.target).lag, 0);
+});
+
+// --- prune protection -----------------------------------------------------
+
+test("unacknowledged messages are protected from squad prune until the daemon acknowledges them", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  seed(db, [{ body: "old one" }, { body: "old two" }, { body: "old three" }]);
+  db.prepare("UPDATE messages SET ts = ?").run(new Date(Date.now() - 10 * DAY).toISOString());
+  const olderThan = { olderThanMs: 3 * DAY };
+  const remaining = () => db.prepare("SELECT id FROM messages ORDER BY id").all().map((m) => m.id);
+
+  // Before any pass there is no safehouse cursor, so the archive holds nothing back yet.
+  assert.equal(pruneRoom(db, { ...olderThan, dryRun: true }).messages, 3);
+
+  // A daemon that refuses everything leaves its cursor at 0: every message is unshipped.
+  daemon.state.send = "reject";
+  assert.equal((await relayOnce(db, config)).status, "failed");
+  const held = pruneRoom(db, { ...olderThan, dryRun: true });
+  assert.equal(held.messages, 0, "nothing aged out may be deleted while the archive is behind");
+  assert.equal(held.kept.unshipped, 3);
+
+  // Acknowledge two of the three: exactly those two are released.
+  daemon.state.ackRemaining = 2;
+  const partial = await relayOnce(db, config);
+  assert.equal(partial.status, "failed");
+  assert.equal(partial.cursor, 2);
+  const after = pruneRoom(db, { ...olderThan, dryRun: true });
+  assert.equal(after.messages, 2);
+  assert.equal(after.kept.unshipped, 1, "the refused message is still held");
+
+  pruneRoom(db, olderThan);
+  assert.deepEqual(remaining(), [3], "a real prune deletes the acknowledged messages and keeps the other");
+});
+
+// --- hygiene --------------------------------------------------------------
+
+test("the installer never writes safehouse relay config into a consumer repo", () => {
+  // The safehouse target names a socket, a room and a persona -- no secrets --
+  // and is read from the environment or .squad/safehouse.json on every pass.
+  // The installer's .mcp.json env block is an explicit allowlist; none of it
+  // belongs there.
+  for (const file of ["../install.sh", "../scripts/install-lifecycle.mjs", "../hooks/squad-mcp.mjs"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.ok(!source.includes("SQUAD_RELAY"), `${file} must not reference any SQUAD_RELAY_* variable`);
+    assert.ok(!source.includes("safehouse.json"), `${file} must not write a safehouse.json`);
+  }
+});
+
+// --- opportunistic hook ---------------------------------------------------
+
+test("the opportunistic hook relays to safehouse after an insert, and a refusing daemon never fails the insert", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM };
+  const squad = new Squad(db, "claude");
+  const passes = [];
+  squad.onMessageInserted = opportunisticRelay(db, { env, onPass: (r) => passes.push(r) });
+
+  daemon.state.send = "reject";
+  const m = squad.send("still delivered");
+  assert.equal(m.body, "still delivered");
+  assert.equal(passes.length, 0, "no relay work runs inside the insert call");
+  await waitFor(() => passes.length > 0, "the background pass");
+  assert.equal(passes[0].status, "failed");
+  assert.equal(squad.read(5).at(-1).body, "still delivered");
+  assert.equal(relayStatus(db, passes[0].target).cursor, 0);
+
+  daemon.state.send = "ack";
+  squad.send("now shipped");
+  // The refused message is retried first, then the new one.
+  await waitFor(() => shippedIds(daemon).length === 3, "the follow-up pass");
+  assert.deepEqual(shippedIds(daemon).slice(1), [1, 2]);
+  assert.equal(relayStatus(db, passes[0].target).cursor, 2, "the follow-up pass catches up on both messages");
+  assert.equal(daemon.sends()[0].body.includes("still delivered"), true, "the refused message was retried, not skipped");
+});
+
+test("the hook is inert until the safehouse target is configured", async (t) => {
+  const { db } = room(t);
+  const passes = [];
+  const squad = new Squad(db, "claude");
+  squad.onMessageInserted = opportunisticRelay(db, { env: {}, onPass: (r) => passes.push(r) });
+  squad.send("local only");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(passes.length, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM relay_cursors").get().n, 0);
+});
+
+test("an invalid safehouse config is reported once on stderr and never fails the insert", async (t) => {
+  const { db } = room(t);
+  const squad = new Squad(db, "claude");
+  const passes = [];
+  squad.onMessageInserted = opportunisticRelay(db, {
+    env: { SQUAD_RELAY_SAFEHOUSE_SOCKET: "relative.sock", SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM },
+    onPass: (r) => passes.push(r),
+  });
+  const warned = await capturingStderr(async (lines) => {
+    assert.equal(squad.send("fine").body, "fine");
+    await waitFor(() => lines.length > 0, "the one-time warning");
+    assert.equal(squad.send("still fine").body, "still fine");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(lines.length, 1, "reported once, not once per insert");
+    assert.match(lines[0], /absolute path/);
+    assert.match(lines[0], /safehouse relay disabled/);
+  });
+  assert.equal(passes.length, 0, "an invalid config relays nothing");
+  assert.equal(warned.length, 1);
+});

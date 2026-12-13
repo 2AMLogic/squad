@@ -49,11 +49,14 @@ import {
 } from "./search.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import {
-  relayConfigFromEnv,
+  isSafehouseConfig,
+  relayConfigsFromEnv,
+  registerRelayTargets,
   relayKnownTargets,
   relayOnce,
   relayStatus,
   type RelayResult,
+  type RelayTargetConfig,
   type RelayTargetStatus,
 } from "./relay.js";
 
@@ -571,12 +574,13 @@ Human CLI usage:
                                SQUAD_REENTRY_STOP=1 or a .squad/reentry-stop
                                marker; it announces in the room when it stops
   squad relay [--once]        Ship room messages past the relay cursor to
-                               SQUAD_RELAY_ENDPOINT (OTLP logs) and exit; on a
-                               newly-enabled room this backfills full history
+                               SQUAD_RELAY_ENDPOINT (OTLP logs) and/or the local
+                               safehouse daemon, and exit; on a newly-enabled
+                               room this backfills full history
   squad relay --follow [--interval <seconds>]
                                Keep shipping new messages (poll every 5s by
                                default) until Ctrl-C / SIGTERM
-  squad relay status          Configured target, cursor lag, and last error
+  squad relay status          Configured target(s), cursor lag, and last error
                                (or "not configured")
   squad waker [--once]        Opt-in: wake personas with no live session that
                                have directed @mentions/review requests, by
@@ -651,13 +655,21 @@ Environment:
   SQUAD_CODEX_BIN      The codex binary 'squad codex-reentry' supervises
                   (default 'codex')
   SQUAD_RELAY_ENDPOINT   OTLP/HTTP logs endpoint to relay room messages to,
-                  e.g. https://collector.example/v1/logs. Unset = relay off.
-                  Enabling it sends message bodies off this machine
+                  e.g. https://collector.example/v1/logs. Unset = no OTLP
+                  target. Enabling it sends message bodies off this machine
   SQUAD_RELAY_HEADERS    Auth headers for it, 'name=value,name=value' (e.g.
                   signoz-ingestion-key=...); never written to the room db
   SQUAD_RELAY_ROOM_NAME  squad.room attribute (default: the repo directory name)
   SQUAD_RELAY_KINDS      Comma-separated message kinds to relay, e.g. 'chat'
-                  (default: every kind)
+                  (default: every kind; applies to every relay target)
+  SQUAD_RELAY_SAFEHOUSE_SOCKET  Path of the local safehouse daemon's Unix
+                  socket, e.g. /run/user/1000/safehoused.sock. Together with
+                  the room below this adds a safehouse relay target that sends
+                  message bodies into that daemon's encrypted Matrix room.
+                  The same three keys can go in .squad/safehouse.json instead
+  SQUAD_RELAY_SAFEHOUSE_ROOM  Matrix room to relay to (id, name or alias)
+  SQUAD_RELAY_SAFEHOUSE_PERSONA  Persona announced to safehoused (default
+                  'squad'); the daemon's personas allowlist must name it
 `;
 
 /** The thread annotation a routed message (#144) carries in CLI output. */
@@ -882,18 +894,40 @@ function formatRelayStatus(st: RelayTargetStatus): string[] {
   ];
 }
 
-/** `squad relay [--once|--follow|status]` (#113). */
+/** What turns relaying on, for the two places that have to say it is off. */
+const RELAY_ENABLE_HINT =
+  "set SQUAD_RELAY_ENDPOINT, or SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM, to enable";
+
+/**
+ * The `squad relay status` block for one configured target: what it is, then
+ * where its cursor is. A lone target prints as it always has; when both
+ * transports are configured each block opens with its transport, because
+ * they share the `room` label for different things (a dashboard attribute
+ * here, the Matrix room there).
+ */
+function formatRelayTarget(db: DatabaseSync, config: RelayTargetConfig, grouped: boolean): string[] {
+  const lines: string[] = [];
+  if (grouped) lines.push(`  transport:  ${isSafehouseConfig(config) ? "safehouse" : "otlp"}`);
+  if (isSafehouseConfig(config))
+    lines.push(`  socket:     ${config.socket}`, `  room:       ${config.room}`, `  persona:    ${config.persona}`);
+  else lines.push(`  room:       ${config.room}`);
+  lines.push(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
+  lines.push(...formatRelayStatus(relayStatus(db, config.target, config.kinds)));
+  return lines;
+}
+
+/** `squad relay [--once|--follow|status]` (#113), once per configured target. */
 async function runRelay(command: RelayCommand): Promise<void> {
   if (command.mode === "help") {
     console.log(RELAY_USAGE);
     return;
   }
-  const config = relayConfigFromEnv();
+  const configs = relayConfigsFromEnv();
   const db = openDb();
   try {
     if (command.mode === "status") {
-      if (!config) {
-        console.log("relay: not configured (set SQUAD_RELAY_ENDPOINT to enable; see 'squad help')");
+      if (!configs.length) {
+        console.log(`relay: not configured (${RELAY_ENABLE_HINT}; see 'squad help')`);
         const known = relayKnownTargets(db);
         if (known.length) {
           console.log("previously relayed targets in this room:");
@@ -902,42 +936,49 @@ async function runRelay(command: RelayCommand): Promise<void> {
         return;
       }
       console.log("relay: configured");
-      console.log(`  room:       ${config.room}`);
-      console.log(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
-      for (const line of formatRelayStatus(relayStatus(db, config.target, config.kinds))) console.log(line);
+      for (const config of configs)
+        for (const line of formatRelayTarget(db, config, configs.length > 1)) console.log(line);
       return;
     }
-    if (!config) throw new Error("relay: not configured -- set SQUAD_RELAY_ENDPOINT (see 'squad help')");
+    if (!configs.length) throw new Error(`relay: not configured -- ${RELAY_ENABLE_HINT} (see 'squad help')`);
+    registerRelayTargets(db, configs);
     if (command.mode === "once") {
-      const result = await relayOnce(db, config);
-      console.log(formatRelayResult(result));
-      if (result.status === "failed") process.exitCode = 1;
+      for (const config of configs) {
+        const result = await relayOnce(db, config);
+        console.log(formatRelayResult(result));
+        if (result.status === "failed") process.exitCode = 1;
+      }
       return;
     }
     // --follow: pass, sleep, repeat until SIGINT/SIGTERM. The signal aborts
-    // both the sleep and any in-flight POST; the cursor only ever advances
-    // past batches the collector accepted, so stopping mid-backfill is safe
-    // to resume with another `squad relay`.
+    // both the sleep and any in-flight request; the cursor only ever advances
+    // past batches the target acknowledged, so stopping mid-backfill is safe
+    // to resume with another `squad relay`. One target at a time, each with
+    // its own cursor, lease and error history.
     const controller = new AbortController();
     const stop = () => controller.abort();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
-    console.log(`relay: following ${config.target} every ${command.intervalMs / 1000}s (Ctrl-C to stop)`);
-    let lastError: string | undefined;
-    let cursor = 0;
+    const seconds = command.intervalMs / 1000;
+    for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
+    const lastErrors = new Map<string, string | undefined>();
+    const cursors = new Map<string, number>();
     try {
       while (!controller.signal.aborted) {
-        const result = await relayOnce(db, config, { signal: controller.signal });
-        cursor = result.cursor;
-        if (controller.signal.aborted) break;
-        if (result.status === "failed") {
-          if (result.error !== lastError) console.log(formatRelayResult(result));
-          lastError = result.error;
-        } else {
-          if (lastError !== undefined) console.log(`relay: ${config.target} reachable again`);
-          lastError = undefined;
-          if (result.shipped || result.rejected) console.log(formatRelayResult(result));
+        for (const config of configs) {
+          const result = await relayOnce(db, config, { signal: controller.signal });
+          cursors.set(result.target, result.cursor);
+          if (controller.signal.aborted) break;
+          const lastError = lastErrors.get(result.target);
+          if (result.status === "failed") {
+            if (result.error !== lastError) console.log(formatRelayResult(result));
+          } else {
+            if (lastError !== undefined) console.log(`relay: ${result.target} reachable again`);
+            if (result.shipped || result.rejected) console.log(formatRelayResult(result));
+          }
+          lastErrors.set(result.target, result.status === "failed" ? result.error : undefined);
         }
+        if (controller.signal.aborted) break;
         await new Promise<void>((resolve) => {
           const timer = setTimeout(done, command.intervalMs);
           function done() {
@@ -952,7 +993,12 @@ async function runRelay(command: RelayCommand): Promise<void> {
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
     }
-    console.log(`relay: stopped (cursor at #${cursor})`);
+    const [only] = configs;
+    console.log(
+      configs.length === 1
+        ? `relay: stopped (cursor at #${cursors.get(only!.target) ?? 0})`
+        : `relay: stopped (${configs.map((c) => `${c.target} at #${cursors.get(c.target) ?? 0}`).join(", ")})`,
+    );
   } finally {
     db.close();
   }
