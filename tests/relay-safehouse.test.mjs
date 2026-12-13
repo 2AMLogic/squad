@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 
-import { openDb, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
+import { openDb, openDbReadOnly, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import { pruneRoom } from "../dist/retention.js";
 import { formatWait, runWait, WAIT_EXIT } from "../dist/wait.js";
@@ -1176,9 +1176,8 @@ function mailboxEntry(overrides = {}) {
   };
 }
 
-test("safehouse_events persists remote_event_id with an index outside ROOM_TABLES without moving SCHEMA_VERSION", (t) => {
+test("safehouse_events persists remote_event_id with an index outside ROOM_TABLES", (t) => {
   const { db } = room(t);
-  assert.equal(SCHEMA_VERSION, 11);
   assert.ok(!ROOM_TABLES.includes("safehouse_events"), "host-transport-scoped table stays out of ROOM_TABLES");
   const cols = db.prepare("PRAGMA table_info(safehouse_events)").all().map((c) => c.name);
   assert.ok(cols.includes("remote_event_id"), `remote_event_id column present: ${cols.join(", ")}`);
@@ -1796,6 +1795,9 @@ test("restoring a room export preserves inbound provenance for relay and later d
   await squad.exportRoom(legacyPath);
   const legacySnapshot = new DatabaseSync(legacyPath);
   try {
+    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, 12,
+      "the v11 importer must reject a backup carrying Matrix provenance");
+    legacySnapshot.exec("PRAGMA user_version = 11");
     legacySnapshot.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");
   } finally {
     legacySnapshot.close();
@@ -1817,8 +1819,31 @@ test("restoring a room export preserves inbound provenance for relay and later d
   assert.equal((await syncSafehouseInbound(db, config)).deduped, 1);
 });
 
+test("a fresh restore deduplicates acknowledged outbound sends before its first relay", async (t) => {
+  const source = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.echoSends = true;
+  seed(source.db, [{ body: "original" }, { body: "pruned before backup" }]);
+  assert.equal((await relayOnce(source.db, config)).shipped, 2);
+  source.db.exec("DELETE FROM messages WHERE id = 2");
+  const eventLinks = "SELECT remote_event_id, message_id, direction FROM safehouse_events ORDER BY remote_event_id";
+  const expectedLinks = source.db.prepare(eventLinks).all();
+  const snapshot = join(source.root, "outbound.db");
+  await new Squad(source.db, "claude").exportRoom(snapshot);
+
+  const restored = room(t);
+  new Squad(restored.db, "claude").importRoom(snapshot);
+  const pull = await syncSafehouseInbound(restored.db, config);
+  assert.equal(pull.deduped, 2);
+  assert.equal(pull.inserted, 0);
+  assert.deepEqual(restored.db.prepare("SELECT body FROM messages").all().map(row => row.body), ["original"]);
+  assert.deepEqual(restored.db.prepare(eventLinks).all(), expectedLinks);
+  assert.equal(daemon.sends().length, 2);
+});
+
 test("pruned inbound messages stay deduplicated if replayed, and alias changes never re-relay inbound rows", async (t) => {
-  const { db } = room(t);
+  const { db, root } = room(t);
   const daemon = await mockSafehoused(t);
   const aliasConfig = configFor(daemon);
   daemon.state.retainInbox = true;
@@ -1845,6 +1870,14 @@ test("pruned inbound messages stay deduplicated if replayed, and alias changes n
   assert.equal(replayed.inserted, 0);
   assert.equal(replayed.deduped, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+
+  const snapshot = join(root, "pruned.db");
+  await new Squad(db, "claude").exportRoom(snapshot);
+  const restored = room(t);
+  new Squad(restored.db, "claude").importRoom(snapshot);
+  const afterRestore = await syncSafehouseInbound(restored.db, aliasConfig);
+  assert.equal(afterRestore.deduped, 1);
+  assert.equal(afterRestore.inserted, 0);
 });
 
 test("inbound check failure modes (rejected check, unresolvable room, dropped socket, timeout) degrade cleanly", async (t) => {
@@ -1877,11 +1910,15 @@ test("inbound check failure modes (rejected check, unresolvable room, dropped so
 test("opening an existing room database that predates safehouse_events adds the table and indexes without data loss", (t) => {
   const { db } = room(t);
   seed(db, [{ sender: "claude", body: "existing local history" }]);
-  db.exec("DROP TABLE safehouse_events");
+  db.exec("DROP TABLE safehouse_events; PRAGMA user_version = 11");
   db.close();
 
+  const inspected = openDbReadOnly();
+  assert.equal(inspected.prepare("PRAGMA user_version").get().user_version, 11);
+  inspected.close();
   const reopened = openDb();
   t.after(() => reopened.close());
+  assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
   assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "existing local history");
   const cols = reopened.prepare("PRAGMA table_info(safehouse_events)").all().map((c) => c.name);
   assert.ok(cols.includes("remote_event_id"));

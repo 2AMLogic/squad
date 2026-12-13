@@ -1144,7 +1144,9 @@ Configure the bridge through the environment, or through `<room>/safehouse.json`
 { "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
 ```
 
-Configure both a socket and a room to enable the bridge. A partial or malformed configuration makes `squad relay` exit non-zero; a live MCP server reports outbound configuration errors once on stderr, and read paths degrade with a non-fatal warning. `SQUAD_RELAY_KINDS` selects which outbound messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, the last delivery error, and seen Matrix event IDs (`remote_event_id`) in `safehouse_events`. When a room backup contains Safehouse provenance, import restores the links for inbound messages and reapplies known redactions. Backups from before Safehouse support remain compatible.
+Configure both a socket and a room to enable the bridge. A partial or malformed configuration makes `squad relay` exit non-zero; a live MCP server reports outbound configuration errors once on stderr, and read paths degrade with a non-fatal warning. `SQUAD_RELAY_KINDS` selects which outbound messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, the last delivery error, and seen Matrix event IDs (`remote_event_id`) in `safehouse_events`.
+
+Room backups use schema v12. Import restores Matrix event IDs for received messages and acknowledged sends, so a replay after restore is suppressed and a known deletion still applies. Squad 0.19.67 also reads v11 rooms and backups. Squad 0.19.66 rejects v12 backups.
 
 What crosses the room, per message:
 

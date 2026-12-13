@@ -29,7 +29,7 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { canonicalRoomDir, openExistingRoom, ROOM_TABLES, SCHEMA_VERSION } from "./db.js";
+import { canonicalRoomDir, openExistingRoom, READABLE_SCHEMA_VERSIONS, ROOM_TABLES } from "./db.js";
 import * as board from "./board.js";
 import {
   backlog,
@@ -2128,10 +2128,8 @@ export class Squad {
    *  - srcPath does not exist (checked before ATTACH, which would otherwise
    *    silently create an empty file there)
    *  - srcPath is not a readable SQLite database
-   *  - srcPath's `PRAGMA user_version` does not match this build's
-   *    SCHEMA_VERSION (src/db.ts) -- the export was produced by an
-   *    incompatible (older or newer) squad build
-   *  - srcPath is missing one or more ROOM_TABLES -- not a squad export
+   *  - srcPath's `PRAGMA user_version` is incompatible with this build
+   *  - srcPath is missing a required table for its export version
    *  - this room is not empty (any ROOM_TABLES row already present) --
    *    import is not a merge; run `squad clear` first
    *
@@ -2162,10 +2160,10 @@ export class Squad {
       } catch (err) {
         throw new Error(`squad import: ${srcPath} is not a valid SQLite database`);
       }
-      if (srcVersion !== SCHEMA_VERSION) {
+      if (!READABLE_SCHEMA_VERSIONS.includes(srcVersion)) {
         throw new Error(
           `squad import: schema version mismatch (export is v${srcVersion}, this squad build expects ` +
-            `v${SCHEMA_VERSION}) -- install a matching squad version before importing`,
+            `v${READABLE_SCHEMA_VERSIONS.join(" or v")}) -- install a matching squad version before importing`,
         );
       }
       const srcTables = new Set(
@@ -2175,7 +2173,8 @@ export class Squad {
           }[]
         ).map((r) => r.name),
       );
-      const missing = ROOM_TABLES.filter((t) => !srcTables.has(t));
+      const requiredTables = srcVersion === 11 ? ROOM_TABLES : [...ROOM_TABLES, "safehouse_events"];
+      const missing = requiredTables.filter((t) => !srcTables.has(t));
       if (missing.length > 0) {
         throw new Error(`squad import: ${srcPath} is not a squad export (missing table(s): ${missing.join(", ")})`);
       }
@@ -2218,20 +2217,20 @@ export class Squad {
   private restoreSafehouseProvenance(): void {
     const columns = this.db.prepare("PRAGMA import_src.table_info(safehouse_events)").all();
     const redacted = columns.some(c => c.name === "redacted") ? "event.redacted" : "0";
-    // The backup must name the corresponding message. A matching integer id
-    // in the destination's existing transport records is insufficient.
+    // Keep replay IDs even after pruning. Only the backup can establish a
+    // link to a restored message, since unrelated rooms can reuse an integer ID.
     this.db.exec(`
       INSERT INTO main.safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at, redacted)
-      SELECT event.room_id, event.remote_event_id, message.id, 'inbound', event.target, event.recorded_at, ${redacted}
+      SELECT event.room_id, event.remote_event_id, message.id, event.direction, event.target, event.recorded_at, ${redacted}
       FROM import_src.safehouse_events AS event
       LEFT JOIN import_src.messages AS message ON message.id = event.message_id
-      WHERE event.direction = 'inbound' AND (message.id IS NOT NULL OR ${redacted} = 1)
+      WHERE true -- disambiguates SQLite's INSERT ... SELECT from the following ON CONFLICT
       ON CONFLICT (room_id, remote_event_id) DO UPDATE SET
         message_id = excluded.message_id,
         direction = excluded.direction,
         target = excluded.target,
         redacted = max(safehouse_events.redacted, excluded.redacted)
-      WHERE safehouse_events.direction = 'inbound' OR excluded.message_id IS NOT NULL;
+      WHERE safehouse_events.direction = excluded.direction OR excluded.message_id IS NOT NULL;
       DELETE FROM main.messages WHERE id IN (
         SELECT message_id FROM main.safehouse_events
         WHERE direction = 'inbound' AND redacted = 1 AND message_id IS NOT NULL

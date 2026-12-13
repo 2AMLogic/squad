@@ -150,9 +150,9 @@ and submit its artifacts to establish a new provenance binding.
 Schema 7 adds directed node request bindings, review receipts and retained
 independent builds. Current-version export/import includes these alongside the
 graph, snapshots and integration bindings;
-`clear` removes them with the rest of the room. As with earlier schema changes,
-imports require matching export schema versions. Open an older room with the
-current build (schema 11) and re-export it to upgrade its export format.
+`clear` removes them with the rest of the room. The current build accepts
+schema v11 and v12 exports. For older schemas, open the original room with
+the current build and re-export it.
 
 ## Observed workflow gap
 

@@ -21,15 +21,16 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
  *
- * Side tables outside ROOM_TABLES can evolve independently. For example,
- * import leaves relay_cursors local and reads Safehouse provenance by name
- * when present in a backup. Older exports still have a compatible room schema.
+ * 11 -> 12 (#433): backups carry Safehouse event IDs for replay suppression
+ * and redaction. A v11 importer would silently lose them. The room tables
+ * have the same shape, so this build can still read v11 backups and rooms.
  *
  * 10 -> 11 (#144): the cross-room routing tables message_routes and
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
  * export; a v10 export is refused by import like any other version mismatch.
  */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
+export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, SCHEMA_VERSION];
 
 /**
  * Parses an env var as a non-negative minute count, falling back to
@@ -1116,8 +1117,8 @@ export function openDbReadOnly(): DatabaseSync {
   const db = new DatabaseSync(dbPath(), { readOnly: true });
   try {
     const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
-    if (version.user_version !== SCHEMA_VERSION)
-      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
+    if (!READABLE_SCHEMA_VERSIONS.includes(version.user_version))
+      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${READABLE_SCHEMA_VERSIONS.join(" or ")}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
     db.exec("PRAGMA busy_timeout = 5000");
     return db;
   } catch (error) {
