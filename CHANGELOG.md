@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.19.66
+## 0.19.67
 
 - Inbound [safehouse](https://github.com/rjwalters/safehouse) mailbox sync with `remote_event_id`
   deduplication (#433): when `SQUAD_RELAY_SAFEHOUSE_SOCKET` and `SQUAD_RELAY_SAFEHOUSE_ROOM` (or
@@ -22,6 +22,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unreachable, rejecting, timed out, or misconfigured, room reads succeed and degrade cleanly with
   a non-fatal status warning (`safehouse_warning` in MCP/JSON, `warning:` in `squad wait` /
   `squad join`, stderr in `squad read`).
+
+## 0.19.66
+
+- New `squad query "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json]` (#431) runs one
+  read-only SQL `SELECT` (or `WITH ... SELECT`) over the selected room using a dedicated read-only
+  SQLite connection (`readOnly: true` and `PRAGMA query_only = 1`), without requiring an external
+  `sqlite3` binary. Works on live WAL rooms, never creates a missing room, and leaves room state,
+  presence leases, and cursors untouched.
+- Rejects writes, DDL, `PRAGMA`, transactions, `ATTACH`/`DETACH`, and multiple statements. Bounds
+  results to `100` rows by default (`1,000` max) and `65,536` serialized JSON row bytes by default
+  (`1,048,576` max), with deterministic `--offset` pagination reporting `next_offset` and
+  `truncated_by` (`rows` or `bytes`) when more rows remain.
+- Result columns must have distinct names: a repeated name (for example `SELECT a.id, b.id`) is refused with a
+  hint to alias each column, rather than silently keeping only the last value. A column named `__proto__` is
+  preserved. A non-finite `REAL` (such as `1e999`) is refused with an explicit error instead of serializing as
+  JSON `null`. `WITH` accepts non-ASCII and single-quoted CTE names, and `VALUES` inside a CTE body.
 
 ## 0.19.64
 

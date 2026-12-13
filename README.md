@@ -67,7 +67,7 @@ its existing global prompts as compatibility entry points. Regenerate checked-in
 aliases with `node scripts/generate-workflow-adapters.mjs`; use `--check` to detect
 stale output. Edit the shared references, never the generated adapters.
 
-**MCP server unavailable?** The `squad-mcp.mjs` launcher prints one stderr line at startup (runtime path, Node version, `SQUAD_DIR`) and a `squad: failed to load MCP runtime <path>: <message>` line if the runtime cannot be imported; run `squad doctor` to check the install. While the server is down the CLI covers every MCP tool (see the matrix below), and the room can be inspected read-only with `sqlite3 "file:.squad/squad.db?mode=ro"` — safe while servers hold it open, since the database is in WAL mode.
+**MCP server unavailable?** The `squad-mcp.mjs` launcher prints one stderr line at startup (runtime path, Node version, `SQUAD_DIR`) and a `squad: failed to load MCP runtime <path>: <message>` line if the runtime cannot be imported; run `squad doctor` to check the install. While the server is down the CLI covers every MCP tool (see the matrix below), and the room can be inspected read-only with `squad query "<SELECT ...>"` (no external `sqlite3` binary required) or `sqlite3 "file:.squad/squad.db?mode=ro"` — safe while servers hold it open, since the database is in WAL mode.
 
 See the [CLI/MCP capability matrix and two-agent walkthrough](docs/capabilities.md)
 for every supported operation, intentional interface differences, and verification
@@ -963,6 +963,51 @@ triggers, so it stays correct across sends, edits, `squad prune`,
 first search in a room that predates it backfills the stored history
 (a few seconds per 85,000 messages), in short transactions
 that let live sends through.
+
+### Read-only SQL queries: `squad query`
+
+When you need an ad-hoc count, grouping, or schema inspection over room state
+without installing an external `sqlite3` binary, run a single read-only SQL
+query directly against the selected room:
+
+```bash
+squad query "SELECT sender, COUNT(*) AS n FROM messages GROUP BY sender ORDER BY n DESC"
+squad query "SELECT id, sender, substr(body, 1, 80) AS preview FROM messages ORDER BY id" --limit 50 --offset 100
+squad query "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name" --json
+squad query "WITH counts AS (SELECT kind, COUNT(*) AS n FROM messages GROUP BY kind) SELECT * FROM counts ORDER BY kind"
+```
+
+```
+sender	n
+codex-ab12	42
+human	19
+(2 rows, 53 bytes)
+```
+
+- **Dedicated read-only connection.** `squad query` opens `.squad/squad.db`
+  with `{ readOnly: true }` and `PRAGMA query_only = 1` (plus a read-only
+  SQLite authorizer on runtimes that expose `setAuthorizer`). It reads live WAL
+  rooms safely while MCP servers or CLI writers hold them open, fails cleanly
+  without creating a directory when no room exists, and leaves room state,
+  presence leases, and read cursors untouched.
+- **Single `SELECT` only.** Only one `SELECT` or `WITH ... SELECT` statement
+  is allowed (an optional single trailing `;` is accepted). Writes (`INSERT`,
+  `UPDATE`, `DELETE`, `REPLACE`, including after a `WITH` clause), DDL,
+  `PRAGMA`, transactions, `ATTACH`/`DETACH`, and multiple statements are
+  rejected before execution.
+- **Row and serialized byte limits.** Results default to `100` rows
+  (`--limit`, hard maximum `1,000`) and `65,536` serialized JSON row bytes
+  (`--max-bytes`, minimum `64`, maximum `1,048,576`). A `LIMIT` inside the SQL
+  cannot bypass either bound. If a single row at the requested offset exceeds
+  the byte limit, the command fails with the row's byte size rather than
+  overflowing the limit or stalling pagination (project fewer columns, use
+  `substr()`, or raise `--max-bytes`).
+- **Deterministic offset pagination.** Pass `--offset <N>` (default `0`) to
+  step through pages of an ordered query. When more rows remain after either
+  the row or byte limit is reached, both text output and `--json` report
+  `next_offset` (`offset + row_count`) and `truncated_by` (`"rows"` or
+  `"bytes"`); when no further rows remain, `next_offset` is `null` in JSON.
+  Include an explicit `ORDER BY` in your query for deterministic page ordering.
 
 ### Cross-room requests and replies
 

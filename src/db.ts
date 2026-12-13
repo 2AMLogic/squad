@@ -1099,3 +1099,18 @@ export function openDbReadOnly(): DatabaseSync {
     throw error;
   }
 }
+
+export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
+  const file = join(dir, "squad.db");
+  if (!existsSync(file))
+    throw new Error(`no squad room at ${dir}; no room was created`);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("PRAGMA query_only = 1");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
