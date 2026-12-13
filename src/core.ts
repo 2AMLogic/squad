@@ -1942,12 +1942,18 @@ export class Squad {
   /**
    * Wipe the room: all messages, goals, claims, cursors, members, presence
    * sessions, divergence rounds/submissions, directed review requests, and
-   * science cards (with their evidence and transition history). A live
-   * connection keeps its session id and re-registers presence on its next
-   * operation.
+   * science cards (with their evidence and transition history). Resets the
+   * derived FTS5 search indexes first so clearing a large room skips per-row
+   * FTS deletes and drops any orphaned entries too. A live connection keeps
+   * its session id and re-registers presence on its next operation.
    */
   clear(): void {
-    this.db.exec(ROOM_TABLES.map((t) => `DELETE FROM ${t};`).join(" "));
+    immediate(this.db, () => {
+      this.db.exec(
+        "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts; " +
+          ROOM_TABLES.map((t) => `DELETE FROM ${t};`).join(" "),
+      );
+    });
   }
 
   /**
@@ -2062,6 +2068,10 @@ export class Squad {
       const counts: Record<string, number> = {};
       this.db.exec("BEGIN");
       try {
+        // Start the derived FTS5 indexes clean so the AFTER INSERT triggers
+        // populate them cleanly even if stale index entries survived an empty
+        // room.
+        this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of ROOM_TABLES) {
           this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;

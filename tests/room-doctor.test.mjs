@@ -414,7 +414,7 @@ test("storage breakdown reports db/WAL sizes, top table byte shares, and falls b
     );
   }
 
-  const fallback = inspectRoomStorage(db, { disableDbstat: true });
+  const fallback = inspectRoomStorage(db, { disableDbstat: true, topTables: 100 });
   assert.equal(fallback.table_bytes_source, "payload_estimate");
   assert.ok(fallback.db_bytes > 0);
   assert.equal(fallback.total_bytes, fallback.db_bytes + fallback.wal_bytes);
@@ -423,6 +423,9 @@ test("storage breakdown reports db/WAL sizes, top table byte shares, and falls b
   assert.ok(fallbackMessages.bytes >= 6 * 2048);
   assert.ok(fallbackMessages.row_count >= 6);
   assert.ok(fallbackMessages.share_pct > 0 && fallbackMessages.share_pct <= 100);
+  assert.ok(fallback.tables.some((entry) => entry.table === "messages_fts_data"));
+  assert.ok(!fallback.tables.some((entry) => entry.table === "messages_fts"),
+    "the virtual search table exposes message bodies already counted in messages");
 
   const formatted = formatRoomDoctorReport(report);
   assert.match(formatted, /== Storage ==/);

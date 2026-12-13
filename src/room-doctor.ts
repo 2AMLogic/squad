@@ -618,10 +618,12 @@ export function inspectRoomStorage(
   const wal_bytes = mainFile ? fileSizeOrZero(`${mainFile}-wal`) : 0;
   const total_bytes = db_bytes + wal_bytes;
 
+  // FTS virtual tables expose content from other tables. Count their physical
+  // shadow tables and the underlying room tables once each.
   const userTables = (
     db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0 AND name NOT LIKE 'sqlite_%' ORDER BY name",
       )
       .all() as unknown as Array<{ name: string }>
   ).map((r) => r.name);
