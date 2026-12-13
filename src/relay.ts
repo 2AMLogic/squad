@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import type { MessageKind } from "./core.js";
 import { squadDir } from "./db.js";
 import { formatHandoff } from "./handoff.js";
+import { withSafehouseInbox } from "./safehouse-inbox.js";
 
 /**
  * Relay engine (#112, phase 1 of #109): ship room chat to a remote
@@ -1069,6 +1070,19 @@ class SafehouseConnection {
     }
   }
 
+  /** Peek without advancing, or consume at most a previously saved page. */
+  async check(id: number, mode: { peek: true } | { limit: number }) {
+    const reply = await this.request({ id, op: "check", ...mode });
+    if (reply.ok !== true) throw new Error(`refused check: ${reply.error ?? "no reason given"}`);
+    if (!Array.isArray(reply.messages) || reply.advanced !== ("limit" in mode)) {
+      throw new Error("invalid check reply: expected messages and the requested cursor mode");
+    }
+    return {
+      entries: reply.messages as unknown[],
+      remaining: reply.more_available === true ? Math.max(1, Number(reply.remaining) || 0) : 0,
+    };
+  }
+
   /** Write one request line and resolve with the reply that echoes its `id`. */
   request(request: SafehouseRequest): Promise<SafehouseReply> {
     // The pass may have been aborted between the connection opening and now.
@@ -1402,7 +1416,7 @@ export function relayKnownTargets(db: DatabaseSync): string[] {
   ).map((r) => r.target);
 }
 
-/** Per-request timeout of an inbound pull. It runs on the read path, so it gives up quickly. */
+/** Overall budget for an opportunistic inbound pull, including setup and pagination. */
 const SAFEHOUSE_SYNC_TIMEOUT_MS = 3_000;
 /** Pulls per sync. The daemon caps one `check` reply and says whether more remain. */
 const SAFEHOUSE_SYNC_MAX_PAGES = 100;
@@ -1449,7 +1463,8 @@ type ParsedInboundEntry =
     };
 
 /** Why a `check` entry is skipped without touching `safehouse_events`. */
-type IgnoredReason = "redaction" | "out-of-scope" | "unsupported";
+type IgnoredReason = "redaction" | "unsupported";
+type DeferredEntry = { kind: "defer"; roomId: string; eventId: string };
 
 export interface SafehouseSyncOptions {
   signal?: AbortSignal;
@@ -1530,12 +1545,12 @@ function readInboundEntry(
   raw: unknown,
   roomId: string,
   sourceId: string | null,
-): ParsedInboundEntry | IgnoredReason {
+): ParsedInboundEntry | DeferredEntry | IgnoredReason {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unsupported";
   const entry = raw as Record<string, unknown>;
   if (entry.redaction != null) return "redaction";
   const entryRoom = typeof entry.room_id === "string" ? entry.room_id.trim() : "";
-  if (entryRoom !== roomId) return "out-of-scope";
+  if (!/^!\S+$/.test(entryRoom)) return "unsupported";
   const eventId = typeof entry.event_id === "string" ? entry.event_id.trim() : "";
   if (!eventId || eventId.length > 255 || hasControlCharacter(eventId)) return "unsupported";
   const envelope =
@@ -1546,6 +1561,7 @@ function readInboundEntry(
   if (envelope.v !== undefined && envelope.v !== SAFEHOUSE_ENVELOPE_VERSION) return "unsupported";
   const body = typeof envelope.body === "string" ? envelope.body : null;
   if (body === null || !body.trim()) return "unsupported";
+  if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId };
 
   const tag = safehouseMessageId(body);
   if (sourceId !== null && tag !== null && tag.room === sourceId) {
@@ -1584,7 +1600,15 @@ function ingestInboundPage(
   const insertedIds: number[] = [];
   let deduped = 0;
   if (!batch.length) return { insertedIds, deduped };
-  db.exec("BEGIN IMMEDIATE");
+  // A synchronous five-second SQLite lock wait would defeat the caller's
+  // socket deadline. A busy room can retry this same durable page later.
+  const busyMs = Number(db.prepare("PRAGMA busy_timeout").get()!.timeout);
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${busyMs}`);
+  }
   try {
     const ts = new Date().toISOString();
     for (const item of batch) {
@@ -1640,50 +1664,75 @@ export async function syncSafehouseInbound(
       "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
         "VALUES (?, ?, ?, ?, ?, ?)",
     );
-    let nextId = 2; // hello and members take 0..1
-    for (let page = 0; page < SAFEHOUSE_SYNC_MAX_PAGES && !options.signal?.aborted; page++) {
-      const reply = await session.connection.request({ id: nextId++, op: "check" });
-      if (reply.ok !== true || !Array.isArray(reply.messages)) {
-        return syncFailure(
-          result,
-          config.target,
-          new Error(
-            reply.ok !== true
-              ? `refused check: ${reply.error ?? "no reason given"}`
-              : "invalid check reply: missing messages list",
-          ),
-        );
-      }
-      const entries: unknown[] = reply.messages;
-      result.pulled += entries.length;
-      const batch: ParsedInboundEntry[] = [];
-      for (const raw of entries) {
-        const parsed = readInboundEntry(raw, session.roomId, sourceId);
-        if (typeof parsed === "string") result.ignored += 1;
-        else batch.push(parsed);
-      }
-      const { insertedIds, deduped } = ingestInboundPage(
-        db,
-        seen,
-        insertMessage,
-        insertEvent,
-        batch,
-        session.roomId,
-        config.target,
-      );
-      result.inserted += insertedIds.length;
-      result.deduped += deduped;
-      if (insertedIds.length) {
+    await withSafehouseInbox(config.socket, config.persona, config.timeoutMs, options.signal, async (inbox) => {
+      const save = inbox.prepare("INSERT OR IGNORE INTO pending(room_id, event_id, entry) VALUES (?, ?, ?)");
+      const receive = (entries: unknown[]) => {
+        const batch: ParsedInboundEntry[] = [];
+        inbox.exec("BEGIN");
         try {
-          options.onInserted?.(insertedIds);
-        } catch {
-          // observer errors do not fail inbound sync
+          for (const raw of entries) {
+            const parsed = readInboundEntry(raw, session.roomId, sourceId);
+            if (typeof parsed === "string") {
+              result.ignored++;
+            } else if (parsed.kind === "defer") {
+              save.run(parsed.roomId, parsed.eventId, JSON.stringify(raw));
+              result.ignored++;
+            } else {
+              batch.push(parsed);
+            }
+          }
+          inbox.exec("COMMIT");
+        } catch (err) {
+          inbox.exec("ROLLBACK");
+          throw err;
         }
+
+        const { insertedIds, deduped } = ingestInboundPage(
+          db, seen, insertMessage, insertEvent, batch, session.roomId, config.target,
+        );
+        result.inserted += insertedIds.length;
+        result.deduped += deduped;
+        if (insertedIds.length) {
+          try {
+            options.onInserted?.(insertedIds);
+          } catch {
+            // The observer runs after the room commit.
+          }
+        }
+      };
+
+      // A different room may already have advanced the daemon over our mail.
+      // Remove a queued row only after the room transaction has committed.
+      const queued = inbox.prepare("SELECT rowid, entry FROM pending WHERE room_id = ? ORDER BY rowid LIMIT 100");
+      const delivered = inbox.prepare("DELETE FROM pending WHERE room_id = ? AND rowid <= ?");
+      let nextId = 2; // hello and members take 0..1
+      for (let page = 0; page < SAFEHOUSE_SYNC_MAX_PAGES; page++) {
+        options.signal?.throwIfAborted();
+        const rows = queued.all(session.roomId);
+        if (rows.length) {
+          receive(rows.map(row => JSON.parse(String(row.entry))));
+          delivered.run(session.roomId, rows[rows.length - 1]!.rowid!);
+          // Allow the wait deadline to fire even for a wholly local backlog.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          continue;
+        }
+        const peek = await session.connection.check(nextId++, { peek: true });
+        result.pulled += peek.entries.length;
+        result.remaining = peek.remaining;
+        if (!peek.entries.length) break;
+        receive(peek.entries);
+        // Limit the advance to exactly the page we saved. New arrivals stay pending.
+        const ack = await session.connection.check(nextId++, { limit: peek.entries.length });
+        if (JSON.stringify(ack.entries) !== JSON.stringify(peek.entries)) {
+          // A separate non-Squad consumer moved this persona's cursor. Preserve
+          // anything the daemon actually returned, then report the contention.
+          receive(ack.entries);
+          throw new Error("safehouse mailbox changed between peek and acknowledgement");
+        }
+        result.remaining = ack.remaining;
+        if (!ack.remaining) break;
       }
-      const more = reply.more_available === true && entries.length > 0;
-      result.remaining = more ? Math.max(1, Number(reply.remaining) || 0) : 0;
-      if (!more) break;
-    }
+    });
   } catch (err) {
     syncFailure(result, config.target, err);
   } finally {
@@ -1704,6 +1753,8 @@ export async function opportunisticSafehouseSync(
   options: SafehouseSyncOptions & {
     env?: NodeJS.ProcessEnv;
     overrides?: Partial<SafehouseRelayConfig>;
+    /** Remaining time for the whole pull, including handshake and pagination. */
+    budgetMs?: number;
   } = {},
 ): Promise<SafehouseSyncOutcome> {
   let config: SafehouseRelayConfig | null;
@@ -1716,7 +1767,9 @@ export async function opportunisticSafehouseSync(
     return syncFailure(emptySync(), null, err);
   }
   if (!config) return emptySync();
-  return syncSafehouseInbound(db, config, options);
+  const timeout = AbortSignal.timeout(Math.min(config.timeoutMs, options.budgetMs ?? config.timeoutMs));
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return syncSafehouseInbound(db, config, { ...options, signal });
 }
 
 /**

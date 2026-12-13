@@ -42,6 +42,12 @@ const ROOM_ID = "!fleet:example.org";
 /** A mock safehoused: the envelope-v1 line protocol on a real AF_UNIX socket. */
 async function mockSafehoused(t, opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "squad-sh-"));
+  const stateHome = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => {
+    if (stateHome === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = stateHome;
+  });
   const socketPath = join(dir, "safehoused.sock");
   const state = {
     members: { ok: true, room_id: ROOM_ID, members: [] },
@@ -68,7 +74,7 @@ async function mockSafehoused(t, opts = {}) {
     check: "ok",
     /** The `error` string of a rejected check. */
     checkError: "mailbox unavailable",
-    /** Pending mailbox entries returned by `check` (consumed unless `checkPeek` / `retainInbox`). */
+    /** Pending mailbox entries in this persona's cursor order, across all rooms. */
     inbox: [],
     /** When > 0, cap each `check` reply to this many entries and set `more_available: true`. */
     checkPageSize: null,
@@ -114,7 +120,7 @@ async function mockSafehoused(t, opts = {}) {
         reply({ ok: false, error: `persona ${JSON.stringify(req.persona)} not in allowlist (config \`personas\`)` });
       return;
     }
-    if (req.op === "members") return reply(state.members);
+    if (req.op === "members") return reply(opts.rooms?.[req.room] ?? state.members);
     if (req.op === "list_rooms") return reply(state.listing);
     if (req.op === "check") {
       if (state.check === "drop") return sock.destroy();
@@ -129,9 +135,10 @@ async function mockSafehoused(t, opts = {}) {
             })}\n`,
           );
         if (state.check === "reject") return reply({ ok: false, error: state.checkError });
-        const limit = state.checkPageSize ?? state.inbox.length;
-        const batch = state.retainInbox ? state.inbox.slice(0, limit) : state.inbox.splice(0, limit);
-        const remaining = state.retainInbox ? 0 : state.inbox.length;
+        const limit = Math.min(req.limit ?? state.inbox.length, state.checkPageSize ?? state.inbox.length);
+        const batch = state.inbox.slice(0, limit);
+        const remaining = state.inbox.length - batch.length;
+        if (!req.peek && !state.retainInbox) state.inbox.splice(0, batch.length);
         reply({
           ok: true,
           advanced: !req.peek,
@@ -1246,7 +1253,7 @@ test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, m
   assert.equal(result.ignored, 3);
   assert.deepEqual(
     daemon.requests.map((r) => [r.op, r.id]),
-    [["hello", 0], ["members", 1], ["check", 2]],
+    [["hello", 0], ["members", 1], ["check", 2], ["check", 3]],
     "inbound pull reuses authenticated SafehouseConnection and room resolution, then checks",
   );
 
@@ -1297,11 +1304,77 @@ test("interleaved push lines during check are skipped and multi-page check drain
   assert.equal(result.status, "ok");
   assert.equal(result.inserted, 2);
   assert.equal(daemon.connectionCount(), 1);
-  assert.equal(daemon.checks().length, 2);
+  assert.deepEqual(daemon.checks().map(r => [r.peek, r.limit]), [
+    [true, undefined], [undefined, 1], [true, undefined], [undefined, 1],
+  ]);
   assert.deepEqual(
     db.prepare("SELECT body FROM messages ORDER BY id ASC").all().map((r) => r.body),
     ["first page", "second page"],
   );
+});
+
+test("reading room A preserves room B's pending mail on their shared persona", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const daemon = await mockSafehoused(t);
+  const other = "!other:example.org";
+  daemon.state.inbox.push(
+    mailboxEntry({ room_id: other, event_id: "$b", envelope: { body: "for B" } }),
+    mailboxEntry({ event_id: "$a", envelope: { body: "for A" } }),
+  );
+  const first = await syncSafehouseInbound(a.db, configFor(daemon), {
+    onInserted: () => daemon.state.inbox.push(mailboxEntry({ room_id: other, event_id: "$b2", envelope: { body: "later" } })),
+  });
+  assert.equal(first.status, "ok", first.error);
+  assert.deepEqual(a.db.prepare("SELECT body FROM messages").all().map(r => r.body), ["for A"]);
+  assert.equal(daemon.state.inbox.length, 0);
+
+  daemon.state.members.room_id = other;
+  const config = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other });
+  b.db.exec("PRAGMA query_only=ON");
+  assert.equal((await syncSafehouseInbound(b.db, config)).status, "failed");
+  b.db.exec("PRAGMA query_only=OFF");
+  assert.equal((await syncSafehouseInbound(b.db, config)).inserted, 2);
+  assert.deepEqual(b.db.prepare("SELECT body FROM messages ORDER BY id").all().map(r => r.body), ["for B", "later"]);
+  assert.equal((await syncSafehouseInbound(b.db, config)).inserted, 0);
+});
+
+test("concurrent Squad readers serialize consuming checks on a shared cursor", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const other = "!other:example.org";
+  const daemon = await mockSafehoused(t, { rooms: { [other]: { ok: true, room_id: other } } });
+  daemon.state.delay = 25;
+  daemon.state.checkPageSize = 1;
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$a" }), mailboxEntry({ room_id: other, event_id: "$b" }));
+  const results = await Promise.all([
+    syncSafehouseInbound(a.db, configFor(daemon)),
+    syncSafehouseInbound(b.db, configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other })),
+  ]);
+  for (const result of results) {
+    assert.equal(result.status, "ok", result.error);
+    assert.equal(result.inserted, 1);
+  }
+  assert.equal(daemon.state.inbox.length, 0);
+  assert.equal(a.db.prepare("SELECT remote_event_id FROM safehouse_events").get().remote_event_id, "$a");
+  assert.equal(b.db.prepare("SELECT remote_event_id FROM safehouse_events").get().remote_event_id, "$b");
+});
+
+test("a failed room write leaves the daemon page unread until the successful retry", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$retry" }));
+  db.exec("PRAGMA query_only=ON");
+  const failed = await syncSafehouseInbound(db, config);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /readonly/i);
+  assert.deepEqual(daemon.checks().map(r => r.peek), [true]);
+  assert.equal(daemon.state.inbox.length, 1);
+  db.exec("PRAGMA query_only=OFF");
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 1);
 });
 
 test("deduplicates by remote_event_id across repeated pulls and duplicate entries in one batch", async (t) => {
@@ -1477,6 +1550,47 @@ test("runWait wakes on inbound safehouse message and degrades cleanly with warni
   assert.match(degraded.safehouse_warning, /unreachable/);
   const rendered = formatWait(degraded, (m) => `<${m.sender}> ${m.body}`);
   assert.match(rendered, /warning: .*unreachable/);
+});
+
+test("a stalled safehouse check returns local wake reasons within the positive wait budget", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM };
+  const squad = new Squad(db, "claude");
+  squad.join();
+  seed(db, [{ sender: "codex", body: "@claude already here", ts: new Date().toISOString() }]);
+  daemon.state.check = "hang";
+  const start = performance.now();
+  const result = await runWait(squad, db, { maxSeconds: 1, env });
+  assert.ok(performance.now() - start < 1800, "one-second wait exceeded its deadline");
+  assert.ok(result.reasons.includes("mention"));
+  assert.match(result.safehouse_warning, /safehouse/);
+  assert.equal(daemon.checks().length, 1);
+});
+
+test("clear and import detach a reused message id while retaining the Matrix replay record", async (t) => {
+  const { db, root } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const inbound = mailboxEntry({ event_id: "$old" });
+  daemon.state.inbox.push(inbound);
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+  const squad = new Squad(db, "claude");
+  squad.clear();
+  const record = db.prepare("SELECT message_id FROM safehouse_events WHERE remote_event_id = ?").get("$old");
+  assert.equal(record.message_id, null);
+  // An older build could already have cleared the row and left its id behind.
+  db.prepare("UPDATE safehouse_events SET message_id = 1 WHERE remote_event_id = ?").run("$old");
+  const source = room(t);
+  seed(source.db, [{ body: "imported message" }]);
+  const exported = join(root, "export.db");
+  await new Squad(source.db, "claude").exportRoom(exported);
+  squad.importRoom(exported);
+  daemon.state.inbox.push(inbound);
+  assert.equal((await syncSafehouseInbound(db, config)).deduped, 1);
+  assert.equal(relayStatus(db, config.target).lag, 1);
+  assert.equal((await relayOnce(db, config)).shipped, 1);
+  assert.match(daemon.sends()[0].body, /imported message/);
 });
 
 test("pruned inbound messages stay deduplicated if replayed, and alias changes never re-relay inbound rows", async (t) => {

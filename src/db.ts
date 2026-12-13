@@ -462,6 +462,17 @@ CREATE TABLE IF NOT EXISTS safehouse_events (
 );
 CREATE INDEX IF NOT EXISTS safehouse_events_remote_event_id ON safehouse_events (remote_event_id);
 CREATE INDEX IF NOT EXISTS safehouse_events_message_id ON safehouse_events (message_id);
+-- Imports can reuse a deleted message's integer id. Keep the Matrix replay
+-- record, but end its association with the local row at deletion.
+CREATE TRIGGER IF NOT EXISTS safehouse_events_detach_message AFTER DELETE ON messages
+BEGIN
+  UPDATE safehouse_events SET message_id = NULL WHERE message_id = OLD.id;
+END;
+-- Also detach an orphan left by an older build when import reuses its id.
+CREATE TRIGGER IF NOT EXISTS safehouse_events_reused_id AFTER INSERT ON messages
+BEGIN
+  UPDATE safehouse_events SET message_id = NULL WHERE message_id = NEW.id;
+END;
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.

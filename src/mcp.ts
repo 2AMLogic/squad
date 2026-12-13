@@ -559,11 +559,8 @@ export async function runMcpServer(): Promise<void> {
       const messages = await squad.checkWait(waitSec, {
         peek,
         beforeCheck: async (remainingMs) => {
-          const overrides =
-            waitSec > 0 && remainingMs > 0
-              ? { timeoutMs: Math.max(250, Math.min(3_000, remainingMs)) }
-              : undefined;
-          const sync = await opportunisticSafehouseSync(db, overrides ? { overrides } : {});
+          if (waitSec > 0 && remainingMs <= 0) return;
+          const sync = await opportunisticSafehouseSync(db, { budgetMs: waitSec > 0 ? remainingMs : undefined });
           safehouseWarning = sync.warning;
         },
       });

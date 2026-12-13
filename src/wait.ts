@@ -471,11 +471,15 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   let reasons: WakeReason[] = [];
   let safehouseWarning: string | undefined;
   for (;;) {
-    const sync = await opportunisticSafehouseSync(db, {
-      env: opts.env,
-      overrides: opts.safehouseOverrides,
-    });
-    safehouseWarning = sync.warning;
+    const remainingMs = deadline - clock.now();
+    if (waitMs === 0 || remainingMs > 0) {
+      const sync = await opportunisticSafehouseSync(db, {
+        env: opts.env,
+        overrides: opts.safehouseOverrides,
+        budgetMs: waitMs > 0 ? remainingMs : undefined,
+      });
+      safehouseWarning = sync.warning;
+    }
     reasons = wakeReasons({
       persona,
       unread: squad.peekUnread(),

@@ -1494,7 +1494,7 @@ export class Squad {
       await opts.beforeCheck?.(Math.max(0, deadline - Date.now()));
       const messages = this.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, Math.min(700, deadline - Date.now())));
     }
   }
 

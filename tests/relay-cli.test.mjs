@@ -531,8 +531,13 @@ async function mockSafehoused(t) {
           continue;
         }
         if (req.op === "check") {
-          const messages = state.retainInbox ? [...state.inbox] : state.inbox.splice(0, state.inbox.length);
-          reply({ ok: true, advanced: !req.peek, messages, more_available: false, remaining: 0 });
+          const limit = Math.min(req.limit ?? state.inbox.length, state.checkPageSize ?? state.inbox.length);
+          const messages = state.inbox.slice(0, limit);
+          const remaining = state.inbox.length - messages.length;
+          if (!req.peek && !state.retainInbox) state.inbox.splice(0, messages.length);
+          const respond = () => reply({ ok: true, advanced: !req.peek, messages, more_available: remaining > 0, remaining });
+          if (state.checkDelay) setTimeout(respond, state.checkDelay);
+          else respond();
           continue;
         }
         if (state.send === "reject") reply({ ok: false, error: state.error });
@@ -579,6 +584,7 @@ function missingSafehouseSocket(t) {
 }
 
 const safehouseEnv = (socketPath) => ({
+  XDG_STATE_HOME: dirname(socketPath),
   SQUAD_RELAY_SAFEHOUSE_SOCKET: socketPath,
   SQUAD_RELAY_SAFEHOUSE_ROOM: SAFEHOUSE_ROOM,
 });
@@ -891,6 +897,28 @@ test("live MCP squad_join and squad_check pull inbound safehouse envelopes, supp
   const deadCheckPayload = JSON.parse(deadCheck.content[0].text);
   assert.match(deadCheckPayload.safehouse_warning, /unreachable/);
   assert.deepEqual(deadCheckPayload.messages, []);
+});
+
+test("MCP squad_check bounds slow pagination and returns committed messages", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const call = await mcpClient(t, freshRoom(t), safehouseEnv(daemon.socketPath));
+  daemon.state.checkPageSize = 1;
+  daemon.state.checkDelay = 120;
+  for (let i = 0; i < 20; i++) {
+    daemon.state.inbox.push({
+      room_id: "!fleet:example.org", event_id: `$slow${i}`, sender: "@alice:example.org",
+      envelope: { v: 1, from: "alice", type: "chat", body: `slow page ${i}` },
+    });
+  }
+  const start = performance.now();
+  const checked = await call("squad_check", { wait_seconds: 1 });
+  assert.ok(performance.now() - start < 1800, "pages exceeded the one-second wait");
+  const first = JSON.parse(checked.content[0].text);
+  assert.ok(first.messages.length > 0 && first.messages.length < 20);
+  daemon.state.checkDelay = 0;
+  const rest = JSON.parse((await call("squad_check")).content[0].text);
+  const bodies = [...first.messages, ...rest.messages].map(m => m.body);
+  assert.deepEqual(bodies, Array.from({ length: 20 }, (_, i) => `slow page ${i}`));
 });
 
 test("CLI squad read, squad wait, and squad join pull inbound safehouse envelopes and degrade with non-fatal warnings", async (t) => {
