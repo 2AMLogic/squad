@@ -1356,6 +1356,39 @@ async function runWaitCommand(rest: string[]): Promise<void> {
   }
 }
 
+export async function tailMessages(opts: {
+  readHistory: (limit: number) => Message[];
+  readAfter: (lastId: number) => Message[];
+  emit: (message: Message) => void;
+  wait?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  historyLimit?: number;
+  pollIntervalMs?: number;
+}): Promise<void> {
+  const {
+    readHistory,
+    readAfter,
+    emit,
+    wait = (ms) => new Promise((r) => setTimeout(r, ms)),
+    signal,
+    historyLimit = 15,
+    pollIntervalMs = 1000,
+  } = opts;
+  const history = readHistory(historyLimit);
+  for (const m of history) emit(m);
+  let last = history.at(-1)?.id ?? 0;
+  // Poll loop; stateless (never touches a cursor), safe to leave running.
+  while (!signal?.aborted) {
+    await wait(pollIntervalMs);
+    if (signal?.aborted) break;
+    const fresh = readAfter(last);
+    for (const m of fresh) {
+      emit(m);
+      last = m.id;
+    }
+  }
+}
+
 export async function runCli(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
   const roomSend = cmd === "send" && rest[0] === "--room" ? planRoomSend(rest) : null;
@@ -1827,19 +1860,15 @@ export async function runCli(argv: string[]): Promise<void> {
       break;
     }
     case "tail": {
-      for (const m of squad.read(15)) console.log(fmt(m));
-      let last = squad.read(1).at(-1)?.id ?? 0;
-      // Poll loop; stateless (never touches a cursor), safe to leave running.
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 1000));
-        const fresh = db
-          .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC")
-          .all(last) as unknown as Message[];
-        for (const m of fresh) {
-          console.log(fmt(m));
-          last = m.id;
-        }
-      }
+      await tailMessages({
+        readHistory: (limit) => squad.read(limit),
+        readAfter: (last) =>
+          db
+            .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC")
+            .all(last) as unknown as Message[],
+        emit: (m) => console.log(fmt(m)),
+      });
+      break;
     }
     case "goals": {
       const [sub, ...args] = rest;
