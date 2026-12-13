@@ -5,6 +5,13 @@ import { z } from "zod";
 import { openDb, dbPath } from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
+  DEFAULT_SEARCH_LIMIT,
+  MAX_SEARCH_LIMIT,
+  SEARCH_KINDS,
+  searchRoom,
+  type SearchKind,
+} from "./search.js";
+import {
   Squad,
   CARD_PHASES,
   CARD_TERMINAL_PHASES,
@@ -24,6 +31,7 @@ const CARD_PHASE_ENUM = CARD_PHASES as unknown as [CardPhase, ...CardPhase[]];
 const EVIDENCE_TYPE_ENUM = EVIDENCE_TYPES as unknown as [EvidenceType, ...EvidenceType[]];
 const REVIEW_PRIORITY_ENUM = REVIEW_PRIORITIES as unknown as [ReviewPriority, ...ReviewPriority[]];
 const REVIEW_STATUS_ENUM = REVIEW_STATUSES as unknown as [ReviewStatus, ...ReviewStatus[]];
+const SEARCH_KIND_ENUM = SEARCH_KINDS as unknown as [SearchKind, ...SearchKind[]];
 
 function json(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
@@ -38,7 +46,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.58" });
+  const server = new McpServer({ name: "squad", version: "0.19.59" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -920,6 +928,44 @@ export async function runMcpServer(): Promise<void> {
           includeExpired: include_expired,
         }),
       ),
+  );
+
+  // No squad.touch() here on purpose (#417): a search is a read, like a
+  // peek, and must leave presence and every read cursor exactly as found.
+  server.registerTool(
+    "squad_search",
+    {
+      description:
+        "Search everything this room still stores: messages of every kind, including history " +
+        "older than the SQUAD_RETENTION_DAYS window that squad_check and squad_join leave out, " +
+        "and Science Cards (title, question and narrative fields). Returns the best matches with " +
+        "the id, timestamp, sender (or the card's phase) and a snippet marking each matched term. " +
+        "Every word of query must appear; word* matches a prefix, text in double quotes an exact " +
+        "phrase. At most limit hits per source, ranked by relevance; message_matches and " +
+        "card_matches count every hit, including those past the limit. A pure read: it never " +
+        "advances your read cursor and does not renew your presence lease.",
+      inputSchema: z
+        .object({
+          query: z
+            .string()
+            .min(1)
+            .describe("Words that must all appear; word* matches a prefix, \"a phrase\" an exact phrase"),
+          kind: z
+            .array(z.enum(SEARCH_KIND_ENUM))
+            .optional()
+            .describe("Only these kinds (default: chat, system and card)"),
+          sender: z.string().min(1).optional().describe("Only messages from this sender; cards are skipped"),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(MAX_SEARCH_LIMIT)
+            .optional()
+            .describe(`Hits returned per source (default ${DEFAULT_SEARCH_LIMIT})`),
+        })
+        .strict(),
+    },
+    async ({ query, kind, sender, limit }) => json(searchRoom(db, query, { kinds: kind, sender, limit })),
   );
 
   server.registerTool(

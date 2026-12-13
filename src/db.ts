@@ -472,6 +472,85 @@ CREATE TABLE IF NOT EXISTS wait_state (
 );
 `;
 
+/**
+ * Science Card columns that make up the text `science_cards_fts` indexes,
+ * one per line: the title, the question and the card's narrative fields. The
+ * structured lists (attempts, attacks, insights, ...) are left out: they are
+ * records of work, not prose to search.
+ */
+const CARD_SEARCH_COLUMNS = [
+  "title",
+  "question",
+  "proposed_mechanism",
+  "math_model",
+  "standard_prediction",
+  "discriminating_prediction",
+  "decisive_falsifier",
+  "cheapest_test",
+  "prior_art_status",
+];
+
+/**
+ * SQL for the indexed text of a Science Card; `row` prefixes each column the
+ * way its statement names it (`new.` in a trigger, `c.` in a backfill).
+ */
+export function cardSearchTextSql(row: string): string {
+  return CARD_SEARCH_COLUMNS.map((c) => `COALESCE(${row}${c}, '')`).join(" || char(10) || ");
+}
+
+/**
+ * Full-text search index (#417) over room history: two FTS5 tables, kept in
+ * step with the tables they are derived from and never written by hand.
+ *
+ *  - `messages_fts` is an external-content table: it stores postings only and
+ *    reads each body from `messages` by rowid, so the room's text is not
+ *    stored twice (an index over a measured 85,000 messages / 116 MB added
+ *    about a quarter of the room's size).
+ *  - `science_cards_fts` indexes the composed text of {@link cardSearchTextSql}
+ *    in one column, so a snippet can span title, question and narrative.
+ *
+ * Triggers maintain both, not application code: `Squad.send()`, `pruneRoom()`,
+ * `Squad.clear()` and `Squad.importRoom()` each write `messages` through plain
+ * SQL, and so does anything else that ever does (an older squad build sharing
+ * the room, a `sqlite3` session); none of them has to know the index is
+ * there. Rows written while the triggers did not exist yet are picked up by
+ * the backfill in src/search.ts, which the first search runs.
+ *
+ * Both tables stay outside ROOM_TABLES and SCHEMA_VERSION: they are derived
+ * from room content, so a clear empties them through the triggers and an
+ * import fills them as its rows land. An export file carries a copy (the
+ * backup copies every page), but importRoom() reads only ROOM_TABLES from it,
+ * so an export written with or without the index imports exactly the same.
+ *
+ * No comments inside the statements: SQLite stores DDL text verbatim, and
+ * the FTS5 module re-parses the CREATE VIRTUAL TABLE text on every open.
+ */
+const SEARCH_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages WHEN EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = old.id) BEGIN
+  INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
+  INSERT INTO messages_fts (messages_fts, rowid, body)
+    SELECT 'delete', old.id, old.body WHERE EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = old.id);
+  INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS science_cards_fts USING fts5(body);
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_ai AFTER INSERT ON science_cards BEGIN
+  INSERT INTO science_cards_fts (rowid, body) VALUES (new.id, ${cardSearchTextSql("new.")});
+END;
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_ad AFTER DELETE ON science_cards BEGIN
+  DELETE FROM science_cards_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_au AFTER UPDATE OF ${CARD_SEARCH_COLUMNS.join(", ")} ON science_cards BEGIN
+  DELETE FROM science_cards_fts WHERE rowid = old.id;
+  INSERT INTO science_cards_fts (rowid, body) VALUES (new.id, ${cardSearchTextSql("new.")});
+END;
+`;
+
 /** True when `<dir>/.git` is a pointer file, i.e. dir is a linked worktree. */
 function isWorktreePointer(dir: string): boolean {
   try {
@@ -891,16 +970,24 @@ export function openDb(): DatabaseSync {
  * SCHEMA_VERSION, regardless of what it was stamped as before. The pragma
  * exists for export/import compatibility checks (Squad.importRoom(),
  * src/core.ts), not to gate opening a db directly.
+ *
+ * The search index (SEARCH_SCHEMA) is created last, against the finished
+ * schema: opening a room only makes its objects exist. Filling it is left to
+ * the first search (src/search.ts), so no open pays for a large room's
+ * backfill -- the MCP server has five seconds to come up.
  */
 function migrateDb(db: DatabaseSync): void {
-  db.exec("PRAGMA journal_mode = WAL");
+  // busy_timeout first: even switching journal_mode takes the write lock, so
+  // two processes opening a fresh room at once must wait for each other.
   db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA journal_mode = WAL");
   db.exec(SCHEMA);
   ensureMessagesOccurrencesColumn(db);
   ensureMessagesSessionIdColumn(db);
   ensureRelayErrorColumns(db);
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
+  db.exec(SEARCH_SCHEMA);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 

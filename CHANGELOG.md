@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.59
+
+- New `squad search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json]` and
+  MCP `squad_search` search everything the room still stores, including history that has aged past the
+  retention window: messages and Science Cards (title, question and narrative fields), best match first,
+  as id, time, sender, kind and a snippet marking each match. Every word must appear; `word*` matches a
+  prefix and `"a phrase"` an exact phrase. Both are reads: neither moves a read cursor nor opens presence.
+- Search runs on a SQLite FTS5 index in the room (`messages_fts`, `science_cards_fts`) that triggers keep
+  in step with sends, edits, `squad prune`, `squad clear` and `squad import`. Opening a room only creates
+  the index; the first search backfills a room that predates it, in short transactions. The index is
+  derived from room content, so it is not room content: a room clear empties it, and `SCHEMA_VERSION`
+  stays 11.
+
 ## 0.19.58
 
 - Retention window (#404): `SQUAD_RETENTION_DAYS` (default 3, `0` turns it off). `squad_join` history and
