@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 import type { MessageKind } from "./core.js";
 import { squadDir } from "./db.js";
 import { formatHandoff } from "./handoff.js";
-import { withSafehouseInbox } from "./safehouse-inbox.js";
+import { queueDeferred, withSafehouseInbox, type DeferredEnvelope } from "./safehouse-inbox.js";
 
 /**
  * Relay engine (#112, phase 1 of #109): ship room chat to a remote
@@ -1443,7 +1443,7 @@ export interface SafehouseSyncOutcome {
   /** Entries the daemon still holds because the pull stopped early. */
   remaining: number;
   error?: string;
-  /** Why nothing was pulled: the daemon is unreachable or the target is misconfigured. */
+  /** Non-fatal warning when the pull stops early, including when the shared inbox fills up. */
   warning?: string;
 }
 
@@ -1655,7 +1655,6 @@ export async function syncSafehouseInbound(
   }
   result.roomId = session.roomId;
   try {
-    const sourceId = readRelaySourceId(db);
     const seen = db.prepare("SELECT 1 FROM safehouse_events WHERE room_id = ? AND remote_event_id = ?");
     const insertMessage = db.prepare(
       "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, NULL)",
@@ -1665,28 +1664,23 @@ export async function syncSafehouseInbound(
         "VALUES (?, ?, ?, ?, ?, ?)",
     );
     await withSafehouseInbox(config.socket, config.persona, config.timeoutMs, options.signal, async (inbox) => {
-      const save = inbox.prepare("INSERT OR IGNORE INTO pending(room_id, event_id, entry) VALUES (?, ?, ?)");
       const receive = (entries: unknown[]) => {
+        // The first outbound send may have created the source while this page was in flight.
+        const sourceId = readRelaySourceId(db);
         const batch: ParsedInboundEntry[] = [];
-        inbox.exec("BEGIN");
-        try {
-          for (const raw of entries) {
-            const parsed = readInboundEntry(raw, session.roomId, sourceId);
-            if (typeof parsed === "string") {
-              result.ignored++;
-            } else if (parsed.kind === "defer") {
-              save.run(parsed.roomId, parsed.eventId, JSON.stringify(raw));
-              result.ignored++;
-            } else {
-              batch.push(parsed);
-            }
+        const deferred: DeferredEnvelope[] = [];
+        for (const [index, raw] of entries.entries()) {
+          const parsed = readInboundEntry(raw, session.roomId, sourceId);
+          if (typeof parsed === "string") {
+            result.ignored++;
+          } else if (parsed.kind === "defer") {
+            deferred.push({ ...parsed, raw, index });
+            result.ignored++;
+          } else {
+            batch.push(parsed);
           }
-          inbox.exec("COMMIT");
-        } catch (err) {
-          inbox.exec("ROLLBACK");
-          throw err;
         }
-
+        const blocked = queueDeferred(inbox, deferred);
         const { insertedIds, deduped } = ingestInboundPage(
           db, seen, insertMessage, insertEvent, batch, session.roomId, config.target,
         );
@@ -1699,6 +1693,7 @@ export async function syncSafehouseInbound(
             // The observer runs after the room commit.
           }
         }
+        return blocked;
       };
 
       // A different room may already have advanced the daemon over our mail.
@@ -1718,19 +1713,28 @@ export async function syncSafehouseInbound(
         }
         const peek = await session.connection.check(nextId++, { peek: true });
         result.pulled += peek.entries.length;
-        result.remaining = peek.remaining;
+        result.remaining = peek.remaining + peek.entries.length;
         if (!peek.entries.length) break;
-        receive(peek.entries);
-        // Limit the advance to exactly the page we saved. New arrivals stay pending.
-        const ack = await session.connection.check(nextId++, { limit: peek.entries.length });
-        if (JSON.stringify(ack.entries) !== JSON.stringify(peek.entries)) {
-          // A separate non-Squad consumer moved this persona's cursor. Preserve
-          // anything the daemon actually returned, then report the contention.
-          receive(ack.entries);
-          throw new Error("safehouse mailbox changed between peek and acknowledgement");
+        const blocked = receive(peek.entries);
+        // Every local entry on the page is durable, even beyond an overflowing foreign entry.
+        // Stop the shared cursor immediately before the first entry we could not save.
+        const saved = blocked ? peek.entries.slice(0, blocked.index) : peek.entries;
+        if (saved.length) {
+          const ack = await session.connection.check(nextId++, { limit: saved.length });
+          if (JSON.stringify(ack.entries) !== JSON.stringify(saved)) {
+            // An independent consumer moved the cursor. Recover the actual reply where possible.
+            const unsaved = receive(ack.entries);
+            const detail = unsaved ? `. The full shared inbox could not save mail for ${unsaved.roomId}` : "";
+            throw new Error(`safehouse mailbox changed between peek and acknowledgement${detail}`);
+          }
+          result.remaining = ack.remaining;
         }
-        result.remaining = ack.remaining;
-        if (!ack.remaining) break;
+        if (blocked) {
+          throw new Error(
+            `shared inbox is full. Mail for ${blocked.roomId} remains on the daemon. Poll that room to advance the mailbox`,
+          );
+        }
+        if (!result.remaining) break;
       }
     });
   } catch (err) {

@@ -45,3 +45,46 @@ export async function withSafehouseInbox<T>(
     lock.close();
   }
 }
+
+export interface DeferredEnvelope {
+  roomId: string;
+  eventId: string;
+  raw: unknown;
+  index: number;
+}
+
+const MAX_PENDING_ENTRIES = 1024;
+const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+
+/** Save other rooms' mail in cursor order. The first envelope that won't fit stays on the daemon. */
+export function queueDeferred(inbox: DatabaseSync, entries: DeferredEnvelope[]): DeferredEnvelope | undefined {
+  if (!entries.length) return;
+  // withSafehouseInbox holds the exclusive consumer lock across this transaction and the cursor advance.
+  const usage = inbox.prepare("SELECT count(*) AS n, coalesce(sum(octet_length(entry)), 0) AS bytes FROM pending").get()!;
+  let count = Number(usage.n);
+  let bytes = Number(usage.bytes);
+  const seen = inbox.prepare("SELECT 1 FROM pending WHERE room_id = ? AND event_id = ?");
+  const save = inbox.prepare("INSERT INTO pending(room_id, event_id, entry) VALUES (?, ?, ?)");
+  let blocked: DeferredEnvelope | undefined;
+  inbox.exec("BEGIN");
+  try {
+    for (const entry of entries) {
+      // A retry can acknowledge a previously saved envelope even when the inbox is full.
+      if (seen.get(entry.roomId, entry.eventId)) continue;
+      const json = JSON.stringify(entry.raw);
+      const size = Buffer.byteLength(json);
+      if (count >= MAX_PENDING_ENTRIES || bytes + size > MAX_PENDING_BYTES) {
+        blocked = entry;
+        break;
+      }
+      save.run(entry.roomId, entry.eventId, json);
+      count++;
+      bytes += size;
+    }
+    inbox.exec("COMMIT");
+  } catch (err) {
+    if (inbox.isTransaction) inbox.exec("ROLLBACK");
+    throw err;
+  }
+  return blocked;
+}

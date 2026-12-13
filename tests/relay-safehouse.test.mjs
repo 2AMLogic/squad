@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 
 import { openDb, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
@@ -147,7 +148,8 @@ async function mockSafehoused(t, opts = {}) {
           remaining,
         });
       };
-      if (state.delay) setTimeout(answerCheck, state.delay);
+      if (req.peek && opts.onPeek) opts.onPeek(answerCheck);
+      else if (state.delay) setTimeout(answerCheck, state.delay);
       else answerCheck();
       return;
     }
@@ -182,7 +184,7 @@ async function mockSafehoused(t, opts = {}) {
           envelope: { v: 1, from: "squad", to: req.to ?? "*", type: req.type, body: req.body },
         });
       }
-      sock.write(
+      const acknowledge = () => sock.write(
         `${JSON.stringify({
           id,
           ok: true,
@@ -192,6 +194,8 @@ async function mockSafehoused(t, opts = {}) {
           ...(state.degradeTo ? { degraded_from: req.type } : {}),
         })}\n`,
       );
+      if (opts.onSendAck) opts.onSendAck(acknowledge);
+      else acknowledge();
     };
     if (state.delay) setTimeout(answer, state.delay);
     else answer();
@@ -1339,6 +1343,64 @@ test("reading room A preserves room B's pending mail on their shared persona", a
   assert.equal((await syncSafehouseInbound(b.db, config)).inserted, 0);
 });
 
+test("a room that never polls cannot grow the shared inbox beyond its byte budget", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const other = "!idle:example.org";
+  const daemon = await mockSafehoused(t, { rooms: { [other]: { ok: true, room_id: other } } });
+  const aConfig = configFor(daemon, {}, { timeoutMs: 5000 });
+  // Each body is 1 MiB in UTF-8, plus envelope metadata. Only three fit in 4 MiB.
+  const body = "é".repeat(512 * 1024);
+  const mail = i => mailboxEntry({ room_id: other, event_id: `$idle_${i}`, envelope: { body } });
+  daemon.state.inbox.push(mail(1), mail(2));
+  assert.equal((await syncSafehouseInbound(a.db, aConfig)).status, "ok");
+  daemon.state.inbox.push(mail(3), mail(4), mailboxEntry({ event_id: "$active" }));
+  const overflow = await syncSafehouseInbound(a.db, aConfig);
+  assert.match(overflow.warning ?? "", /inbox.*full.*!idle:example.org/);
+  assert.equal(overflow.remaining, 2);
+  assert.equal(overflow.inserted, 1, "room A still receives its own message from the peeked page");
+  assert.deepEqual(daemon.state.inbox.map(e => e.event_id), ["$idle_4", "$active"]);
+
+  const base = join(process.env.XDG_STATE_HOME, "squad", "safehouse");
+  const file = join(base, readdirSync(base)[0], "pending.db");
+  const bytesBefore = statSync(file).size;
+  daemon.state.inbox.push(mail(5));
+  assert.match((await syncSafehouseInbound(a.db, aConfig)).warning, /inbox.*full/);
+  assert.equal(statSync(file).size, bytesBefore, "repeated misses consume no more disk");
+  const inbox = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(inbox.prepare("SELECT count(*) AS n FROM pending").get().n, 3);
+  } finally {
+    inbox.close();
+  }
+
+  const bConfig = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other }, { timeoutMs: 5000 });
+  assert.equal((await syncSafehouseInbound(b.db, bConfig)).inserted, 5, "durable queue and daemon tail both arrive");
+  const resumed = await syncSafehouseInbound(a.db, aConfig);
+  assert.equal(resumed.warning, undefined);
+  assert.equal(resumed.deduped, 1);
+  assert.equal(a.db.prepare("SELECT count(*) AS n FROM messages").get().n, 1);
+  assert.equal(daemon.state.inbox.length, 0);
+});
+
+test("the shared inbox caps small envelopes and can acknowledge duplicates at capacity", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const other = "!idle:example.org";
+  const entry = i => mailboxEntry({ room_id: other, event_id: `$tiny_${i}` });
+  daemon.state.checkPageSize = 64;
+  daemon.state.inbox.push(...Array.from({ length: 1024 }, (_, i) => entry(i)));
+  assert.equal((await syncSafehouseInbound(db, config)).status, "ok");
+  daemon.state.inbox.push(entry(0), entry(1024));
+  const blocked = await syncSafehouseInbound(db, config);
+  assert.match(blocked.warning, /inbox.*full.*!idle:example.org/);
+  assert.deepEqual(daemon.state.inbox.map(e => e.event_id), ["$tiny_1024"]);
+  const retry = await syncSafehouseInbound(db, config);
+  assert.equal(retry.remaining, 1);
+  assert.equal(daemon.checks().at(-1).peek, true, "a blocked first entry stays unread");
+});
+
 test("concurrent Squad readers serialize consuming checks on a shared cursor", async (t) => {
   const a = room(t);
   const b = room(t);
@@ -1444,6 +1506,32 @@ test("outbound sends record remote_event_id and suppress echoes, while inbound r
   assert.equal(secondRelay.shipped, 0, "inbound message is skipped by outbound relay");
   assert.equal(secondRelay.cursor, 2, "cursor still advances past the inbound message");
   assert.equal(daemon.sends().length, 1, "no second outbound send");
+});
+
+test("the first outbound echo is suppressed when a peek started before the first send", { timeout: 5000 }, async (t) => {
+  const { db } = room(t);
+  const peek = Promise.withResolvers();
+  const sendAck = Promise.withResolvers();
+  const daemon = await mockSafehoused(t, { onPeek: peek.resolve, onSendAck: sendAck.resolve });
+  daemon.state.echoSends = true;
+  const config = configFor(daemon);
+  seed(db, [{ body: "first message" }]);
+
+  const pulling = syncSafehouseInbound(db, config);
+  const replyToPeek = await peek.promise;
+  assert.equal(db.prepare("SELECT source_id FROM relay_source").get(), undefined);
+  const sending = relayOnce(db, config);
+  const acknowledgeSend = await sendAck.promise;
+  replyToPeek();
+  const pulled = await pulling;
+  acknowledgeSend();
+  assert.equal((await sending).shipped, 1);
+  assert.equal(pulled.status, "ok", pulled.error);
+  assert.equal(pulled.inserted, 0);
+  assert.equal(pulled.deduped, 1);
+  assert.deepEqual(db.prepare("SELECT body FROM messages").all().map(row => row.body), ["first message"]);
+  assert.deepEqual(db.prepare("SELECT direction, message_id FROM safehouse_events").all().map(r => ({ ...r })),
+    [{ direction: "outbound", message_id: 1 }]);
 });
 
 test("outbound echo with lost send reply is still suppressed by this room's source_id tag, while other rooms pass", async (t) => {
