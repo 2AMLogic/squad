@@ -475,7 +475,9 @@ Human CLI usage:
                                duration like 3d, 36h, 2w). Never touches open
                                goals, live claims, open reviews, Science
                                Cards, nodes, integration state or cursors.
-                               --dry-run prints the counts and writes nothing
+                               --dry-run prints the counts and writes nothing;
+                               a real prune also vacuums what it deleted back
+                               to disk and reports bytes_before/after/freed
   squad export <path>         Export this room (every table) to a portable
                                SQLite file at <path> -- WAL-safe (reads
                                through pending WAL writes); refuses to

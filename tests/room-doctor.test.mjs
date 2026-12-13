@@ -520,7 +520,7 @@ test("storage diagnostics report prunable-message byte estimate and recommend sq
   assert.ok(pruneFinding, `expected a storage_bloat finding recommending squad prune: ${JSON.stringify(bloat)}`);
   assert.ok(pruneFinding.evidence.includes(`${prunable.estimated_bytes} payload bytes`));
   assert.match(pruneFinding.next_step, /remove ~[\d.]+ KiB of message payload/i);
-  assert.match(pruneFinding.next_step, /database file may stay the same size/i);
+  assert.match(pruneFinding.next_step, /prune report measures disk space reclaimed and explains any deferral/i);
 
   const formatted = formatRoomDoctorReport(report);
   assert.match(formatted, /squad prune/);

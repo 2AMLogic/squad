@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.62
+
+- `squad prune` returns the disk space its deletions free (#419). SQLite keeps the pages of deleted rows for
+  reuse, so pruning left `.squad/squad.db` as large as before; a prune that deleted something now follows them
+  with a `VACUUM` and a log-truncating checkpoint, and its report (text and `--json`) ends with `bytes_before`,
+  `bytes_after` and `bytes_freed` for `squad.db` + `-wal`. When another connection keeps the room busy the prune
+  still succeeds and reports `vacuum_deferred`; `squad node compact` on a quiet room returns the space. A dry
+  run, or a prune with nothing to delete, does not vacuum.
+
 ## 0.19.61
 
 - New `squad read --around <id> [--context <k>] [--json]` and MCP `squad_read_context(id, context)`

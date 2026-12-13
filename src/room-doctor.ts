@@ -896,7 +896,7 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
         summary: `${prunable.count} message(s) older than ${prunable.older_than} can be pruned (~${formatBytes(prunable.estimated_bytes)} of payload).`,
         evidence: `${prunable.count} prunable message(s) before ${prunable.cutoff} totaling ~${prunable.estimated_bytes} payload bytes (${formatBytes(prunable.estimated_bytes)})${heldSuffix}; room total ${formatBytes(storage.total_bytes)}.`,
         age_ms: prunable.oldest_ts ? now - Date.parse(prunable.oldest_ts) : null,
-        next_step: `Preview with 'squad prune --dry-run', then run 'squad prune' to remove ~${formatBytes(prunable.estimated_bytes)} of message payload, including associated route data. SQLite can reuse freed pages, so the database file may stay the same size.`,
+        next_step: `Preview with 'squad prune --dry-run', then run 'squad prune' to remove ~${formatBytes(prunable.estimated_bytes)} of message payload, including associated route data. The prune report measures disk space reclaimed and explains any deferral.`,
       });
     }
   }
