@@ -32,7 +32,10 @@ export const MAX_SEARCH_LIMIT = 100;
 export const SEARCH_USAGE =
   "usage: squad search <query> [--kind chat,system,handoff,card] [--sender <persona>] [--limit N] [--json] " +
   "(search every stored message and Science Card, including what has aged past the retention window; " +
-  "every word must appear, word* matches a prefix and \"...\" a phrase; a read that moves no cursor)";
+  "every word must appear, word* matches a prefix and \"...\" a phrase; a read that moves no cursor) | " +
+  "squad search --room <repo-path> <query> [the same flags] " +
+  "(the same search of another repo's room, read-only; leading argument only, and only when that room's " +
+  "routing.json allows context reads from this one)";
 
 /**
  * Rows one backfill transaction adds. Each transaction holds the room's write
@@ -276,6 +279,30 @@ export interface SearchOptions {
   sender?: string | null;
   /** Hits returned per source, 1 to {@link MAX_SEARCH_LIMIT}. */
   limit?: number | null;
+  /**
+   * Bring the index up to date first (default true). Off for a room opened
+   * read-only (#437): a backfill is a write, so an index that is behind is
+   * reported instead and the room is left exactly as it was.
+   */
+  backfill?: boolean;
+}
+
+/**
+ * Whether the search index is up to date with the room, judged by reads
+ * alone: the check {@link ensureSearchIndex} makes before it takes the write
+ * lock. False for a room that predates the index, or holds rows its triggers
+ * never saw.
+ */
+export function searchIndexIsCurrent(db: DatabaseSync): boolean {
+  return SEARCH_INDEXES.every((index) => {
+    try {
+      return indexRowDelta(db, index) === 0;
+    } catch (err) {
+      // A room written before the index existed has no `<table>_docsize`.
+      if (err instanceof Error && /no such table/i.test(err.message)) return false;
+      throw err;
+    }
+  });
 }
 
 /** A message that matches. Its full text stays in the room: `squad read` shows it. */
@@ -342,8 +369,9 @@ const snippet = (table: SearchIndex["table"]): string =>
 
 /**
  * Search everything the room still stores, backfilling the index first if the
- * room has rows the triggers never saw. Throws on a query with no searchable
- * words, an unknown kind or a limit out of range.
+ * room has rows the triggers never saw -- unless `backfill` is off, for a room
+ * opened read-only, where a stale index is an error instead of a write. Throws
+ * on a query with no searchable words, an unknown kind or a limit out of range.
  */
 export function searchRoom(db: DatabaseSync, query: string, opts: SearchOptions = {}): SearchResult {
   const match = toFtsQuery(query);
@@ -353,7 +381,13 @@ export function searchRoom(db: DatabaseSync, query: string, opts: SearchOptions 
     throw new Error(`squad search: limit must be a whole number from 1 to ${MAX_SEARCH_LIMIT}`);
   const sender = opts.sender == null ? null : opts.sender;
   if (sender !== null && !sender.trim()) throw new Error("squad search: sender must not be empty");
-  if (!ensureSearchIndex(db).complete)
+  if (opts.backfill === false) {
+    if (!searchIndexIsCurrent(db))
+      throw new Error(
+        "squad search: the search index of this room is behind its messages, and a read-only connection cannot fill it; " +
+          "run 'squad search' once inside that room to bring the index up to date",
+      );
+  } else if (!ensureSearchIndex(db).complete)
     throw new Error("squad search: the search index could not be brought up to date; try again on a quiet room");
 
   // Without an explicit `kinds`, every message kind is in scope, including

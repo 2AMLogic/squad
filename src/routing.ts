@@ -23,6 +23,17 @@ import { canonicalRoomDir, roomDirForPath } from "./db.js";
  * canonicalized (symlinks resolved, worktrees mapped to their primary clone),
  * so an alias cannot slip past a list.
  *
+ * One key is opt-in instead (#437):
+ *
+ *   {
+ *     "allow_context_reads_from": ["../repo-b"]
+ *   }
+ *
+ * - `allow_context_reads_from`: rooms whose agents may *read* this room's
+ *   history (`search`, `read --around`, `node show`, `query`) without sending
+ *   anything into it. An absent file or key denies every reader: no room is
+ *   readable from outside until its owner lists the rooms that may look.
+ *
  * These are cooperative application policies enforced by squad itself, not an
  * operating-system access-control boundary: any process that can write the
  * other room's files can bypass them.
@@ -34,12 +45,16 @@ export interface RoutingPolicy {
   accept_from: string[] | null;
   /** Canonical rooms replies may be delivered to; null = unrestricted. */
   reply_to: string[] | null;
+  /** Canonical rooms allowed to read this room's context; null = not opted in, so nobody. */
+  allow_context_reads_from: string[] | null;
   /** Where the policy was read from, or null when the room has none. */
   file: string | null;
 }
 
-const POLICY_KEYS = ["accept_from", "reply_to"] as const;
-const POLICY_SHAPE = '{"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...]}';
+const POLICY_KEYS = ["accept_from", "reply_to", "allow_context_reads_from"] as const;
+const POLICY_SHAPE =
+  '{"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...], ' +
+  '"allow_context_reads_from": ["<repo-path>", ...]} (any key may be omitted)';
 
 /** The canonical room an allowlist entry names. */
 function canonicalEntry(entry: string, roomDir: string): string {
@@ -55,9 +70,10 @@ function canonicalEntry(entry: string, roomDir: string): string {
  */
 export function loadRoutingPolicy(roomDir: string): RoutingPolicy {
   const file = join(roomDir, ROUTING_POLICY_FILE);
-  if (!existsSync(file)) return { accept_from: null, reply_to: null, file: null };
+  if (!existsSync(file))
+    return { accept_from: null, reply_to: null, allow_context_reads_from: null, file: null };
   const fail = (why: string): never => {
-    throw new Error(`invalid routing policy at ${file}: ${why}. Expected ${POLICY_SHAPE} (either key may be omitted).`);
+    throw new Error(`invalid routing policy at ${file}: ${why}. Expected ${POLICY_SHAPE}.`);
   };
   let parsed: unknown;
   try {
@@ -76,7 +92,12 @@ export function loadRoutingPolicy(roomDir: string): RoutingPolicy {
       fail(`"${key}" must be an array of non-empty path strings`);
     return (value as string[]).map((entry) => canonicalEntry(entry.trim(), roomDir));
   };
-  return { accept_from: list("accept_from"), reply_to: list("reply_to"), file };
+  return {
+    accept_from: list("accept_from"),
+    reply_to: list("reply_to"),
+    allow_context_reads_from: list("allow_context_reads_from"),
+    file,
+  };
 }
 
 /** Refuse a cross-room send from `sourceRoom` that `destRoom`'s policy does not accept. */
@@ -101,6 +122,27 @@ export function assertReplyAllowed(replyingRoom: string, destRoom: string): void
       `this room's routing policy (${policy.file}: "reply_to"${policy.reply_to.length ? "" : " is empty"}) ` +
         `does not allow delivering replies to ${dest}`,
     );
+}
+
+/**
+ * Refuse a read of `targetRoom` by an agent in `callerRoom` unless the target's
+ * policy opted that caller in (#437). Unlike the two send directions, an
+ * absent key denies: a room stays unreadable from outside until its owner
+ * lists who may look.
+ */
+export function assertContextReadAllowed(targetRoom: string, callerRoom: string): void {
+  const policy = loadRoutingPolicy(targetRoom);
+  const caller = canonicalRoomDir(callerRoom);
+  const list = policy.allow_context_reads_from;
+  if (list?.includes(caller)) return;
+  const file = join(targetRoom, ROUTING_POLICY_FILE);
+  const why =
+    policy.file === null
+      ? `: it has no ${ROUTING_POLICY_FILE}. To opt in, create ${file} with {"allow_context_reads_from": ["${caller}"]}`
+      : list === null
+        ? ` (routing policy ${policy.file}: "allow_context_reads_from" is not set). To opt in, add "${caller}" to that list`
+        : ` (routing policy ${policy.file}: "allow_context_reads_from"${list.length ? "" : " is empty"}); add "${caller}" to it to opt in`;
+  throw new Error(`the room at ${targetRoom} does not allow context reads from ${caller}${why}; nothing was read`);
 }
 
 /**

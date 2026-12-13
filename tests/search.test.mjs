@@ -984,7 +984,7 @@ test("the MCP tool squad_search reads the same index and leaves the caller's cur
     const { tools } = await reader.listTools();
     const tool = tools.find((t) => t.name === "squad_search");
     assert.ok(tool, "squad_search is registered");
-    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "limit", "query", "sender"]);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "limit", "query", "room", "sender"]);
     assert.deepEqual(tool.inputSchema.required, ["query"]);
 
     await call(reader, "squad_join");

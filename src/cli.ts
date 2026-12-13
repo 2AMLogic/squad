@@ -10,6 +10,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { openDb, openDbReadOnly, openExistingRoom, dbPath, squadDir, findRepoRoot, canonicalRoomDir } from "./db.js";
 import { assertInboundAllowed } from "./routing.js";
+import { EXTERNAL_ROOM_NOTE, readExternalRoom, resolveContextRoom, type ExternalRoom } from "./room-read.js";
 import { replyGapWarning, runtimeSetupLines } from "./runtime-setup.js";
 import {
   Squad,
@@ -458,7 +459,8 @@ const COMMAND_USAGE: Record<string, string> = {
   integration:
     "usage: squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)",
   leave: "usage: squad leave (end this persona's presence lease(s) and announce the departure)",
-  node: "usage: squad node create|list|show|update|submit|claim|review|revision|compact (see squad help)",
+  node: "usage: squad node create|list|show|update|submit|claim|review|revision|compact; " +
+    "squad node --room <repo-path> show <id> (read one node of another repo's room, read-only) (see squad help)",
   outline:
     "usage: squad outline render|status [path]|publish <request-key> [path] [--build-timeout-ms N]",
   path: "usage: squad path (print the database path)",
@@ -469,7 +471,8 @@ const COMMAND_USAGE: Record<string, string> = {
   query: QUERY_USAGE,
   read:
     "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor) | " +
-    "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease)",
+    "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease) | " +
+    "squad read --room <repo-path> --around <id> [--context <k>] [--json] (the same slice from another repo's room, read-only; leading argument only, and only when that room's routing.json allows context reads from this one)",
   release: "usage: squad release <path> (exactly one path argument; quote paths containing spaces)",
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
   search: SEARCH_USAGE,
@@ -541,6 +544,19 @@ Human CLI usage:
                                 with deterministic --offset pagination
                                 reporting next_offset when more rows remain.
                                 Touches no cursor, presence or room state
+  squad search --room <repo-path> <query> [--kind ...] [--sender <persona>] [--limit N] [--json]
+  squad read --room <repo-path> --around <id> [--context <k>] [--json]
+  squad node --room <repo-path> show <id>
+  squad query --room <repo-path> "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json]
+                                The same four reads against another repo's
+                                existing room, for reference context. Strictly
+                                read-only there: nothing is written, no session
+                                or presence lease is opened and no cursor moves.
+                                --room is a leading argument, right after the
+                                command. An agent may do this only when that
+                                room's routing.json lists this room under
+                                "allow_context_reads_from"; a person at a
+                                terminal needs no policy
   squad tail                  Follow the room live (Ctrl-C to stop)
   squad join --as <label> [--json]
                                Shell-only agents: mint a unique persona, open
@@ -717,10 +733,15 @@ The room is per-repo: data lives in <repo-root>/.squad/, found by walking up
 from the current directory (falling back to ~/.squad outside any repo). Inside
 a git worktree the room is the primary clone's, so every worktree shares one.
 
-Cross-room replies: nothing crosses rooms except what someone explicitly sends.
-A room can restrict senders and reply destinations in <room>/routing.json:
-  {"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...]}
-An omitted key allows that direction; an empty list denies it.
+Cross-room traffic: nothing is sent into another room except what someone
+explicitly sends there, and no agent reads one except where that room opted
+in. A room's <room>/routing.json governs both:
+  {"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...],
+   "allow_context_reads_from": ["<repo-path>", ...]}
+accept_from and reply_to restrict sends and replies: an omitted key allows that
+direction, an empty list denies it. allow_context_reads_from opens the room to
+the read-only --room queries above from the listed rooms; omitted, no agent may
+read it.
 
 Environment:
   SQUAD_PERSONA   Explicit identity override (default: human without a session token)
@@ -1168,6 +1189,101 @@ function planRoomSend(rest: string[]): RoomSendPlan {
   return { sourceDir, sourceExists, targetDir };
 }
 
+/** The read-only commands that take a leading `--room <path>` (#437). */
+const ROOM_READ_COMMANDS = new Set(["search", "read", "node", "query"]);
+
+/**
+ * Recognize `squad <cmd> --room <path> ...` on a read-only command and strip
+ * the flag, so the command's own parser sees what it always sees (#437). Like
+ * `send --room`, only the leading position is the flag. `read` and `node` take
+ * it for one sub-action each: the one that is a pure read.
+ *
+ * Returns the path, or null when the command takes no `--room` or none was
+ * given. A usage error is thrown here, before any room is opened.
+ */
+function parseRoomRead(cmd: string | undefined, rest: string[]): string | null {
+  if (cmd === undefined || !ROOM_READ_COMMANDS.has(cmd)) return null;
+  const [flag, path, ...after] = rest;
+  if (flag !== "--room") return null;
+  if (path === undefined) throw new Error(COMMAND_USAGE[cmd]);
+  if (cmd === "read" && !isReadAroundArgs(after))
+    throw new Error(
+      "--room is supported here for `squad read --around <id>` only: plain `squad read` renews a presence lease " +
+        `and --unread advances a cursor, which a cross-room read never does\n${COMMAND_USAGE.read}`,
+    );
+  if (cmd === "node" && after[0] !== "show")
+    throw new Error(
+      "--room is supported here for `squad node show <id>` only: every other node action changes a room, " +
+        `and a cross-room read never does\n${COMMAND_USAGE.node}`,
+    );
+  rest.splice(0, 2);
+  return path;
+}
+
+/**
+ * Run a read-only command against `room`, another repo's room (#437). The room
+ * is opened read-only and closed again, and nothing is constructed that could
+ * open a session, so no `sessions` row, presence lease or cursor is touched
+ * there. The arguments are parsed first: a usage error is not a read.
+ *
+ * stdout is what the same command prints inside that room. The boundary note
+ * goes to stderr, so `--json` stays parseable.
+ */
+function runRoomRead(cmd: string, room: ExternalRoom, rest: string[]): void {
+  let run: () => string;
+  switch (cmd) {
+    case "search": {
+      const opts = parseSearchArgs(rest);
+      run = () => {
+        const result = readExternalRoom(room, (db) =>
+          searchRoom(db, opts.query, {
+            kinds: opts.kinds,
+            sender: opts.sender,
+            limit: opts.limit,
+            backfill: false,
+          }),
+        );
+        return opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatSearchResult(result);
+      };
+      break;
+    }
+    case "read": {
+      const opts = parseReadAroundArgs(rest);
+      run = () => {
+        const slice = readExternalRoom(room, (db) =>
+          new Squad(db, "human").readContext(opts.id, opts.context),
+        );
+        return opts.json ? `${JSON.stringify(slice, null, 2)}\n` : formatReadContext(slice);
+      };
+      break;
+    }
+    case "node": {
+      if (rest.length !== 2) throw new Error(COMMAND_USAGE.node);
+      const id = nodeInteger(rest[1]);
+      run = () =>
+        `${JSON.stringify(readExternalRoom(room, (db) => new Squad(db, "human").nodeGet(id)), null, 2)}\n`;
+      break;
+    }
+    default: {
+      const opts = parseQueryArgs(rest);
+      run = () => {
+        const result = queryRoomAt(room.dir, opts.sql, opts);
+        return opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatQueryResult(result);
+      };
+    }
+  }
+  if (!quiet())
+    process.stderr.write(`squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${room.dir})\n`);
+  process.stdout.write(run());
+}
+
+/** A node id or revision as the node commands spell it: a positive integer. */
+function nodeInteger(raw: string | undefined): number {
+  if (!raw || !/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+    throw new Error("node: expected a positive integer ID/revision");
+  return Number(raw);
+}
+
 /** Env markers an agent harness exports into the shell it runs the CLI from. */
 const AGENT_HARNESS_MARKERS = [
   "CLAUDECODE",
@@ -1175,6 +1291,20 @@ const AGENT_HARNESS_MARKERS = [
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
 ];
+
+/**
+ * True when an agent, rather than the operator at a terminal, is driving this
+ * CLI call: it carries an identity (`SQUAD_PERSONA`, `SQUAD_SESSION_ID`) or a
+ * harness marker -- the same evidence guardImplicitHuman() refuses to post as
+ * 'human' under. Decides who a cross-room read's policy applies to (#437).
+ */
+function agentDrivingCli(): boolean {
+  return Boolean(
+    process.env.SQUAD_PERSONA ||
+      process.env.SQUAD_SESSION_ID ||
+      AGENT_HARNESS_MARKERS.some((k) => process.env[k]),
+  );
+}
 
 interface ResolvedCliIdentity {
   persona: string | undefined;
@@ -1521,6 +1651,33 @@ export async function runCli(argv: string[]): Promise<void> {
       return;
     }
   }
+  // `squad search --room --help` asks about the command, never about a path named "--help".
+  if (
+    rest[0] === "--room" &&
+    cmd !== undefined &&
+    ROOM_READ_COMMANDS.has(cmd) &&
+    (rest[1] === "--help" || rest[1] === "-h")
+  ) {
+    console.log(COMMAND_USAGE[cmd]);
+    console.log("(run 'squad help' for the full command reference)");
+    return;
+  }
+  // A cross-room read (#437). The caller's room is the room the command runs
+  // in (SQUAD_DIR, else the repo around cwd): the same source room a send resolves.
+  const roomPath = parseRoomRead(cmd, rest);
+  if (cmd !== undefined && roomPath !== null) {
+    const externalRoom = resolveContextRoom(roomPath, canonicalRoomDir(squadDir()), {
+      operator: !agentDrivingCli(),
+      flag: "--room",
+      usage: COMMAND_USAGE[cmd],
+    });
+    // A path naming the caller's own room is not a cross-room read: the command
+    // then runs, below, exactly as it would without the flag.
+    if (externalRoom) {
+      runRoomRead(cmd, externalRoom, rest);
+      return;
+    }
+  }
   if (roomSend && roomSend.sourceDir !== roomSend.targetDir) {
     if (roomSend.sourceExists) {
       runRoutedSend(rest, roomSend);
@@ -1753,15 +1910,7 @@ export async function runCli(argv: string[]): Promise<void> {
     }
     case "node": {
       const [action = "list", ...args] = rest;
-      const integer = (raw: string | undefined) => {
-        if (
-          !raw ||
-          !/^[1-9][0-9]*$/.test(raw) ||
-          !Number.isSafeInteger(Number(raw))
-        )
-          throw new Error("node: expected a positive integer ID/revision");
-        return Number(raw);
-      };
+      const integer = nodeInteger;
       let result;
       if (action === "list" && !args.length) result = squad.nodeList();
       else if (action === "show" && args.length === 1)
