@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.64
+
+- The relay can now target a local [safehouse](https://github.com/rjwalters/safehouse) daemon (#428). With
+  `SQUAD_RELAY_SAFEHOUSE_SOCKET` and `SQUAD_RELAY_SAFEHOUSE_ROOM` set (or `socket` and `room` in
+  `.squad/safehouse.json`), `squad relay` and a live MCP server ship each room message to that daemon's Unix
+  socket as one `envelope-v1` `send` request, addressed to everyone, for the encrypted Matrix room it owns.
+  `chat` and `handoff` messages ship as `chat` and `handoff` and `system` notices as `digest`; each body leads
+  with the squad sender and ends with `[squad.message_id=<source-id>/<id>]`. The persistent source ID
+  distinguishes same-named Squad databases. `SQUAD_RELAY_SAFEHOUSE_PERSONA` names the `hello` persona (default `squad`), which
+  safehoused must allowlist.
+- The relay registers all destinations before shipping. For Safehouse it verifies encryption and sends
+  to the resolved Matrix room ID. Filtered messages advance the cursor even while the daemon is offline.
+  A failed check, refused send or lost acknowledgment holds the eligible backlog for retry and protects
+  it from `squad prune`. `squad relay status` shows each destination's cursor and last error.
+
+## 0.19.63
+
+- Prune-exempt handoff digests (`kind: "handoff"`, #426): `Squad.send()`, `squad send --handoff [--title <text>] [--artifact <path>]... <text...>`, and MCP `squad_send` with `kind: "handoff"` (optional `title` and `artifacts`) record durable turn/workstream handoff summaries in `messages` without changing `SCHEMA_VERSION`.
+- `squad prune` keeps aged `kind = 'handoff'` rows by default and reports kept handoff counts (`kept.handoffs` in `PruneReport`, and in `squad doctor --room`'s prunable-message estimate); pass `--include-handoffs` to prune aged handoffs as well. The Phase 1 FTS5 search index stays consistent across prunes with and without `--include-handoffs`, and `squad search` / `squad_search` now accept `handoff` under `--kind` / `kind`.
+- `squad_join` (with optional `handoff_limit`, default `5`) and `squad join --as` now return the latest handoffs in chronological order even when older than `SQUAD_RETENTION_DAYS`.
+
 ## 0.19.62
 
 - `squad prune` returns the disk space its deletions free (#419). SQLite keeps the pages of deleted rows for

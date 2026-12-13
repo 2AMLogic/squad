@@ -186,8 +186,8 @@ personas; `--json` is available for scripts.
 
 | Tool | Semantics |
 |---|---|
-| `squad_join` | Open a presence lease (returns your `session_id` + `lease_expires_at`); get members with their presence (`active`/`idle`/`stale`), open goals, current file claims, the directed review requests still gating you (`pending_reviews`, most urgent first), unanswered cross-room requests (`cross_room_requests`, oldest first, with origin and age) and stored replies still awaiting delivery (`pending_deliveries`), recent history. Advances your session's read cursor past the returned history. Idempotent. Optional `persona` renames an unpinned identity. |
-| `squad_send` | Post to the room (`@name` to address someone). Optional `reply_to` (a message id in this room) replies explicitly; replying to a cross-room request also delivers the reply to the asking room — see [Cross-room requests and replies](#cross-room-requests-and-replies). |
+| `squad_join` | Open a presence lease (returns your `session_id` + `lease_expires_at`); get members with their presence (`active`/`idle`/`stale`), open goals, current file claims, the directed review requests still gating you (`pending_reviews`, most urgent first), unanswered cross-room requests (`cross_room_requests`, oldest first, with origin and age) and stored replies still awaiting delivery (`pending_deliveries`), recent history (retention window), and the latest `handoffs` digest (default 5, configurable via `handoff_limit`, oldest first, surfaced even past `SQUAD_RETENTION_DAYS`). Advances your session's read cursor past the returned history. Idempotent. Optional `persona` renames an unpinned identity. |
+| `squad_send` | Post to the room (`@name` to address someone). Pass `kind: "handoff"` (with optional single-line `title` and `artifacts` path list) to store a durable turn/workstream handoff summary preserved across `squad prune` and surfaced in `squad_join`. Optional `reply_to` (a message id in this room, chat only) replies explicitly; replying to a cross-room request also delivers the reply to the asking room — see [Cross-room requests and replies](#cross-room-requests-and-replies). |
 | `squad_retry_delivery` | Retry a cross-room reply whose delivery failed, by `delivery_id`. Never duplicates a copy that already arrived. |
 | `squad_check` | Unread messages via a durable **per-session** cursor (excludes your own), **plus every peer's presence** (`active`/`idle`/`stale`) and your own renewed lease — so a pause is distinguishable from a dead session without re-joining — plus `pending_review_count`/`pending_reviews` next to `open_goals`/`active_claims`. Consumes by default; `peek: true` looks without consuming; `wait_seconds` long-polls. |
 | `squad_read_context` | Stored history **around one message id**: that message (`id`) plus up to `context` stored messages before it and as many after (default `2`, max `100`), oldest first, as `{ id, context, target_index, messages }`. Covers everything still stored, including messages older than the retention window that `squad_join` history and `squad_check` leave out, and skips ids `squad prune` removed. A pure read: it never touches a read cursor and does **not** renew your presence lease, so `squad_check` still returns what it would have. CLI: `squad read --around <id> [--context <k>] [--json]`. Like the other extended tools it loads lazily in Antigravity (`call_mcp_tool`). |
@@ -796,7 +796,7 @@ legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 - **prune** — drop messages, expired cross-room requests and stale claims older than the retention window, and return the disk space they took (`squad prune --dry-run` first); safe during a live session
 - **clear** — wipe the room for a fresh session when the user explicitly requests a reset
 
-Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
+Human CLI: `squad send [--room <repo> | --handoff [--title <text>] [--artifact <path>]... | --reply <id> | --retry <delivery-id>] | read [--unread] | search <query> [--kind chat,system,handoff,card] [--sender <persona>] [--limit N] [--json] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] [--include-handoffs] [--json] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
 
 `squad doctor` is a preflight/diagnostic: it checks that the runtime dependencies resolve (`@modelcontextprotocol/sdk`, `zod` — the packages `mcp.js` needs but no other module does), that the database is reachable, and reports how the persona will resolve. It also prints informational `[info]` lines for this repo's Claude Code setup (squad tools in `.mcp.json`, inbox/reentry hook) and Codex setup (`~/.codex/config.toml`; no new-message notice, by design), with a fix command when something is missing; these never fail the run. `squad send`/`read` print the same gap as a single stderr warning when an agent harness is detected. Run it whenever a harness comes up with no `squad_*` tools and you can't tell whether the room just isn't configured or the server is actually broken. It works even when the dependencies it's checking are missing — see below.
 
@@ -859,18 +859,42 @@ returns a `backlog` and `squad wait` prints a `backlog:` line pointing at
 `/squad:prune`, which runs:
 
 ```
-squad prune --dry-run                 # counts only, writes nothing
-squad prune [--older-than 7d] [--json]
+squad prune --dry-run                          # counts only, writes nothing
+squad prune [--older-than 7d] [--include-handoffs] [--json]
 ```
 
 It deletes messages, the routing rows of expired cross-room requests,
 delivered-reply records and stale claims older than `--older-than` (default:
-the window; `s`, `m`, `h`, `d`, `w` units). It keeps open goals, live claims,
-review requests, Science Cards, research nodes, integration state, members and
-every read cursor, plus any old message whose cross-room reply is still being
-delivered or that a relay target has not shipped yet. It prints what it
-dropped and what it kept. Unlike `squad clear`, it is safe during a live
-conversation.
+the window; `s`, `m`, `h`, `d`, `w` units). It keeps `kind: "handoff"`
+messages by default (pass `--include-handoffs` to prune aged handoffs too,
+reported under `kept.handoffs` / `handoffs` in the report), open goals, live
+claims, review requests, Science Cards, research nodes, integration state,
+members and every read cursor, plus any old message whose cross-room reply is
+still being delivered or that a relay target has not shipped yet. It prints
+what it dropped and what it kept. Unlike `squad clear`, it is safe during a
+live conversation.
+
+In shared rooms, run prune with Squad 0.19.63 or later to preserve handoffs
+by default. Older versions can delete aged handoffs during ordinary prune.
+
+#### Prune-exempt handoff digests (`kind: "handoff"`)
+
+When a turn or workstream needs a lightweight durable summary without creating
+a full Science Card, post a handoff:
+
+```bash
+squad send --handoff --title "Parser fix: tests green" \
+  --artifact src/parser.ts --artifact tests/parser.test.mjs \
+  "Tokenizer rewrite done. Next: update docs/parser.md."
+```
+
+MCP clients call `squad_send` with `kind: "handoff"` and optional `title` /
+`artifacts`. Handoffs stay stored in `messages` under `kind = 'handoff'`,
+survive `squad prune` unless `--include-handoffs` is passed, stay searchable in
+the FTS5 index, and are surfaced automatically in `squad_join` (and
+`squad join --as`) as `handoffs` — the latest `N` (default `5`, configurable
+via `handoff_limit`) in chronological order even when older than
+`SQUAD_RETENTION_DAYS`.
 
 Deleting rows does not shrink `squad.db` on its own: SQLite keeps their pages
 for reuse. A prune that deleted something therefore follows them with a
@@ -921,11 +945,12 @@ card #7	QUESTION	Retention window	[retention] [window] Does it keep handoffs?
 - **Every word must appear** (words are ANDed); `word*` matches a prefix and
   `"a phrase"` an exact phrase. There is no boolean syntax: `cat OR dog` also
   requires the word "or".
-- **`--kind`** narrows what is searched: `chat` and `system` are message
-  kinds, `card` is Science Cards (title, question and narrative fields); give
-  one or several, comma-separated. The default is all three. `--sender` keeps
-  only one sender's messages. `--limit` (default 20, at most 100) bounds the
-  hits per source, while the count line still reports every match.
+- **`--kind`** narrows what is searched: `chat`, `system` and `handoff` are
+  message kinds, `card` is Science Cards (title, question and narrative
+  fields); give one or several, comma-separated. The default is all four.
+  `--sender` keeps only one sender's messages. `--limit` (default 20, at most
+  100) bounds the hits per source, while the count line still reports every
+  match.
 - **A read.** Search never moves a read cursor and opens no presence, so it
   can run from a side task without consuming what the main loop is waiting
   for. It ignores `SQUAD_RETENTION_DAYS`.
@@ -1018,13 +1043,13 @@ squad send --reply 7 "LGTM, one nit on line 40"
 
 ### Relaying room chat to an observability host (opt-in)
 
-A room normally never leaves the machine it lives on. Squad can also **relay room messages to any OTLP/HTTP logs endpoint** — SigNoz, or any other OpenTelemetry collector — so a room's conversation can be watched from a dashboard elsewhere. Relaying is **off by default**, and it is one-way: nothing on the dashboard side can write back into the room.
+A room normally never leaves the machine it lives on. Squad can also **relay room messages to any OTLP/HTTP logs endpoint** — SigNoz, or any other OpenTelemetry collector — so a room's conversation can be watched from a dashboard elsewhere. Relaying is **off by default**, and it is one-way: nothing on the dashboard side can write back into the room. The same relay can also target a local [safehouse](https://github.com/rjwalters/safehouse) daemon, which posts the room into an encrypted Matrix room; that is the next section.
 
 > **Enabling relay sends message bodies off this machine.** Every relayed message is shipped verbatim (plus sender, kind, room, repo path and host name) to the endpoint you configure. Only enable it for rooms whose chat you are comfortable storing on that host, and use `SQUAD_RELAY_KINDS` to narrow what leaves.
 
 | Variable | Meaning |
 |---|---|
-| `SQUAD_RELAY_ENDPOINT` | OTLP/HTTP logs endpoint, e.g. `https://ingest.us.signoz.cloud:443/v1/logs` or `http://localhost:4318/v1/logs`. Unset means relay is off. |
+| `SQUAD_RELAY_ENDPOINT` | OTLP/HTTP logs endpoint, e.g. `https://ingest.us.signoz.cloud:443/v1/logs` or `http://localhost:4318/v1/logs`. Unset means there is no OTLP target. |
 | `SQUAD_RELAY_HEADERS` | Auth headers, `name=value,name=value` (the `OTEL_EXPORTER_OTLP_HEADERS` convention), e.g. `signoz-ingestion-key=<key>`. Read from the environment on each pass and never written to `squad.db`, an export, or `.mcp.json` by the installer. |
 | `SQUAD_RELAY_ROOM_NAME` | The `squad.room` attribute on every record. Defaults to the name of the directory holding the room (the repo directory for `<repo>/.squad`), so all worktrees of a repo share one name. |
 | `SQUAD_RELAY_KINDS` | Comma-separated message kinds to relay, e.g. `chat` to skip system notices. Default: every kind. |
@@ -1055,6 +1080,60 @@ ORDER BY time DESC
 LIMIT 1 BY attributes_number['squad.message_id']
 LIMIT 500
 ```
+
+### Relaying room messages to a safehouse room (opt-in)
+
+The second kind of relay target is the sibling [safehouse](https://github.com/rjwalters/safehouse) daemon. When a room names a local `safehoused` socket, the relay ships each message to that daemon over its Unix socket as one `envelope-v1` `send` request, and the daemon posts it into the end-to-end-encrypted Matrix room it owns. Squad still holds no key and speaks no Matrix: the daemon is the only thing with credentials, and reaching it is gated by its socket's file permissions. Like the OTLP relay this is **off unless configured** and **one-way** — pulling remote replies back into the room, offloading attachments and reading pruned history are later steps.
+
+> **Enabling it sends message bodies off this machine.** They leave encrypted, but they leave: only configure it for rooms whose history you are comfortable storing on the homeserver safehouse is set up with, and use `SQUAD_RELAY_KINDS` to narrow what goes.
+
+Configure the target through the environment, or through `<room>/safehouse.json` (the room's `.squad` directory, next to `squad.db`). Each key resolves from the environment first, then from the file:
+
+| Key | Environment variable | Meaning |
+|---|---|---|
+| `socket` | `SQUAD_RELAY_SAFEHOUSE_SOCKET` | Path of the daemon's Unix socket, e.g. `/run/user/1000/safehoused.sock`. Must be absolute. |
+| `room` | `SQUAD_RELAY_SAFEHOUSE_ROOM` | The Matrix room to relay into: an id, a name or an alias, whichever way safehoused resolves it. |
+| `persona` | `SQUAD_RELAY_SAFEHOUSE_PERSONA` | The persona squad says `hello` as (default `squad`). safehoused accepts only the personas in its `personas` allowlist, which it reads once at boot. |
+
+```json
+{ "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
+```
+
+Configure both a socket and a room to enable the target. A partial or malformed configuration makes `squad relay` exit non-zero. A live MCP server reports the configuration error once on stderr. `SQUAD_RELAY_KINDS` selects which messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, and the last delivery error.
+
+What reaches the room, per message:
+
+| squad message | envelope `type` |
+|---|---|
+| `chat` | `chat` |
+| `handoff` | `handoff` |
+| `system` — goal and review transitions, claims, Science Card and node events, and the rest | `digest`: narration nobody is expected to answer |
+
+Every message is addressed to everyone (`to: "*"`): a low-priority broadcast that wakes no agent. safehoused stamps `from` with the hello persona for all of them, so the body leads with the squad sender, and ends with the message's idempotency key as a paragraph of its own:
+
+```
+claude: landed the fix, running the suite
+
+[squad.message_id=my-repo@d84f5f7f-b307-45a2-be33-60bde37afb2b/42]
+```
+
+The first eligible message gives the source database a persistent identity. Its prefix comes from `SQUAD_RELAY_ROOM_NAME` or the repository directory name, and its UUID distinguishes databases with the same name. Moving the database or changing the label preserves the identity. Readers can deduplicate on the full source identity and message number.
+
+The broadcast has one consequence worth knowing before pointing a room at a shared daemon: safehoused files each relayed message into the mailbox of every *other* persona in its `personas` allowlist, so agents on that host which read a safehouse mailbox will see the room's traffic. Give squad a daemon of its own, or leave a shared one out of its target, if that is not wanted.
+
+Run it exactly like the OTLP relay — `squad relay --once`, `squad relay --follow`, or nothing at all when a live MCP server has the target configured. Every pass drains every configured target, each with its own cursor and lease, and `squad relay status` shows each one.
+
+**Delivery and failure.** Before contacting either destination, Squad registers both cursors so that pruning respects the slower destination from the first backfill. Excluded rows advance the cursor even while the daemon is offline. At the first eligible row of each pass, Squad connects, completes `hello`, and asks `members` to resolve the configured room. It checks that `list_rooms` reports encryption enabled for that exact room ID and addresses every send on the connection to that ID. A lookup failure, missing encryption status, or unencrypted destination stops the pass before the first body leaves Squad.
+
+Each eligible message advances the cursor only after the daemon answers `ok`. A missing socket, a refused handshake or send, or a timeout (10 s per request by default) also stops delivery.
+
+- The cursor stays before the first unacknowledged eligible message. The next pass resumes there.
+- `squad relay status` shows the reason under `last error` and the backlog as `lag`, until a pass catches up and clears it.
+- `squad prune` keeps every message above the lowest relay cursor, so an archive that is behind holds its messages on disk — the same rule as for the OTLP target, in force from the target's first pass on.
+
+A message the daemon will never take — one larger than the homeserver's event limit, for instance — stops that target until it is dealt with. That is deliberate: the alternative is dropping it from the archive. Delivery is at-least-once, so when a send reaches the room but its reply is lost the retry puts the same `squad.message_id` there twice, and a reader of the room de-duplicates on it.
+
+Because the prune gate respects this target, a room backed by safehouse can lower `SQUAD_RETENTION_DAYS` — but only once a pass has caught up, because a message pruned before it was relayed is gone for good.
 
 ## Science Cards: an end-to-end example
 

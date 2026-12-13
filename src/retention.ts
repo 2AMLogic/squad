@@ -119,6 +119,8 @@ export interface PruneOptions {
   olderThanMs: number;
   /** Count only: write nothing. */
   dryRun?: boolean;
+  /** Also prune aged `kind = 'handoff'` messages (kept by default). */
+  includeHandoffs?: boolean;
   nowMs?: number;
 }
 
@@ -128,6 +130,8 @@ export interface PruneReport {
   cutoff: string;
   /** Messages deleted (or that would be). */
   messages: number;
+  /** Of those, `kind = 'handoff'` rows deleted (0 unless `includeHandoffs` is set). */
+  handoffs: number;
   /** Of those, unanswered inbound cross-room requests: expired, never answered. */
   cross_room_requests: number;
   /** Cross-room routing rows dropped with their messages. */
@@ -138,6 +142,8 @@ export interface PruneReport {
   claims: Array<{ path: string; persona: string }>;
   kept: {
     messages: number;
+    /** Old `kind = 'handoff'` messages kept by the default handoff exemption. */
+    handoffs: number;
     /** Old messages kept because a cross-room reply is still awaiting delivery. */
     pending_deliveries: number;
     /** Old messages kept because a relay target has not shipped them yet. */
@@ -219,12 +225,20 @@ function vacuumRoom(db: DatabaseSync): string | null {
   return `${held} the write-ahead log in place: squad.db keeps its old size until the next checkpoint${remedy}`;
 }
 
+const OLD_MESSAGE_SQL = "m.ts < ?";
+const PENDING_DELIVERY_SQL = "m.id IN (SELECT message_id FROM route_deliveries WHERE status = 'pending')";
+
+export function prunableMessageSql(includeHandoffs = false): string {
+  return `${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id <= ?${includeHandoffs ? "" : " AND m.kind != 'handoff'"}`;
+}
+
 /**
  * `squad prune` (#404): delete what has aged out of live collaboration.
  *
  * Deletes, older than the cutoff:
- *  - `messages` rows (by `ts`), except a reply whose cross-room delivery is
- *    still pending (`route_deliveries.status = 'pending'`) and anything a
+ *  - `messages` rows (by `ts`), except `kind = 'handoff'` rows unless
+ *    `includeHandoffs` is set (#426), replies whose cross-room delivery is
+ *    still pending (`route_deliveries.status = 'pending'`), and anything a
  *    relay target (`relay_cursors`) has not shipped yet;
  *  - the `message_routes` rows of deleted messages -- this is how an
  *    unanswered inbound cross-room request expires; no reply is sent -- except
@@ -252,6 +266,7 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
   const nowMs = opts.nowMs ?? Date.now();
   const cutoff = new Date(nowMs - opts.olderThanMs).toISOString();
   const dryRun = opts.dryRun === true;
+  const includeHandoffs = opts.includeHandoffs === true;
   const bytesBefore = roomBytes(db);
   let report: PruneReport;
   db.exec("SAVEPOINT squad_prune");
@@ -262,11 +277,12 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
       db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
     ).m;
     const floor = relayFloor ?? Number.MAX_SAFE_INTEGER;
-    const old = "m.ts < ?";
-    const pending = "m.id IN (SELECT message_id FROM route_deliveries WHERE status = 'pending')";
-    const prunable = `${old} AND NOT (${pending}) AND m.id <= ?`;
+    const prunable = prunableMessageSql(includeHandoffs);
 
     const messages = count(db, `SELECT COUNT(*) AS n FROM messages m WHERE ${prunable}`, cutoff, floor);
+    const handoffs = includeHandoffs
+      ? count(db, `SELECT COUNT(*) AS n FROM messages m WHERE ${prunable} AND m.kind = 'handoff'`, cutoff, floor)
+      : 0;
     const crossRoom = count(
       db,
       `SELECT COUNT(*) AS n FROM message_routes r JOIN messages m ON m.id = r.message_id
@@ -287,13 +303,25 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
         WHERE status = 'delivered' AND COALESCE(delivered_ts, created_ts) < ?`,
       cutoff,
     );
-    const keptPending = count(db, `SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND ${pending}`, cutoff);
+    const keptPending = count(
+      db,
+      `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND ${PENDING_DELIVERY_SQL}`,
+      cutoff,
+    );
     const unshipped = count(
       db,
-      `SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id > ?`,
+      `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id > ?`,
       cutoff,
       floor,
     );
+    const keptHandoffs = includeHandoffs
+      ? 0
+      : count(
+          db,
+          `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id <= ? AND m.kind = 'handoff'`,
+          cutoff,
+          floor,
+        );
     const claims = expiredClaims(db, cutoff, nowMs);
 
     if (!dryRun) {
@@ -315,12 +343,14 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
       older_than: formatDuration(opts.olderThanMs),
       cutoff,
       messages,
+      handoffs,
       cross_room_requests: crossRoom,
       routes,
       deliveries,
       claims: claims.map((c) => ({ path: c.path, persona: c.persona })),
       kept: {
         messages: dryRun ? totalMessages - messages : totalMessages,
+        handoffs: keptHandoffs,
         pending_deliveries: keptPending,
         unshipped,
         open_goals: count(db, "SELECT COUNT(*) AS n FROM goals WHERE status = 'open'"),
@@ -381,13 +411,15 @@ export function formatPruneReport(r: PruneReport): string {
   const verb = r.dry_run ? "would prune" : "pruned";
   const lines = [
     `${r.dry_run ? "dry run: " : ""}${verb} rows older than ${r.older_than} (before ${r.cutoff}):`,
-    `  messages:             ${r.messages}`,
+    `  messages:             ${r.messages}` +
+      (r.handoffs ? ` (incl. ${r.handoffs} handoff${r.handoffs === 1 ? "" : "s"})` : ""),
     `  cross-room requests:  ${r.cross_room_requests} (expired unanswered; no reply is sent)`,
     `  routing rows:         ${r.routes}`,
     `  delivered replies:    ${r.deliveries}`,
     `  stale claims:         ${r.claims.length}${r.claims.length ? ` (${r.claims.map((c) => `${c.path} by ${c.persona}`).slice(0, 10).join(", ")}${r.claims.length > 10 ? ", ..." : ""})` : ""}`,
     "kept:",
     `  messages:             ${r.kept.messages}` +
+      (r.kept.handoffs ? ` (incl. ${r.kept.handoffs} old handoff${r.kept.handoffs === 1 ? "" : "s"})` : "") +
       (r.kept.pending_deliveries ? ` (incl. ${r.kept.pending_deliveries} old, reply delivery pending)` : "") +
       (r.kept.unshipped ? ` (incl. ${r.kept.unshipped} old, not yet relayed)` : ""),
     `  open goals:           ${r.kept.open_goals}`,

@@ -3,12 +3,12 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-08T01:56:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-13T12:29:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **PR #414** (fixes #413): held `loom:blocked`; conflicting (DIRTY) against main. The shared SQLite open path can unlink WAL sidecars. Tracked in #308.
 
 ## Very Important
 
@@ -38,19 +38,21 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#426**: [Epic #415] Phase 2: kind "handoff" messages, prune exemption, and squad_join handoff digest (PR #427)
+- **#425**: test flake: installed-parity misses the first live squad tail message on Node 22
+- **#413**: src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk (PR #414, held)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **PR #427**: feat: add prune-exempt handoff messages and join digest (under review)
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **PR #414**: fix: reopen squad.db in stdio MCP server when replaced on disk *(held: `loom:blocked`)*
 
 ## Proposed
 
@@ -65,21 +67,22 @@ _None._
 
 ## Epics
 
-_None._
+- **#415**: Epic: Context Recall, Prune-Exempt Handoffs, Read-Only Room Queries, and Universal Onboarding — Phase 1 issues (#417–#420 across #415/#416) closed; Phase 2 (#426) in review via PR #427
+- **#416**: Epic: Bounded Local Disk, safehouse Encrypted Remote Archive Bridge, and Content-Addressed Artifact Offload — first two local-disk issues (#419, #420) closed
 
 ## Backlog Balance
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 2 |
+| In Progress (`loom:building`) | 3 |
+| Held, no other bucket | 3 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 4 |
 | Architect / Hermit proposals | 0 |
-| Active epics | 0 |
+| Active epics | 2 |
 <!-- guide:plan-body:end -->

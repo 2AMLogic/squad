@@ -3,8 +3,9 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { presenceState } from "./core.js";
+import { presenceState, type Message } from "./core.js";
 import { envMinutes, squadDir } from "./db.js";
+import { messageProse } from "./handoff.js";
 import {
   DEFAULT_REENTRY_MAX_ATTEMPTS,
   DEFAULT_REENTRY_TTL_MINUTES,
@@ -185,14 +186,17 @@ function readCursor(db: DatabaseSync, persona: string): number {
 export function observeDirectedWork(db: DatabaseSync, persona: string, nowMs: number): DirectedWork {
   const cursor = readCursor(db, persona);
   const unread = db
-    .prepare("SELECT id, body FROM messages WHERE id > ? AND sender != ? AND sender != ? ORDER BY id ASC")
-    .all(cursor, persona, WAKER_SENDER) as unknown as Array<{ id: number; body: string }>;
+    .prepare("SELECT id, kind, body FROM messages WHERE id > ? AND sender != ? AND sender != ? ORDER BY id ASC")
+    .all(cursor, persona, WAKER_SENDER) as unknown as Pick<Message, "id" | "kind" | "body">[];
   const filed = (
     db.prepare("SELECT id FROM review_requests WHERE requested_by = ?").all(persona) as unknown as Array<{ id: number }>
   ).map((r) => r.id);
   const replyTo = filed.length ? new RegExp(`\\breview #(?:${filed.join("|")})\\b`) : null;
   const messageIds = unread
-    .filter((m) => mentionsPersona(m.body, persona) || (replyTo !== null && replyTo.test(m.body)))
+    .filter((m) => {
+      const prose = messageProse(m);
+      return mentionsPersona(prose, persona) || (replyTo !== null && replyTo.test(prose));
+    })
     .map((m) => m.id);
   const reviews = db
     .prepare(

@@ -5,6 +5,13 @@ import { z } from "zod";
 import { openDb, dbPath } from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
+  DEFAULT_JOIN_HANDOFFS,
+  MAX_HANDOFF_ARTIFACTS,
+  MAX_HANDOFF_ARTIFACT_LENGTH,
+  MAX_HANDOFF_TITLE_LENGTH,
+  MAX_JOIN_HANDOFFS,
+} from "./handoff.js";
+import {
   DEFAULT_SEARCH_LIMIT,
   MAX_SEARCH_LIMIT,
   SEARCH_KINDS,
@@ -47,7 +54,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.63" });
+  const server = new McpServer({ name: "squad", version: "0.19.65" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -349,9 +356,11 @@ export async function runMcpServer(): Promise<void> {
         "lease_expires_at) and returns who else is here — each member annotated active/idle/" +
         "stale, with a per-session sessions_detail list when a persona holds more than one " +
         "live session — plus the current open goals, the advisory file claims, any directed review " +
-        "requests still gating you (pending_reviews, most urgent first), and recent chat " +
+        "requests still gating you (pending_reviews, most urgent first), recent chat " +
         "history (only the retention window, SQUAD_RETENTION_DAYS, default 3 days; claims whose " +
-        "holder has been gone longer are released), plus cross_room_requests (requests sent here from other repos' rooms with no " +
+        "holder has been gone longer are released), and handoffs (the latest handoff summaries, " +
+        `default ${DEFAULT_JOIN_HANDOFFS}, oldest first, with parsed title, artifacts and body, ` +
+        "surfaced even when older than SQUAD_RETENTION_DAYS), plus cross_room_requests (requests sent here from other repos' rooms with no " +
         "delivered reply yet, oldest first, with age_ms and origin -- answer one with squad_send " +
         "reply_to) and pending_deliveries (stored replies still awaiting delivery). Your lease renews on every squad_* call, so nothing extra is needed to stay " +
         "active; call squad_leave when you are done. Advances your read cursor past the " +
@@ -387,9 +396,18 @@ export async function runMcpServer(): Promise<void> {
             "The model you are (e.g. 'opus-5', 'gpt-6'), self-reported, used as the label of your " +
               "automatic name when no SQUAD_MODEL is configured. Ignored when pinned or renamed.",
           ),
+        handoff_limit: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_JOIN_HANDOFFS)
+          .optional()
+          .describe(
+            `Maximum number of recent handoff summaries to include (default ${DEFAULT_JOIN_HANDOFFS}, max ${MAX_JOIN_HANDOFFS}, 0 to omit)`,
+          ),
       },
     },
-    async ({ persona: requested, model }) => {
+    async ({ persona: requested, model, handoff_limit }) => {
       const notes: string[] = [];
       if (requested && requested !== squad.persona) {
         const outcome = squad.requestPersona(requested, pinned ?? null);
@@ -405,7 +423,7 @@ export async function runMcpServer(): Promise<void> {
         "Explicit persona: identity_id is null. Use the returned persona as SQUAD_PERSONA " +
         "for CLI calls and reconnects; any previous automatic token still identifies the old name.",
       );
-      const joined = squad.join();
+      const joined = squad.join(30, handoff_limit ?? DEFAULT_JOIN_HANDOFFS);
       if (joined.identity_collision) notes.push(joined.identity_collision.note);
       return json({
         persona: squad.persona,
@@ -423,7 +441,11 @@ export async function runMcpServer(): Promise<void> {
       description:
         "Post a message to the squad room. Everyone in the room sees it on their next check. " +
         "Address a specific teammate with an @mention in the body (e.g. '@codex can you take #2?'). " +
-        "Pass reply_to (a message id from this room) to reply explicitly. Replying to a cross-room " +
+        "Pass kind: 'handoff' (with optional single-line title and artifacts list) to record a " +
+        "durable turn/workstream handoff summary: handoffs survive 'squad prune' by default and " +
+        "the latest summaries are returned automatically in squad_join even past SQUAD_RETENTION_DAYS. " +
+        "Pass reply_to (a message id from this room) to reply explicitly (chat only; cannot be " +
+        "combined with kind: 'handoff'). Replying to a cross-room " +
         "request -- a message whose route.direction is 'inbound', sent here from another repo's room " +
         "with 'squad send --room' -- stores the reply here and delivers one copy, @addressed to the " +
         "original asker, into the asking room (route metadata in this room decides where; you cannot " +
@@ -439,9 +461,39 @@ export async function runMcpServer(): Promise<void> {
           .positive()
           .optional()
           .describe("Id of the message in this room you are replying to"),
+        kind: z
+          .enum(["chat", "handoff"])
+          .optional()
+          .describe("Message kind: 'chat' (default) or 'handoff' (prune-exempt summary surfaced on squad_join)"),
+        title: z
+          .string()
+          .min(1)
+          .max(MAX_HANDOFF_TITLE_LENGTH)
+          .optional()
+          .describe("Optional concise single-line title (only valid with kind: 'handoff')"),
+        artifacts: z
+          .array(z.string().min(1).max(MAX_HANDOFF_ARTIFACT_LENGTH))
+          .max(MAX_HANDOFF_ARTIFACTS)
+          .optional()
+          .describe("Optional artifact path list (only valid with kind: 'handoff')"),
       },
     },
-    async ({ body, reply_to }) => json(reply_to === undefined ? squad.send(body) : squad.reply(reply_to, body)),
+    async ({ body, reply_to, kind, title, artifacts }) => {
+      const messageKind = kind ?? "chat";
+      if (reply_to !== undefined) {
+        if (messageKind !== "chat" || title !== undefined || artifacts !== undefined) {
+          throw new Error("squad_send: reply_to cannot be combined with kind 'handoff', title, or artifacts");
+        }
+        return json(squad.reply(reply_to, body));
+      }
+      if (messageKind === "handoff") {
+        return json(squad.send(body, "handoff", { title, artifacts }));
+      }
+      if (title !== undefined || artifacts !== undefined) {
+        throw new Error("squad_send: title and artifacts are only allowed when kind is 'handoff'");
+      }
+      return json(squad.send(body, "chat"));
+    },
   );
 
   server.registerTool(
@@ -982,7 +1034,7 @@ export async function runMcpServer(): Promise<void> {
           kind: z
             .array(z.enum(SEARCH_KIND_ENUM))
             .optional()
-            .describe("Only these kinds (default: chat, system and card)"),
+            .describe("Only these kinds (default: chat, system, handoff and card)"),
           sender: z.string().min(1).optional().describe("Only messages from this sender; cards are skipped"),
           limit: z
             .number()

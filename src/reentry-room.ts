@@ -1,5 +1,6 @@
 /** Shared, non-consuming observations for every live runtime adapter. */
 import type { Message, ReviewRequestView, Squad } from "./core.js";
+import { messageProse } from "./handoff.js";
 import { mentionsPersona } from "./reentry.js";
 
 /**
@@ -20,11 +21,10 @@ export function observeDirectedItems(
   const unread = room.check({ peek: true });
   return {
     unread,
-    directed: unread.filter(
-      (m) =>
-        mentionsPersona(m.body, persona) ||
-        alsoFor.some((t) => mentionsPersona(m.body, t, { exact: true })),
-    ),
+    directed: unread.filter((m) => {
+      const prose = messageProse(m);
+      return mentionsPersona(prose, persona) || alsoFor.some((t) => mentionsPersona(prose, t, { exact: true }));
+    }),
     reviews: room.pendingReviews(persona),
   };
 }
