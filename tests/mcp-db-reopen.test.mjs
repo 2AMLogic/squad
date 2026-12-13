@@ -91,6 +91,24 @@ function dbInode(dbFile) {
   return `${st.dev}:${st.ino}`;
 }
 
+async function restartWal(dbFile, client) {
+  const wal = `${dbFile}-wal`;
+  const inode = dbInode(wal);
+  const header = fs.readFileSync(wal).subarray(0, 32);
+  assert.equal(header.length, 32);
+  const db = new DatabaseSync(dbFile);
+  try {
+    assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
+  } finally {
+    db.close();
+  }
+  await callTool(client, "squad_send", { body: "after-checkpoint" });
+  const restartedHeader = fs.readFileSync(wal).subarray(0, 32);
+  assert.equal(restartedHeader.length, 32);
+  assert.equal(dbInode(wal), inode);
+  assert.notDeepEqual(restartedHeader, header);
+}
+
 async function startMockCollector() {
   const bodies = [];
   const server = createServer((req, res) => {
@@ -351,7 +369,7 @@ test("MCP reopen preserves automatic identity and rebinds opportunisticRelay to 
   }
 });
 
-test("MCP server cleanly recreates squad.db when only squad.db is unlinked while WAL sidecars remain", async () => {
+test("MCP recreates an unlinked squad.db after its WAL restarts", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-unlink-only-"));
   const room = join(base, ".squad");
   let session = null;
@@ -362,6 +380,7 @@ test("MCP server cleanly recreates squad.db when only squad.db is unlinked while
     const dbFile = join(room, "squad.db");
     const oldInode = dbInode(dbFile);
 
+    await restartWal(dbFile, session.client);
     unlinkSync(dbFile);
 
     const recreated = await callTool(session.client, "squad_send", { body: "mcp-after" });
@@ -385,7 +404,7 @@ test("MCP server cleanly recreates squad.db when only squad.db is unlinked while
   }
 });
 
-test("concurrent CLI writers can recreate an unlinked squad.db before the stale MCP server reconnects", async () => {
+test("concurrent CLI writers can recreate an unlinked squad.db after its WAL restarts", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-cli-recreate-"));
   const room = join(base, ".squad");
   const dbFile = join(room, "squad.db");
@@ -393,6 +412,7 @@ test("concurrent CLI writers can recreate an unlinked squad.db before the stale 
   try {
     session = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
     await callTool(session.client, "squad_send", { body: "before-unlink" });
+    await restartWal(dbFile, session.client);
     unlinkSync(dbFile);
     assert.ok(existsSync(`${dbFile}-wal`));
 
@@ -599,7 +619,7 @@ test("long-polling squad_check reopens replaced database mid-wait and delivers C
   }
 });
 
-test("restoring a snapshot over existing WAL and SHM files does not discard its committed frames", async () => {
+test("opening a populated replacement with an overwritten WAL is refused before altering the files", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-restore-existing-sidecars-"));
   const room = join(base, ".squad");
   const backup = join(base, "backup");
@@ -633,21 +653,35 @@ test("restoring a snapshot over existing WAL and SHM files does not discard its 
     }
     assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
 
-    // Ownership is ambiguous: either keep the frames or refuse before touching them.
+    const before = files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`));
     const result = spawnSync(process.execPath, [entry, "send", "after"], {
       env: cliEnv(room, { SQUAD_PERSONA: "cli" }),
       encoding: "utf8",
     });
-    if (result.status === 0) {
-      assert.deepEqual(readChatMessages(dbFile), [
-        { sender: "backup", body: "committed-in-wal" },
-        { sender: "cli", body: "after" },
-      ]);
-    } else {
-      assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
-    }
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /squad\.db-wal changed since squad recorded it/);
+    assert.deepEqual(files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`)), before);
+    assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
   } finally {
     await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("opening a room below a regular file reports the invalid path", () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-invalid-room-path-"));
+  const file = join(base, "file");
+  try {
+    fs.writeFileSync(file, "");
+    const room = join(file, ".squad");
+    const result = spawnSync(process.execPath, [entry, "send", "after"], {
+      env: cliEnv(room, { SQUAD_PERSONA: "cli" }),
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /ENOTDIR/);
+    assert.ok(result.stderr.includes(room), result.stderr);
+  } finally {
     rmSync(base, { recursive: true, force: true });
   }
 });

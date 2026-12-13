@@ -1028,14 +1028,15 @@ export function openDb(): DatabaseSync {
 }
 
 function retryRoomOpen<T>(open: () => T): T {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     try {
       return open();
     } catch (error) {
-      if (!(error instanceof RoomChangedDuringOpen) && !missingPath(error)) throw error;
+      const mayHaveMoved = error instanceof RoomChangedDuringOpen ||
+        (error as NodeJS.ErrnoException).code === "ENOENT";
+      if (!mayHaveMoved || attempt === 5) throw error;
     }
   }
-  throw new Error("squad.db kept changing while it was being opened");
 }
 
 function assertRoomFile(path: string, file: BigIntStats): BigIntStats {
@@ -1082,12 +1083,6 @@ function openRoomDatabase(
         wal_header TEXT
       );
     `);
-    const columns = state.prepare("PRAGMA table_info(room_file)").all();
-    for (const column of ["wal_file", "shm_file", "wal_header"]) {
-      if (!columns.some(({ name }) => name === column)) {
-        state.exec(`ALTER TABLE room_file ADD COLUMN ${column} TEXT`);
-      }
-    }
     const stateInode = `${stateFile.dev}:${stateFile.ino}`;
     const dbInode = `${file.dev}:${file.ino}`;
     const recorded = state.prepare("SELECT state_inode, db_inode, wal_file, shm_file, wal_header FROM room_file WHERE id = 1").get();
@@ -1098,19 +1093,22 @@ function openRoomDatabase(
     for (const [index, sidecar] of sidecarPaths.entries()) {
       const current = assertCurrent();
       const existing = sidecarIdentity(databaseFileStat(sidecar));
+      const sameSidecar = replaced && existing !== null && existing === previousSidecars[index];
+      // A newly created zero-byte main file has no database header for WAL
+      // mode. Its sidecars are stale even if SQLite restarted the old WAL
+      // in place after we recorded its header.
       if (
-        replaced && index === 0 && existing !== null && existing === previousSidecars[0] &&
+        current.size > 0n && index === 0 && sameSidecar &&
         recorded?.wal_header && walHeader(sidecar) !== recorded.wal_header
       ) {
-        // Same WAL inode but different log contents: it was overwritten after
-        // we recorded it, so it may hold a restored database's committed
-        // frames. Refuse rather than guess and discard them.
+        // The WAL may have restarted or been overwritten during a restore.
+        // Preserve it because it could hold the replacement's committed frames.
         throw new Error(
           `${sidecar} changed since squad recorded it and may belong to the restored database; ` +
-            `stop all squad processes and remove ${sidecar} and ${sidecarPaths[1]} (or the restored database) before reopening`,
+            "restore the database and its sidecars together as new files before reopening",
         );
       }
-      if (current.size !== 0n && !(replaced && existing !== null && existing === previousSidecars[index])) {
+      if (current.size !== 0n && !sameSidecar) {
         continue;
       }
       try {
