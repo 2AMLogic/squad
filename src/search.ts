@@ -120,6 +120,11 @@ const SEARCH_INDEXES: readonly SearchIndex[] = [
   { table: "science_cards_fts", content: "science_cards", body: cardSearchTextSql("c.") },
 ];
 
+/** Count both sides in one snapshot, even if a peer prunes or sends during the check. */
+function indexRowDelta(db: DatabaseSync, index: SearchIndex): number {
+  return count(db, `SELECT (SELECT COUNT(*) FROM ${index.table}_docsize) - (SELECT COUNT(*) FROM ${index.content}) AS n`);
+}
+
 interface BackfillStep {
   /** Rows this step copied into the index. */
   added: number;
@@ -127,7 +132,7 @@ interface BackfillStep {
   through: number;
   /** The index and the room agree, as seen from inside the write lock. */
   settled: boolean;
-  /** This step started the index over with FTS5's 'delete-all'. */
+  /** This step cleared stale entries and started the index over. */
   restarted: boolean;
 }
 
@@ -150,16 +155,16 @@ function backfillStep(db: DatabaseSync, index: SearchIndex, after: number, batch
         .all(from, batch) as unknown as Array<{ id: number }>;
     let ids = next(after);
     if (!ids.length) {
-      const indexedRows = count(db, `SELECT COUNT(*) AS n FROM ${index.table}_docsize`);
-      const roomRows = count(db, `SELECT COUNT(*) AS n FROM ${index.content}`);
-      if (indexedRows === roomRows) {
+      const delta = indexRowDelta(db, index);
+      if (delta === 0) {
         step.settled = true;
         return;
       }
-      if (indexedRows > roomRows) {
+      if (delta > 0) {
         // More entries than rows: entries outlived their rows (a writer
         // without the delete trigger, or a hand edit). Start the index over.
-        db.exec(`INSERT INTO ${index.table} (${index.table}) VALUES ('delete-all')`);
+        if (index.table === "messages_fts") db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')");
+        else db.exec("DELETE FROM science_cards_fts");
         after = 0;
         step.restarted = true;
         ids = next(0);
@@ -225,10 +230,7 @@ export function ensureSearchIndex(db: DatabaseSync, opts: SearchIndexOptions = {
   for (const index of SEARCH_INDEXES) {
     // Unlocked and cheap, so an already-indexed room takes no write lock at
     // all; everything after the first step is judged from inside one.
-    if (
-      count(db, `SELECT COUNT(*) AS n FROM ${index.table}_docsize`) === count(db, `SELECT COUNT(*) AS n FROM ${index.content}`)
-    )
-      continue;
+    if (indexRowDelta(db, index) === 0) continue;
     let after = 0;
     let restarted = false;
     for (;;) {
@@ -368,50 +370,56 @@ export function searchRoom(db: DatabaseSync, query: string, opts: SearchOptions 
   }
   const scope = `FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
                   WHERE messages_fts MATCH ?${where.length ? ` AND ${where.join(" AND ")}` : ""}`;
-  const rows =
-    messageKinds.length === 0
-      ? []
-      : (db
+  // A peer may commit between selects. Keep both hit lists and totals on the same WAL snapshot.
+  db.exec("SAVEPOINT search_results");
+  try {
+    const rows =
+      messageKinds.length === 0
+        ? []
+        : (db
+            .prepare(
+              `SELECT m.id, m.ts, m.sender, m.kind, ${snippet("messages_fts")} AS snippet
+                 ${scope}
+                ORDER BY messages_fts.rank, m.id LIMIT ?`,
+            )
+            .all(match, ...params, limit) as unknown as MessageRow[]);
+
+    const includeCards = kinds.includes("card") && sender === null;
+    const cardRows = includeCards
+      ? (db
           .prepare(
-            `SELECT m.id, m.ts, m.sender, m.kind, ${snippet("messages_fts")} AS snippet
-               ${scope}
-              ORDER BY messages_fts.rank, m.id LIMIT ?`,
+            `SELECT c.id, c.title, c.question, c.phase, c.created_by, c.updated_ts,
+                    ${snippet("science_cards_fts")} AS snippet
+               FROM science_cards_fts JOIN science_cards c ON c.id = science_cards_fts.rowid
+              WHERE science_cards_fts MATCH ?
+              ORDER BY science_cards_fts.rank, c.id LIMIT ?`,
           )
-          .all(match, ...params, limit) as unknown as MessageRow[]);
+          .all(match, limit) as unknown as CardRow[])
+      : [];
 
-  const includeCards = kinds.includes("card") && sender === null;
-  const cardRows = includeCards
-    ? (db
-        .prepare(
-          `SELECT c.id, c.title, c.question, c.phase, c.created_by, c.updated_ts,
-                  ${snippet("science_cards_fts")} AS snippet
-             FROM science_cards_fts JOIN science_cards c ON c.id = science_cards_fts.rowid
-            WHERE science_cards_fts MATCH ?
-            ORDER BY science_cards_fts.rank, c.id LIMIT ?`,
-        )
-        .all(match, limit) as unknown as CardRow[])
-    : [];
-
-  return {
-    query: query.trim(),
-    kinds,
-    sender,
-    limit,
-    message_matches: messageKinds.length === 0 ? 0 : count(db, `SELECT COUNT(*) AS n ${scope}`, match, ...params),
-    messages: rows.map((m) => ({ id: m.id, ts: m.ts, sender: m.sender, kind: m.kind, snippet: m.snippet })),
-    card_matches: includeCards
-      ? count(db, "SELECT COUNT(*) AS n FROM science_cards_fts WHERE science_cards_fts MATCH ?", match)
-      : 0,
-    cards: cardRows.map((c) => ({
-      id: c.id,
-      title: c.title,
-      question: c.question,
-      phase: c.phase,
-      created_by: c.created_by,
-      ts: c.updated_ts,
-      snippet: c.snippet,
-    })),
-  };
+    return {
+      query: query.trim(),
+      kinds,
+      sender,
+      limit,
+      message_matches: messageKinds.length === 0 ? 0 : count(db, `SELECT COUNT(*) AS n ${scope}`, match, ...params),
+      messages: rows.map((m) => ({ id: m.id, ts: m.ts, sender: m.sender, kind: m.kind, snippet: m.snippet })),
+      card_matches: includeCards
+        ? count(db, "SELECT COUNT(*) AS n FROM science_cards_fts WHERE science_cards_fts MATCH ?", match)
+        : 0,
+      cards: cardRows.map((c) => ({
+        id: c.id,
+        title: c.title,
+        question: c.question,
+        phase: c.phase,
+        created_by: c.created_by,
+        ts: c.updated_ts,
+        snippet: c.snippet,
+      })),
+    };
+  } finally {
+    db.exec("RELEASE search_results");
+  }
 }
 
 /** The human-readable `squad search` output: a count per source, then one line per hit. */

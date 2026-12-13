@@ -59,6 +59,24 @@ const ids = (r) => r.messages.map((m) => m.id);
 const cardIds = (r) => r.cards.map((c) => c.id);
 const sorted = (xs) => [...xs].sort((a, b) => a - b);
 
+/** Commit a peer write immediately after the first matching SQLite read finishes. */
+function afterFirstRead(t, db, pattern, method, write) {
+  const prepare = db.prepare.bind(db);
+  const prepareMock = t.mock.method(db, "prepare", (sql) => {
+    const statement = prepare(sql);
+    if (pattern.test(sql)) {
+      prepareMock.mock.restore();
+      const read = statement[method].bind(statement);
+      statement[method] = (...args) => {
+        const result = read(...args);
+        write();
+        return result;
+      };
+    }
+    return statement;
+  });
+}
+
 /**
  * The two indexed tables as this build writes them, in a room that has never
  * seen the search index: rows on disk, no FTS tables, no triggers. Hand-copied
@@ -450,6 +468,48 @@ test("an interrupted backfill resumes where it stopped", () => {
   assert.equal(indexed(db, "messages_fts"), 6);
 });
 
+test("the first search finds retained history when a peer prunes during the backfill check", (t) => {
+  const db = preIndexRoom([["codex", "retained history"]]);
+  const peer = openDb();
+  t.after(() => {
+    peer.close();
+    db.close();
+  });
+  db.prepare("UPDATE messages SET ts = ? WHERE id = 1").run(ago(0));
+  db.prepare("INSERT INTO messages (sender, body, ts) VALUES ('peer', 'expired', ?)").run(ago(20));
+  afterFirstRead(t, db, /FROM messages_fts_docsize/i, "get", () => {
+    assert.equal(new Squad(peer, "peer").prune({ olderThanMs: 10 * DAY }).messages, 1);
+  });
+
+  assert.deepEqual(ids(searchRoom(db, "retained")), [1]);
+  assert.equal(indexed(db, "messages_fts"), 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 1);
+});
+
+test("message and card hits and totals share a snapshot across a peer write", (t) => {
+  const db = freshRoom();
+  const peer = openDb();
+  t.after(() => {
+    peer.close();
+    db.close();
+  });
+  // Creating the card also sends a matching system announcement.
+  afterFirstRead(t, db, /FROM messages_fts JOIN messages/i, "all", () => {
+    new Squad(peer, "peer").cardCreate({ title: "Discovery", question: "Can it wait?" });
+  });
+
+  const before = searchRoom(db, "discovery");
+  assert.deepEqual(before.messages, []);
+  assert.equal(before.message_matches, 0);
+  assert.deepEqual(before.cards, []);
+  assert.equal(before.card_matches, 0);
+  const after = searchRoom(db, "discovery");
+  assert.deepEqual(ids(after), [1]);
+  assert.equal(after.message_matches, 1);
+  assert.deepEqual(cardIds(after), [1]);
+  assert.equal(after.card_matches, 1);
+});
+
 test("a process that finds nothing left to add because a peer just finished does not rebuild", () => {
   // Two connections to one room, as two squad processes would have. The
   // interleaving that matters: A sees the counts disagree, then B commits the
@@ -664,25 +724,31 @@ test("index entries with no row behind them are rebuilt from the room", () => {
   const gone = codex.send("alpha stale entry");
   const kept = codex.send("beta survivor");
   const card = codex.cardCreate({ title: "Kept card", question: "Does it stay?" });
-  db.exec("DROP TRIGGER messages_fts_ad");
+  const goneCard = codex.cardCreate({ title: "Removed card", question: "Did it vanish?" });
+  db.exec("DROP TRIGGER messages_fts_ad; DROP TRIGGER science_cards_fts_ad");
   db.prepare("DELETE FROM messages WHERE id = ?").run(gone.id);
-  openDb().close(); // restores the trigger
-  assert.equal(indexed(db, "messages_fts"), 3, "one entry too many");
+  db.prepare("DELETE FROM science_cards WHERE id = ?").run(goneCard.id);
+  openDb().close(); // restores the delete triggers
+  assert.equal(indexed(db, "messages_fts"), 4, "one entry too many");
+  assert.equal(indexed(db, "science_cards_fts"), 2, "one entry too many");
 
-  assert.deepEqual(ensureSearchIndex(db), { indexed: 2, complete: true });
+  assert.deepEqual(ensureSearchIndex(db), { indexed: 4, complete: true });
   assert.equal(indexed(db, "messages_fts"), db.prepare("SELECT COUNT(*) AS n FROM messages").get().n);
+  assert.equal(indexed(db, "science_cards_fts"), 1);
+  assert.equal(searchRoom(db, "vanish").card_matches, 0);
   assert.deepEqual(searchRoom(db, "stale").messages, []);
   assert.deepEqual(ids(searchRoom(db, "survivor")), [kept.id]);
   assert.deepEqual(cardIds(searchRoom(db, "stay")), [card.id]);
 
   // Even when every row was removed without the delete trigger (empty room,
   // non-empty index), rebuilding settles cleanly to zero entries.
-  db.exec("DROP TRIGGER messages_fts_ad");
-  db.exec("DELETE FROM messages");
+  db.exec("DROP TRIGGER messages_fts_ad; DROP TRIGGER science_cards_fts_ad");
+  db.exec("DELETE FROM messages; DELETE FROM science_cards");
   openDb().close();
   assert.ok(indexed(db, "messages_fts") > 0);
   assert.deepEqual(ensureSearchIndex(db), { indexed: 0, complete: true });
   assert.equal(indexed(db, "messages_fts"), 0);
+  assert.equal(indexed(db, "science_cards_fts"), 0);
   assert.deepEqual(searchRoom(db, "survivor").messages, []);
 });
 
@@ -815,7 +881,7 @@ test("squad search prints hits, or the same result as JSON, and opens no presenc
   ]) {
     const res = cli(args, env);
     assert.equal(res.status, 1, `${args.join(" ")}: ${res.stdout}${res.stderr}`);
-    assert.match(res.stderr, /^squad: (squad search: .*\n)?usage: squad search/);
+    assert.match(res.stderr, /^squad: (squad search: .*\n)?usage: squad search/m);
     assert.equal(res.stdout, "");
   }
   assert.match(cli(["search", "???", "--json"], env).stderr, /no searchable words/);
