@@ -1270,14 +1270,18 @@ export class Squad {
     };
   }
 
-  recentHandoffs(limit: number = DEFAULT_JOIN_HANDOFFS): HandoffView[] {
+  recentHandoffs(limit: number = DEFAULT_JOIN_HANDOFFS, throughId: number | null = null): HandoffView[] {
     if (!Number.isInteger(limit) || limit < 0 || limit > MAX_JOIN_HANDOFFS) {
       throw new Error(`handoff limit must be an integer from 0 to ${MAX_JOIN_HANDOFFS}, got '${limit}'`);
     }
     if (limit === 0) return [];
     const rows = this.db
-      .prepare("SELECT id, sender, body, ts FROM messages WHERE kind = 'handoff' ORDER BY id DESC LIMIT ?")
-      .all(limit) as unknown as Array<{ id: number; sender: string; body: string; ts: string }>;
+      .prepare(
+        `SELECT id, sender, body, ts FROM messages
+          WHERE kind = 'handoff' AND id <= COALESCE(?, (SELECT MAX(id) FROM messages))
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(throughId, limit) as unknown as Array<{ id: number; sender: string; body: string; ts: string }>;
     return rows.reverse().map((row) => ({
       id: row.id,
       ts: row.ts,
@@ -1291,15 +1295,15 @@ export class Squad {
    * timestamp) leaves out older messages: join() passes the retention cutoff
    * (#404); `squad read` asks for plain history and passes nothing.
    */
-  read(limit = 30, opts: { since?: string | null } = {}): Message[] {
+  read(limit = 30, opts: { since?: string | null; throughId?: number } = {}): Message[] {
     this.touch();
-    const rows = (
-      opts.since
-        ? this.db
-            .prepare("SELECT * FROM messages WHERE ts >= ? ORDER BY id DESC LIMIT ?")
-            .all(opts.since, limit)
-        : this.db.prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?").all(limit)
-    ) as unknown as Message[];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+          WHERE id <= COALESCE(?, (SELECT MAX(id) FROM messages)) AND ts >= ?
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(opts.throughId ?? null, opts.since ?? "", limit) as unknown as Message[];
     return this.withRoutes(rows.reverse());
   }
 
@@ -1447,16 +1451,21 @@ export class Squad {
    */
   check(opts: { peek?: boolean } = {}): Message[] {
     this.touch();
-    const rows = this.unreadSince(this.cursor());
-    if (!opts.peek) this.setCursor(this.maxMessageId());
+    const throughId = opts.peek ? null : this.maxMessageId();
+    const rows = this.unreadSince(this.cursor(), throughId);
+    if (throughId !== null) this.setCursor(throughId);
     return this.withRoutes(rows);
   }
 
   /** Peers' messages after `cursor`, inside the retention window. */
-  private unreadSince(cursor: number): Message[] {
+  private unreadSince(cursor: number, throughId: number | null = null): Message[] {
     return this.db
-      .prepare("SELECT * FROM messages WHERE id > ? AND sender != ? AND ts >= ? ORDER BY id ASC")
-      .all(cursor, this.persona, retentionCutoff() ?? "") as unknown as Message[];
+      .prepare(
+        `SELECT * FROM messages
+          WHERE id > ? AND id <= COALESCE(?, (SELECT MAX(id) FROM messages)) AND sender != ? AND ts >= ?
+          ORDER BY id ASC`,
+      )
+      .all(cursor, throughId, this.persona, retentionCutoff() ?? "") as unknown as Message[];
   }
 
   /**
@@ -1663,8 +1672,8 @@ export class Squad {
    * Register presence and catch up: opens (or renews) this connection's lease
    * and returns your session id and lease expiry, who's here with their
    * presence state, the open goals, the current advisory claims, and recent
-   * history. Advances the cursor past everything returned, so a subsequent
-   * check() yields only genuinely new messages.
+   * history and handoffs. Both message reads share the cursor's upper bound,
+   * so messages posted during catch-up stay unread.
    */
   join(recentLimit = 30, handoffLimit = DEFAULT_JOIN_HANDOFFS): JoinResult {
     if (!Number.isInteger(handoffLimit) || handoffLimit < 0 || handoffLimit > MAX_JOIN_HANDOFFS) {
@@ -1678,9 +1687,10 @@ export class Squad {
     this.touch();
     this.pruneSessions();
     this.releaseExpiredClaims();
-    const recent = this.read(recentLimit, { since: retentionCutoff() });
-    const handoffs = this.recentHandoffs(handoffLimit);
-    this.setCursor(this.maxMessageId());
+    const throughId = this.maxMessageId();
+    const recent = this.read(recentLimit, { since: retentionCutoff(), throughId });
+    const handoffs = this.recentHandoffs(handoffLimit, throughId);
+    this.setCursor(throughId);
     // touch() above always leaves this connection a live session row.
     const session = this.session();
     if (!session) throw new Error("squad: presence session missing after join");

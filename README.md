@@ -874,6 +874,9 @@ still being delivered or that a relay target has not shipped yet. It prints
 what it dropped and what it kept. Unlike `squad clear`, it is safe during a
 live conversation.
 
+In shared rooms, run prune with Squad 0.19.63 or later to preserve handoffs
+by default. Older versions can delete aged handoffs during ordinary prune.
+
 #### Prune-exempt handoff digests (`kind: "handoff"`)
 
 When a turn or workstream needs a lightweight durable summary without creating

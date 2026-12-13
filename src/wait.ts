@@ -16,6 +16,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { envMinutes } from "./db.js";
+import { messageProse } from "./handoff.js";
 import type { Backlog } from "./retention.js";
 import {
   type ClaimView,
@@ -168,10 +169,9 @@ export function wakeReasons(o: WakeObservation): WakeReason[] {
 }
 
 function isMention(m: Message, persona: string): boolean {
-  return (
-    (m.kind === "chat" || m.kind === "handoff") &&
-    (mentionsPersona(m.body, persona) || mentionsPersona(m.body, REPO_BROADCAST, { exact: true }))
-  );
+  if (m.kind !== "chat" && m.kind !== "handoff") return false;
+  const prose = messageProse(m);
+  return mentionsPersona(prose, persona) || mentionsPersona(prose, REPO_BROADCAST, { exact: true });
 }
 
 export interface GoalHolder {

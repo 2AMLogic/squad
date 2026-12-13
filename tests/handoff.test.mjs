@@ -36,6 +36,8 @@ const { formatPruneReport, prunableMessageSql } = await import("../dist/retentio
 const { formatRoomDoctorReport } = await import("../dist/room-doctor.js");
 const { parseHandoffSendArgs, parsePruneArgs, SUB_USAGE } = await import("../dist/cli.js");
 const { runWait } = await import("../dist/wait.js");
+const { observeDirectedItems } = await import("../dist/reentry-room.js");
+const { observeDirectedWork } = await import("../dist/waker.js");
 
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -294,6 +296,57 @@ test("join returns the latest handoffs whatever their age, oldest first, next to
   assert.deepEqual(new Squad(freshRoom(), "erin").join().handoffs, []);
 });
 
+test("join leaves messages written by a peer during catch-up unread", (t) => {
+  const db = freshRoom();
+  const peerDb = openDb();
+  t.after(() => {
+    peerDb.close();
+    db.close();
+  });
+  const reader = new Squad(db, "alice");
+  const peer = new Squad(peerDb, "bob");
+  const beforeJoin = peer.send("Before join", "handoff");
+  const duringJoin = [];
+  const read = reader.read.bind(reader);
+  t.mock.method(reader, "read", (...args) => {
+    duringJoin.push(peer.send("Chat before the history read"));
+    return read(...args);
+  }, { times: 1 });
+  const recentHandoffs = reader.recentHandoffs.bind(reader);
+  t.mock.method(reader, "recentHandoffs", (...args) => {
+    duringJoin.push(peer.send("Chat after the history read"), peer.send("Handoff during join", "handoff"));
+    return recentHandoffs(...args);
+  }, { times: 1 });
+
+  const joined = reader.join();
+  assert.deepEqual(ids(reader.check()), ids(duringJoin));
+  assert.deepEqual(ids(joined.recent), [beforeJoin.id]);
+  assert.deepEqual(ids(joined.handoffs), [beforeJoin.id]);
+});
+
+test("a consuming check leaves messages written by a peer during the read unread", (t) => {
+  const db = freshRoom();
+  const peerDb = openDb();
+  t.after(() => {
+    peerDb.close();
+    db.close();
+  });
+  const reader = new Squad(db, "alice");
+  const peer = new Squad(peerDb, "bob");
+  reader.join();
+  const beforeCheck = peer.send("Before check");
+  const unreadSince = reader.unreadSince.bind(reader);
+  let duringCheck;
+  t.mock.method(reader, "unreadSince", (...args) => {
+    const rows = unreadSince(...args);
+    duringCheck = peer.send("During check");
+    return rows;
+  }, { times: 1 });
+
+  assert.deepEqual(ids(reader.check()), [beforeCheck.id]);
+  assert.deepEqual(ids(reader.check()), [duringCheck.id]);
+});
+
 // --- prune -----------------------------------------------------------------
 
 test("prune keeps aged handoffs by default and reports how many it kept", () => {
@@ -449,15 +502,41 @@ test("squad wait wakes on a peer handoff and recognizes @mentions inside it", as
   const bob = new Squad(db, "bob");
   const alice = new Squad(db, "alice");
   alice.join();
-  bob.send("@alice handing off parser fix", "handoff", { title: "Parser handoff" });
+  const handoff = bob.send("@alice handing off parser fix", "handoff", { title: "Parser handoff" });
+  assert.deepEqual(ids(observeDirectedItems(alice, "alice").directed), [handoff.id]);
+  assert.deepEqual(observeDirectedWork(db, "alice", Date.now()).messageIds, [handoff.id]);
   const clock = { now: () => Date.now(), sleep: async () => {} };
   const r = await runWait(alice, db, { clock, maxSeconds: 0, sessionKey: "w-handoff", parkMinutes: 45 });
   assert.equal(r.woke, true);
   assert.deepEqual(r.reasons, ["mention", "chat"]);
+  assert.equal(r.next.kind, "reply");
   assert.deepEqual(
     r.messages.map((m) => m.kind),
     ["handoff"],
   );
+});
+
+test("handoff artifacts do not direct wait, inbox, or waker activity", async () => {
+  const db = freshRoom();
+  const bob = new Squad(db, "bob");
+  const alice = new Squad(db, "alice");
+  const review = alice.reviewOpen("carol", "Review the parser");
+  alice.join();
+  const handoff = bob.send("Build passed.", "handoff", {
+    artifacts: ["packages/@repo/ui/index.ts", "notes/@alice.md", `notes/review #${review.id}.md`],
+  });
+  const inbox = observeDirectedItems(alice, "alice", ["repo"]);
+  const waker = observeDirectedWork(db, "alice", Date.now());
+  const clock = { now: () => Date.now(), sleep: async () => {} };
+  const r = await runWait(alice, db, { clock, maxSeconds: 0, sessionKey: "w-handoff", parkMinutes: 45 });
+
+  assert.deepEqual(ids(inbox.unread), [handoff.id]);
+  assert.deepEqual(ids(inbox.directed), []);
+  assert.deepEqual(waker.messageIds, []);
+  assert.equal(r.woke, true);
+  assert.deepEqual(r.reasons, ["chat"]);
+  assert.deepEqual(ids(r.messages), [handoff.id]);
+  assert.notEqual(r.next.kind, "reply");
 });
 
 test("prune and the doctor count the same rows as prunable, handoffs aside", () => {

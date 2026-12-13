@@ -94,3 +94,10 @@ export function parseHandoff(stored: string): ParsedHandoff {
   const parsed = parseHeaderBlock(stored);
   return parsed ?? { title: null, artifacts: [], body: stored };
 }
+
+/** The text that can address another persona or refer to a review. */
+export function messageProse({ kind, body }: { kind: string; body: string }): string {
+  if (kind !== "handoff") return body;
+  const handoff = parseHandoff(body);
+  return handoff.title === null ? handoff.body : `${handoff.title}\n${handoff.body}`;
+}
