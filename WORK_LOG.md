@@ -11,6 +11,12 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ### 2026-12-13
 
+- **PR #430**: fix(cli): anchor squad tail live cursor to printed history snapshot
+- **PR #432**: feat: add a safehouse Unix-socket target to the room relay
+- **PR #427**: feat: add prune-exempt handoff messages and join digest
+- **Issue #425** (closed): test flake: installed-parity misses the first live squad tail message on Node 22
+- **Issue #428** (closed): [Epic #416] Phase 2: Add an outbound safehouse Unix-socket relay
+- **Issue #426** (closed): [Epic #415] Phase 2: kind "handoff" messages, prune exemption, and squad_join handoff digest
 - **PR #424**: feat: add SQLite FTS5 room search CLI and MCP tool
 - **PR #423**: feat(room-doctor): add storage footprint diagnostics
 - **PR #422**: feat: vacuum after squad prune and report the bytes it freed
@@ -299,11 +305,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 - **PR #156**: Bump Repo Skills 0.19.5 -> 0.24.1
 - **Issue #122** (closed): Inbox hook identity without a pin: record a session_id → persona mapping on squad_join
-
-### 2026-10-13
-
-- **PR #152**: MCP server: graceful shutdown + show room holders in squad who
-- **PR #148**: fix(launcher): fall back to .mcp.json when SQUAD_RUNTIME is unset
-- **Issue #151** (closed): MCP server never closes the room: no shutdown on stdin EOF/SIGTERM, and no way to see which process holds .squad/squad.db
-- **Issue #147** (closed): squad-mcp launcher: fall back to .mcp.json when SQUAD_RUNTIME is unset
 
