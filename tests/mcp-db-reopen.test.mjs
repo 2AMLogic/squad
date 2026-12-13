@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import fs, { existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -461,6 +461,75 @@ for (const staleAction of ["reconnect", "shutdown"]) {
     }
   });
 }
+
+for (const firstOpener of ["MCP", "CLI"]) {
+  test(`${firstOpener} preserves a populated replacement when only squad.db is renamed`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-mcp-populated-replacement-"));
+    const room = join(base, ".squad");
+    const backup = join(base, "backup");
+    const dbFile = join(room, "squad.db");
+    const backupFile = join(backup, "squad.db");
+    let a;
+    let b;
+    try {
+      a = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
+      b = await connectMcp(room, { SQUAD_PERSONA: "mcp-b" });
+      await callTool(a.client, "squad_send", { body: "old-a" });
+      await callTool(b.client, "squad_send", { body: "old-b" });
+
+      runCli(backup, ["send", "from-backup"], { SQUAD_PERSONA: "backup" });
+      assert.deepEqual(readChatMessages(backupFile), [{ sender: "backup", body: "from-backup" }]);
+      assert.ok(!existsSync(`${backupFile}-wal`));
+      renameSync(backupFile, dbFile);
+      assert.ok(existsSync(`${dbFile}-wal`));
+      assert.ok(existsSync(`${dbFile}-shm`));
+
+      const expected = [{ sender: "backup", body: "from-backup" }];
+      if (firstOpener === "CLI") {
+        runCli(room, ["send", "after-cli"], { SQUAD_PERSONA: "cli" });
+        expected.push({ sender: "cli", body: "after-cli" });
+      }
+      await callTool(b.client, "squad_send", { body: "after-b" });
+      expected.push({ sender: "mcp-b", body: "after-b" });
+      assert.deepEqual(readChatMessages(dbFile), expected);
+
+      await a.client.close();
+      a = undefined;
+      await b.client.close();
+      b = undefined;
+      assert.deepEqual(readChatMessages(dbFile), expected);
+    } finally {
+      await a?.client.close().catch(() => {});
+      await b?.client.close().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+test("opening older and copied rooms preserves committed messages in their own WAL", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-existing-wal-"));
+  const room = join(base, ".squad");
+  let session;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    await callTool(session.client, "squad_send", { body: "in-wal" });
+    assert.ok(statSync(join(room, "squad.db-wal")).size > 0);
+
+    for (const copy of ["copied", "legacy"]) {
+      const dest = join(base, copy);
+      cpSync(room, dest, { recursive: true });
+      if (copy === "legacy") unlinkSync(join(dest, "squad.db-state"));
+      runCli(dest, ["send", "after-open"], { SQUAD_PERSONA: "cli" });
+      assert.deepEqual(readChatMessages(join(dest, "squad.db")), [
+        { sender: "mcp", body: "in-wal" },
+        { sender: "cli", body: "after-open" },
+      ]);
+    }
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test("long-polling squad_check reopens replaced database mid-wait and delivers CLI messages", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-wait-reopen-"));

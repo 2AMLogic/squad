@@ -557,9 +557,6 @@ export interface DbHandle {
 
 class RoomChangedDuringOpen extends Error {}
 
-const SQLITE_BUSY = 5;
-const SQLITE_IOERR_DELETE_NOENT = 5898;
-
 function missingPath(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
   return code === "ENOENT" || code === "ENOTDIR";
@@ -584,32 +581,27 @@ function walPaths(path: string): string[] {
 }
 
 export function openDbHandle(): DbHandle {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    let descriptor: number | undefined;
+  return retryRoomOpen(() => {
+    const path = prepareRoomPath();
+    // Pin the inode before SQLite opens the path, then verify it before
+    // migration and again before publishing the handle.
+    const descriptor = openSync(path, "a+");
     try {
-      const path = prepareRoomPath();
-      // Pin the inode before SQLite opens the path, then verify it before
-      // migration and again before publishing the handle.
-      descriptor = openSync(path, "a+");
       const file = fstatSync(descriptor, { bigint: true });
       const db = openRoomDatabase(path, file);
       try {
         const sidecars = walPaths(path).map((path) => ({ path, file: databaseFileStat(path) }));
         assertRoomFile(path, file);
-        const handle = { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
-        descriptor = undefined;
-        return handle;
+        return { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
       } catch (error) {
         closeConnection(db);
         throw error;
       }
     } catch (error) {
-      if (!(error instanceof RoomChangedDuringOpen) && !missingPath(error)) throw error;
-    } finally {
-      if (descriptor !== undefined) closeSync(descriptor);
+      closeSync(descriptor);
+      throw error;
     }
-  }
-  throw new Error("squad.db kept changing while it was being opened");
+  });
 }
 
 function closeConnection(db: DatabaseSync): void {
@@ -996,70 +988,98 @@ function prepareRoomPath(): string {
 }
 
 export function openDb(): DatabaseSync {
-  const path = prepareRoomPath();
-  let file = databaseFileStat(path);
-  if (file === null && walPaths(path).some(existsSync)) {
-    // Give SQLite an empty main file to lock while clearing the orphaned WAL.
-    closeSync(openSync(path, "a"));
-    file = databaseFileStat(path);
-  }
-  return openRoomDatabase(path, file);
+  return retryRoomOpen(() => {
+    const path = prepareRoomPath();
+    let file = databaseFileStat(path);
+    if (file === null) {
+      closeSync(openSync(path, "a"));
+      file = databaseFileStat(path);
+    }
+    if (file === null) throw new RoomChangedDuringOpen("squad.db disappeared before opening");
+    return openRoomDatabase(path, file);
+  });
 }
 
-function assertRoomFile(path: string, file: BigIntStats): void {
-  if (!sameFile(file, databaseFileStat(path))) {
+function retryRoomOpen<T>(open: () => T): T {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return open();
+    } catch (error) {
+      if (!(error instanceof RoomChangedDuringOpen) && !missingPath(error)) throw error;
+    }
+  }
+  throw new Error("squad.db kept changing while it was being opened");
+}
+
+function assertRoomFile(path: string, file: BigIntStats): BigIntStats {
+  const current = databaseFileStat(path);
+  if (current === null || !sameFile(file, current)) {
     throw new RoomChangedDuringOpen("squad.db changed while it was being opened");
   }
+  return current;
 }
 
-function openRoomDatabase(path: string, file: BigIntStats | null): DatabaseSync {
-  for (let attempt = 1; ; attempt++) {
-    let db: DatabaseSync | undefined;
-    try {
-      db = new DatabaseSync(path);
-      if (file !== null) assertRoomFile(path, file);
-      if (file?.size === 0n && walPaths(path).some(existsSync)) {
-        clearOrphanedWal(db, path, file);
-      }
-      migrateDb(db);
-      if (file !== null) assertRoomFile(path, file);
-      return db;
-    } catch (error) {
-      if (db !== undefined) closeConnection(db);
-      if (file !== null) assertRoomFile(path, file);
-      // Before taking the exclusive lock, SQLite may notice an orphan WAL
-      // and try to delete it just as a peer does the same. Retry initialization
-      // on that race or when SQLite cannot immediately upgrade its lock.
-      const errcode = (error as { errcode?: number }).errcode;
-      if (file?.size !== 0n || attempt === 5 || (errcode !== SQLITE_BUSY && errcode !== SQLITE_IOERR_DELETE_NOENT)) {
-        throw error;
-      }
-    }
+function openRoomDatabase(
+  path: string,
+  file: BigIntStats,
+  initialize = migrateDb,
+): DatabaseSync {
+  const statePath = `${path}-state`;
+  let state: DatabaseSync | undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    // Serialize ownership changes outside the room DB: taking a lock on
+    // squad.db itself can already make SQLite replay the wrong WAL.
+    state = new DatabaseSync(statePath);
+    const stateFile = statSync(statePath, { bigint: true });
+    state.exec(`
+      PRAGMA busy_timeout = 5000;
+      BEGIN EXCLUSIVE;
+      CREATE TABLE IF NOT EXISTS room_file (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state_inode TEXT NOT NULL,
+        db_inode TEXT NOT NULL
+      );
+    `);
+    recordRoomFile(state, stateFile, path, file);
+    assertRoomFile(path, file);
+    db = new DatabaseSync(path);
+    assertRoomFile(path, file);
+    initialize(db);
+    assertRoomFile(path, file);
+    return db;
+  } catch (error) {
+    if (db !== undefined) closeConnection(db);
+    assertRoomFile(path, file);
+    throw error;
+  } finally {
+    state?.close();
   }
 }
 
-function clearOrphanedWal(db: DatabaseSync, path: string, file: BigIntStats): void {
-  db.exec("PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE");
-  try {
-    // An empty main file has no WAL of its own. Its rollback-mode lock
-    // serializes this cleanup with other processes initializing the room.
-    const current = databaseFileStat(path);
-    if (!sameFile(file, current)) {
-      throw new RoomChangedDuringOpen("squad.db changed while it was being opened");
-    }
-    if (current?.size === 0n) {
-      for (const sidecar of walPaths(path)) {
-        try {
-          unlinkSync(sidecar);
-        } catch (error) {
-          if (!missingPath(error)) throw error;
-        }
+function recordRoomFile(state: DatabaseSync, stateFile: BigIntStats, path: string, file: BigIntStats): void {
+  const current = assertRoomFile(path, file);
+  const stateInode = `${stateFile.dev}:${stateFile.ino}`;
+  const dbInode = `${file.dev}:${file.ino}`;
+  const recorded = state.prepare("SELECT state_inode, db_inode FROM room_file WHERE id = 1").get();
+  // A room copied to new inodes may have its own valid WAL. Use the previous
+  // ownership only when the state file is still the one that recorded it.
+  const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
+  if (replaced || current.size === 0n) {
+    for (const sidecar of walPaths(path)) {
+      assertRoomFile(path, file);
+      try {
+        unlinkSync(sidecar);
+      } catch (error) {
+        if (!missingPath(error)) throw error;
       }
     }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
+  }
+  if (recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode) {
+    state.prepare("INSERT OR REPLACE INTO room_file VALUES (1, ?, ?)").run(stateInode, dbInode);
+    // Commit before opening the room. If this process dies during migration,
+    // the next opener must recognize the replacement's own WAL.
+    state.exec("COMMIT; BEGIN EXCLUSIVE");
   }
 }
 
@@ -1124,27 +1144,22 @@ export function roomDirForPath(path: string): string | null {
  * one is migrated additively exactly as openDb() would on its own next open.
  */
 export function openExistingRoom(dir: string): DatabaseSync {
-  const file = join(dir, "squad.db");
-  if (!existsSync(file))
+  const path = join(dir, "squad.db");
+  const file = databaseFileStat(path);
+  if (file === null)
     throw new Error(`no squad room at ${dir} (it may have moved or been removed); no room was created`);
-  let db: DatabaseSync;
   try {
-    db = new DatabaseSync(file);
+    return openRoomDatabase(path, file, (db) => {
+      db.exec("PRAGMA busy_timeout = 5000");
+      const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+      if (version > SCHEMA_VERSION)
+        throw new Error(
+          `the squad room at ${dir} uses schema v${version}, newer than this build's v${SCHEMA_VERSION}; ` +
+            "upgrade squad before routing into it",
+        );
+      migrateDb(db);
+    });
   } catch (err) {
-    throw new Error(`cannot open the squad room at ${dir}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  try {
-    db.exec("PRAGMA busy_timeout = 5000");
-    const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version > SCHEMA_VERSION)
-      throw new Error(
-        `the squad room at ${dir} uses schema v${version}, newer than this build's v${SCHEMA_VERSION}; ` +
-          "upgrade squad before routing into it",
-      );
-    migrateDb(db);
-    return db;
-  } catch (err) {
-    db.close();
     if (err instanceof Error && /schema v\d+, newer/.test(err.message)) throw err;
     throw new Error(
       `the squad room at ${dir} is not a compatible squad database: ${err instanceof Error ? err.message : String(err)}`,
