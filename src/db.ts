@@ -435,6 +435,12 @@ CREATE TABLE IF NOT EXISTS relay_cursors (
   last_error TEXT,
   last_error_at TEXT
 );
+-- Local source identity shared by all Safehouse destinations. Like relay_cursors,
+-- this belongs to this database and is independent of imported room content.
+CREATE TABLE IF NOT EXISTS relay_source (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  source_id TEXT NOT NULL
+);
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.

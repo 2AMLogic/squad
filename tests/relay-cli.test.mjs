@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createServer as createUnixServer } from "node:net";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -12,6 +13,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 import { openDb } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
+import { pruneRoom } from "../dist/retention.js";
 import { opportunisticRelay, relayConfigFromEnv, relayOnce, relayStatus } from "../dist/relay.js";
 import { parseRelayArgs, RELAY_USAGE, HELP } from "../dist/cli.js";
 
@@ -40,7 +42,7 @@ const RELAY_VARS = [
 const SAFEHOUSE_ROOM = "#fleet:example.org";
 
 /** A mock OTLP/HTTP+JSON logs receiver (same shape as relay.test.mjs's). */
-async function mockOtlp(t) {
+async function mockOtlp(t, onRequest) {
   const requests = [];
   const state = { status: 200, gate: null };
   const server = createServer((req, res) => {
@@ -49,6 +51,7 @@ async function mockOtlp(t) {
     req.on("data", (c) => (raw += c));
     req.on("end", async () => {
       requests.push(raw);
+      onRequest?.(requests.length);
       if (state.gate) await state.gate;
       res.writeHead(state.status, { "content-type": "application/json" });
       res.end("");
@@ -513,6 +516,14 @@ async function mockSafehoused(t) {
           reply({ ok: true, user_id: "@safehoused:example.org" });
           continue;
         }
+        if (req.op === "members") {
+          reply({ ok: true, room_id: "!fleet:example.org", members: [] });
+          continue;
+        }
+        if (req.op === "list_rooms") {
+          reply({ ok: true, rooms: [{ room_id: "!fleet:example.org", encrypted: true }] });
+          continue;
+        }
         if (state.send === "reject") reply({ ok: false, error: state.error });
         else
           reply({
@@ -590,7 +601,7 @@ test("squad relay --once ships to the safehouse target, then status reports no l
   assert.match(once.stdout, /shipped 3 message\(s\) to safehouse:/);
   assert.deepEqual(
     daemon.requests.map((r) => r.op),
-    ["hello", "send", "send", "send"],
+    ["hello", "members", "list_rooms", "send", "send", "send"],
     "full history from message id 0, hello first",
   );
   assert.match(daemon.bodies()[0], /^claude: first\n\n\[squad\.message_id=[^\]]+\/1\]$/);
@@ -653,6 +664,39 @@ test("squad relay --follow ships the backlog and live messages to safehouse unti
   assert.match(stdout, /relay: stopped \(cursor at #2\)/);
   assert.equal(daemon.bodies().length, 2);
 });
+
+for (const entryPoint of ["CLI", "MCP"]) {
+  test(`${entryPoint} protects both destinations during the first two-target backfill`, async (t) => {
+    const dir = freshRoom(t);
+    const daemon = await mockSafehoused(t);
+    const bodies = Array.from({ length: 101 }, (_, i) => `message ${i + 1}`);
+    seed(dir, bodies);
+    const db = new DatabaseSync(join(dir, "squad.db"));
+    t.after(() => db.close());
+    const day = 86_400_000;
+    db.prepare("UPDATE messages SET ts=?").run(new Date(Date.now() - 10 * day).toISOString());
+    let pruned, cursors;
+    const receiver = await mockOtlp(t, (count) => {
+      if (count === 2) {
+        cursors = db.prepare("SELECT last_message_id FROM relay_cursors ORDER BY target").all();
+        pruned = pruneRoom(db, { olderThanMs: 3 * day });
+      }
+    });
+    const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: receiver.endpoint, ...safehouseEnv(daemon.socketPath) };
+    if (entryPoint === "CLI") {
+      const once = await runCli(["relay", "--once"], env);
+      assert.equal(once.status, 0, once.stdout + once.stderr);
+    } else {
+      const call = await mcpClient(t, dir, env);
+      const sent = await call("squad_send", { body: "trigger backfill" });
+      assert.ok(!sent.isError, JSON.stringify(sent));
+      await waitFor(() => daemon.bodies().some((b) => b.startsWith("claude: trigger backfill\n")), "MCP backfill");
+    }
+    assert.deepEqual(cursors.map((row) => row.last_message_id), [100, 0]);
+    assert.equal(pruned.messages, 0);
+    assert.deepEqual(daemon.bodies().slice(0, 101).map((b) => b.split("\n")[0]), bodies.map((b) => `claude: ${b}`));
+  });
+}
 
 test("squad relay --once drains both targets, and status groups them by transport", async (t) => {
   const dir = freshRoom(t);

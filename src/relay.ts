@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -102,7 +103,7 @@ export interface SafehouseRelayConfig {
   room: string;
   /** Persona announced in the `hello` handshake. safehoused must allowlist it. */
   persona: string;
-  /** This squad room's label (what `RelayConfig.room` is), scoping `squad.message_id`. */
+  /** Human-readable prefix for the source identity when this room first relays. */
   squadRoom: string;
   /** Cursor key: the socket and the room. */
   target: string;
@@ -467,7 +468,7 @@ export type SafehouseEnvelopeType = "chat" | "handoff" | "digest";
  * hello persona, so a client can never impersonate anyone.
  */
 export type SafehouseSendRequest = {
-  /** Request id, echoed by the reply. `hello` takes 0; sends count from 1. */
+  /** Per-connection request id, echoed by the reply. */
   id: number;
   op: "send";
   /** A room broadcast: the relay mirrors the room, it addresses nobody. */
@@ -498,11 +499,21 @@ function envelopeType(kind: string): SafehouseEnvelopeType {
  * RPC carries for a non-`completion` type: `meta` is completion-only there
  * (refused on any other type), and a `task_id` per message would add an entry
  * per relayed message to the daemon's thread index for the life of its
- * process. The squad room label scopes it, so two squad rooms sharing one
- * Matrix room never collide on the same message id.
+ * process. The source id is persisted once per database, so retries keep
+ * their key across restarts, directory moves and configuration changes.
  */
-export function messageIdTag(squadRoom: string, id: number): string {
-  return `[squad.message_id=${squadRoom}/${id}]`;
+export function messageIdTag(sourceId: string, id: number): string {
+  return `[squad.message_id=${sourceId}/${id}]`;
+}
+
+function relaySourceId(db: DatabaseSync, label: string): string {
+  const select = db.prepare("SELECT source_id FROM relay_source WHERE singleton=1");
+  const existing = select.get();
+  if (existing) return existing.source_id as string;
+  // Concurrent first passes (e.g. different destinations) must use the same winner.
+  db.prepare("INSERT INTO relay_source VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING")
+    .run(`${encodeURIComponent(label)}@${randomUUID()}`);
+  return select.get()!.source_id as string;
 }
 
 const MESSAGE_ID_TAG_RE = /^\[squad\.message_id=(.*)\/(\d+)\]$/;
@@ -528,14 +539,18 @@ export function safehouseMessageId(body: string): { room: string; id: number } |
  * and ends with the idempotency tag ({@link messageIdTag}) after a blank
  * line, so safehoused's Markdown rendering keeps it a paragraph of its own.
  */
-export function toSendRequest(row: MessageRow, config: SafehouseRelayConfig, id: number): SafehouseSendRequest {
+export function toSendRequest(
+  row: MessageRow,
+  destination: { roomId: string; sourceId: string },
+  id: number,
+): SafehouseSendRequest {
   return {
     id,
     op: "send",
     to: "*",
     type: envelopeType(row.kind),
-    body: `${row.sender}: ${row.body}\n\n${messageIdTag(config.squadRoom, row.id)}`,
-    room: config.room,
+    body: `${row.sender}: ${row.body}\n\n${messageIdTag(destination.sourceId, row.id)}`,
+    room: destination.roomId,
   };
 }
 
@@ -572,6 +587,15 @@ function readCursor(db: DatabaseSync, target: string): number {
     | { last_message_id: number }
     | undefined;
   return row ? Number(row.last_message_id) : 0;
+}
+
+/** Establish the prune floor for every destination before the first pass can advance it. */
+export function registerRelayTargets(db: DatabaseSync, configs: RelayTargetConfig[]): void {
+  // A single-target pass already creates its cursor when it claims the lease.
+  if (configs.length < 2) return;
+  const values = configs.map(() => "(?)").join(", ");
+  db.prepare(`INSERT INTO relay_cursors (target) VALUES ${values} ON CONFLICT(target) DO NOTHING`)
+    .run(...configs.map((config) => config.target));
 }
 
 /**
@@ -878,11 +902,10 @@ class SafehouseConnection {
   }
 
   /**
-   * Connect and complete the mandatory `hello` handshake. Rejects with a
-   * `relay: ...` message when the daemon cannot be reached or refuses the
-   * persona; either way nothing is left open.
+   * Open one authenticated connection and verify its destination before
+   * returning it to the sender. Close the socket on any setup failure.
    */
-  static async open(config: SafehouseRelayConfig, signal?: AbortSignal): Promise<SafehouseConnection> {
+  static async open(config: SafehouseRelayConfig, signal?: AbortSignal) {
     let socket: Socket;
     try {
       socket = await connectUnixSocket(config.socket, config.timeoutMs, signal);
@@ -909,7 +932,24 @@ class SafehouseConnection {
         `relay: safehoused rejected persona "${config.persona}": ${hello.error ?? "no reason given"}`,
       );
     }
-    return connection;
+    try {
+      // list_rooms omits aliases. Let the daemon resolve the spec exactly as
+      // send does, then check and address the resulting immutable Matrix id.
+      const resolved = await connection.request({ id: 1, op: "members", room: config.room });
+      const roomId = resolved.room_id;
+      if (resolved.ok !== true || typeof roomId !== "string" || !/^!\S+$/.test(roomId))
+        throw new Error(`could not resolve room ${config.room}: ${resolved.error ?? "missing Matrix room id"}`);
+      const listing = await connection.request({ id: 2, op: "list_rooms" });
+      if (listing.ok !== true || !Array.isArray(listing.rooms))
+        throw new Error(`could not check encryption for ${roomId}: ${listing.error ?? "missing room list"}`);
+      const matches = listing.rooms.filter((room) => room?.room_id === roomId);
+      if (matches.length !== 1 || matches[0].encrypted !== true)
+        throw new Error(`encryption is unconfirmed for ${roomId}`);
+      return { connection, roomId };
+    } catch (err) {
+      connection.close();
+      throw err;
+    }
   }
 
   /** Write one request line and resolve with the reply that echoes its `id`. */
@@ -1055,7 +1095,8 @@ function sendFailure(
 
 /**
  * `relayPass()` for the safehouse target. A pass uses one connection:
- * `hello`, then one `send` per message, oldest first. The cursor moves to a
+ * `hello`, destination resolution and encryption verification, then one
+ * `send` per eligible message, oldest first. The cursor moves to a
  * message only once the daemon has answered `ok` for it (or the row was
  * filtered out by `kinds`), so a failure of any kind leaves that message and
  * everything after it to the next pass. Nothing is retried inside the pass:
@@ -1071,36 +1112,30 @@ async function safehousePass(
   // leaves the cursor row behind to hold its unshipped messages.
   let token = claimOutbox(db, config.target, config.leaseMs, result);
   if (token === null) return result;
-  let connection: SafehouseConnection | null = null;
+  let session: { connection: SafehouseConnection; roomId: string; sourceId: string } | undefined;
   try {
     let cursor = readCursor(db, config.target);
     result.cursor = cursor;
     const select = db.prepare(
       "SELECT id, sender, kind, body, ts, occurrences FROM messages WHERE id>? ORDER BY id LIMIT ?",
     );
-    let nextId = 1;
+    let nextId = 3; // hello, members and list_rooms take 0..2
     for (;;) {
       if (signal?.aborted) break;
       const rows = select.all(cursor, config.batchSize) as unknown as MessageRow[];
       if (!rows.length) break;
       result.scanned += rows.length;
       result.batches += 1;
-      // Lazily: a pass with nothing to consider never opens a socket.
-      if (!connection) {
-        try {
-          connection = await SafehouseConnection.open(config, signal);
-        } catch (err) {
-          result.status = "failed";
-          result.error = err instanceof Error ? err.message : String(err);
-          return result;
-        }
-      }
       for (const row of rows) {
         if (signal?.aborted) break;
         if (!config.kinds || config.kinds.includes(row.kind)) {
+          if (!session) {
+            const sourceId = relaySourceId(db, config.squadRoom);
+            session = { sourceId, ...(await SafehouseConnection.open(config, signal)) };
+          }
           let reply: SafehouseReply;
           try {
-            reply = await connection.request(toSendRequest(row, config, nextId++));
+            reply = await session.connection.request(toSendRequest(row, session, nextId++));
           } catch (err) {
             result.status = "failed";
             result.error = sendFailure(config, row.id, err, signal);
@@ -1138,10 +1173,11 @@ async function safehousePass(
     return result;
   } catch (err) {
     result.status = "failed";
-    result.error = `relay: ${config.target}: ${err instanceof Error ? err.message : String(err)}`;
+    const detail = err instanceof Error ? err.message : String(err);
+    result.error = detail.startsWith("relay: ") ? detail : `relay: ${config.target}: ${detail}`;
     return result;
   } finally {
-    connection?.close();
+    session?.connection.close();
     try {
       releaseLease(db, config.target, token);
     } catch {
@@ -1269,7 +1305,7 @@ export function opportunisticRelay(
     try {
       do {
         dirty = false;
-        // One target at a time: each has its own config, cursor and lease.
+        const configs: RelayTargetConfig[] = [];
         for (const target of targets) {
           let config: RelayTargetConfig | null;
           try {
@@ -1283,7 +1319,10 @@ export function opportunisticRelay(
             }
             continue;
           }
-          if (!config) continue;
+          if (config) configs.push(config);
+        }
+        registerRelayTargets(db, configs);
+        for (const config of configs) {
           const result = await relayOnce(db, config);
           try {
             options.onPass?.(result);

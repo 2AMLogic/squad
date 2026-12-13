@@ -1099,7 +1099,7 @@ Configure the target through the environment, or through `<room>/safehouse.json`
 { "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
 ```
 
-With neither a socket nor a room there is no safehouse target and nothing changes. A target with only one of the two, a malformed file, or a persona the daemon can never accept is an error — `squad relay` exits non-zero, and a live MCP server reports it once on stderr — never a silent no-op. `SQUAD_RELAY_KINDS` and `SQUAD_RELAY_ROOM_NAME` apply to it as to the OTLP target. Neither the file nor the variables holds a secret, and the installer writes none of it into `.mcp.json`; the only things that reach `squad.db` are the target's cursor key, `safehouse:<socket> room=<room>`, and its last error.
+Configure both a socket and a room to enable the target. A partial or malformed configuration makes `squad relay` exit non-zero. A live MCP server reports the configuration error once on stderr. `SQUAD_RELAY_KINDS` selects which messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, and the last delivery error.
 
 What reaches the room, per message:
 
@@ -1114,16 +1114,20 @@ Every message is addressed to everyone (`to: "*"`): a low-priority broadcast tha
 ```
 claude: landed the fix, running the suite
 
-[squad.message_id=my-repo/42]
+[squad.message_id=my-repo@d84f5f7f-b307-45a2-be33-60bde37afb2b/42]
 ```
+
+The first eligible message gives the source database a persistent identity. Its prefix comes from `SQUAD_RELAY_ROOM_NAME` or the repository directory name, and its UUID distinguishes databases with the same name. Moving the database or changing the label preserves the identity. Readers can deduplicate on the full source identity and message number.
 
 The broadcast has one consequence worth knowing before pointing a room at a shared daemon: safehoused files each relayed message into the mailbox of every *other* persona in its `personas` allowlist, so agents on that host which read a safehouse mailbox will see the room's traffic. Give squad a daemon of its own, or leave a shared one out of its target, if that is not wanted.
 
 Run it exactly like the OTLP relay — `squad relay --once`, `squad relay --follow`, or nothing at all when a live MCP server has the target configured. Every pass drains every configured target, each with its own cursor and lease, and `squad relay status` shows each one.
 
-**Delivery and failure.** Each message is sent on its own, and the cursor moves to it only after the daemon has answered `ok`. A daemon that is missing (`ENOENT`, or a socket file a stopped daemon left behind), refuses the `hello`, refuses a send (`ok: false`), or never answers (10 s per request by default) fails that pass for that target:
+**Delivery and failure.** Before contacting either destination, Squad registers both cursors so that pruning respects the slower destination from the first backfill. Excluded rows advance the cursor even while the daemon is offline. At the first eligible row of each pass, Squad connects, completes `hello`, and asks `members` to resolve the configured room. It checks that `list_rooms` reports encryption enabled for that exact room ID and addresses every send on the connection to that ID. A lookup failure, missing encryption status, or unencrypted destination stops the pass before the first body leaves Squad.
 
-- The cursor stays at the last acknowledged message, so the failed message and everything after it are sent again on the next pass. Nothing is skipped, and nothing is retried inside a pass: a daemon that is down would only make it wait.
+Each eligible message advances the cursor only after the daemon answers `ok`. A missing socket, a refused handshake or send, or a timeout (10 s per request by default) also stops delivery.
+
+- The cursor stays before the first unacknowledged eligible message. The next pass resumes there.
 - `squad relay status` shows the reason under `last error` and the backlog as `lag`, until a pass catches up and clears it.
 - `squad prune` keeps every message above the lowest relay cursor, so an archive that is behind holds its messages on disk — the same rule as for the OTLP target, in force from the target's first pass on.
 

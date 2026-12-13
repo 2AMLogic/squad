@@ -11,15 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.squad/safehouse.json`), `squad relay` and a live MCP server ship each room message to that daemon's Unix
   socket as one `envelope-v1` `send` request, addressed to everyone, for the encrypted Matrix room it owns.
   `chat` and `handoff` messages ship as `chat` and `handoff` and `system` notices as `digest`; each body leads
-  with the squad sender and ends with `[squad.message_id=<room>/<id>]`, the key a reader de-duplicates a
-  re-sent message on. `SQUAD_RELAY_SAFEHOUSE_PERSONA` names the `hello` persona (default `squad`), which
+  with the squad sender and ends with `[squad.message_id=<source-id>/<id>]`. The persistent source ID
+  distinguishes same-named Squad databases. `SQUAD_RELAY_SAFEHOUSE_PERSONA` names the `hello` persona (default `squad`), which
   safehoused must allowlist.
-- The safehouse target shares the relay cursor and lease, and its cursor advances only after the daemon
-  acknowledges a message: a missing daemon, a refused send or a lost reply leaves that message and the ones
-  after it for the next pass, held back from `squad prune`. Every pass drains every configured target, each
-  with its own cursor, and `squad relay status` lists them. A half-configured or malformed safehouse target
-  is an error, not a silent no-op. Nothing reaches `squad.db` or `.mcp.json` beyond the target's cursor key
-  and last error, and rooms without one are unchanged.
+- The relay registers all destinations before shipping. For Safehouse it verifies encryption and sends
+  to the resolved Matrix room ID. Filtered messages advance the cursor even while the daemon is offline.
+  A failed check, refused send or lost acknowledgment holds the eligible backlog for retry and protects
+  it from `squad prune`. `squad relay status` shows each destination's cursor and last error.
 
 ## 0.19.63
 

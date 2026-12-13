@@ -51,6 +51,7 @@ import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import {
   isSafehouseConfig,
   relayConfigsFromEnv,
+  registerRelayTargets,
   relayKnownTargets,
   relayOnce,
   relayStatus,
@@ -940,6 +941,7 @@ async function runRelay(command: RelayCommand): Promise<void> {
       return;
     }
     if (!configs.length) throw new Error(`relay: not configured -- ${RELAY_ENABLE_HINT} (see 'squad help')`);
+    registerRelayTargets(db, configs);
     if (command.mode === "once") {
       for (const config of configs) {
         const result = await relayOnce(db, config);
