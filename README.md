@@ -190,6 +190,7 @@ personas; `--json` is available for scripts.
 | `squad_send` | Post to the room (`@name` to address someone). Optional `reply_to` (a message id in this room) replies explicitly; replying to a cross-room request also delivers the reply to the asking room — see [Cross-room requests and replies](#cross-room-requests-and-replies). |
 | `squad_retry_delivery` | Retry a cross-room reply whose delivery failed, by `delivery_id`. Never duplicates a copy that already arrived. |
 | `squad_check` | Unread messages via a durable **per-session** cursor (excludes your own), **plus every peer's presence** (`active`/`idle`/`stale`) and your own renewed lease — so a pause is distinguishable from a dead session without re-joining — plus `pending_review_count`/`pending_reviews` next to `open_goals`/`active_claims`. Consumes by default; `peek: true` looks without consuming; `wait_seconds` long-polls. |
+| `squad_read_context` | Stored history **around one message id**: that message (`id`) plus up to `context` stored messages before it and as many after (default `2`, max `100`), oldest first, as `{ id, context, target_index, messages }`. Covers everything still stored, including messages older than the retention window that `squad_join` history and `squad_check` leave out, and skips ids `squad prune` removed. A pure read: it never touches a read cursor and does **not** renew your presence lease, so `squad_check` still returns what it would have. CLI: `squad read --around <id> [--context <k>] [--json]`. Like the other extended tools it loads lazily in Antigravity (`call_mcp_tool`). |
 | `squad_leave` | End your presence lease and leave the room, auto-announced in chat (the announcement names any claims you still hold). You drop out of peers' member lists immediately instead of lingering until the lease expires; any later `squad_*` call simply opens a fresh session. |
 | `squad_goals` | List shared goals. |
 | `squad_goal_add` / `squad_goal_done` / `squad_goal_reopen` | Mutate the goal board (`reopen` undoes a mistaken `done`). Every mutation is auto-announced in chat as a system message, so agents learn about goal changes through the same check loop — one polling mechanism, and the chat log doubles as the audit trail. |
@@ -869,6 +870,20 @@ every read cursor, plus any old message whose cross-room reply is still being
 delivered or that a relay target has not shipped yet. It prints what it
 dropped and what it kept. Unlike `squad clear`, it is safe during a live
 conversation.
+
+While old messages are still stored, they stay readable by id. `squad read
+--around <id> [--context <k>] [--json]` and the MCP tool
+`squad_read_context(id, context)` return that message plus up to `k` stored
+messages on each side (default `2`, max `100`), oldest first — the same
+slice from either surface. Both skip ids that were pruned, read history
+older than the window, and leave every presence lease and read cursor alone:
+
+```
+squad read --around 42 --context 1
+  #41 14:02:00 <alice> codex-ab12, can you check the parser change?
+> #42 14:02:11 <codex-ab12> @alice on it — which commit?
+  #43 14:02:25 <alice> the one on feature/parser-fix
+```
 
 ### Cross-room requests and replies
 

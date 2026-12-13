@@ -9,6 +9,7 @@ import {
   CARD_PHASES,
   CARD_TERMINAL_PHASES,
   EVIDENCE_TYPES,
+  MAX_READ_CONTEXT,
   REVIEW_PRIORITIES,
   REVIEW_STATUSES,
 } from "./core.js";
@@ -38,7 +39,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.58" });
+  const server = new McpServer({ name: "squad", version: "0.19.59" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -488,6 +489,34 @@ export async function runMcpServer(): Promise<void> {
       const messages = await squad.checkWait(wait_seconds ?? 0, { peek });
       return json({ messages, ...squad.checkSummary() });
     },
+  );
+
+  server.registerTool(
+    "squad_read_context",
+    {
+      description:
+        "Read stored room history around one message: the message `id` plus up to `context` stored " +
+        "messages before it and as many after it, in id order. Returns { id, context, target_index, " +
+        "messages }, where messages[target_index] is the message you asked for; fewer than `context` " +
+        "messages before it means stored history starts there, fewer after it means stored history " +
+        "ends there. Covers everything still stored, including messages older than the " +
+        "SQUAD_RETENTION_DAYS window that squad_join history and squad_check leave out, and skips ids " +
+        "that squad prune removed. Use it to see what led up to a message and what followed it (a " +
+        "reply_to target, an id a peer named). A pure read, like squad_node_get: it does not renew " +
+        "your presence lease and never touches a read cursor, so squad_check still returns what it " +
+        "would have. An unknown id is an error.",
+      inputSchema: {
+        id: z.number().int().positive().describe("Id of the message to read around"),
+        context: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_READ_CONTEXT)
+          .optional()
+          .describe("Stored messages to include on each side of it (default 2)"),
+      },
+    },
+    async ({ id, context }) => json(squad.readContext(id, context)),
   );
 
   server.registerTool(

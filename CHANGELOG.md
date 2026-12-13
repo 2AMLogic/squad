@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.59
+
+- New `squad read --around <id> [--context <k>] [--json]` and MCP `squad_read_context(id, context)`
+  (#418) read stored room history around one message: that message plus up to `k` stored messages
+  before it and as many after (default `2`, max `100`), oldest first. Both return the same slice as
+  `{ id, context, target_index, messages }`, including messages older than the retention window, and
+  skip ids `squad prune` removed. Unlike plain `squad read`, the `--around` form opens and renews no
+  presence lease and never moves a read cursor; the MCP tool does not renew the caller's lease. The
+  CLI text form prints each message with its id and `>` marking the requested one.
+
 ## 0.19.58
 
 - Retention window (#404): `SQUAD_RETENTION_DAYS` (default 3, `0` turns it off). `squad_join` history and
