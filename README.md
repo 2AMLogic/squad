@@ -791,7 +791,7 @@ legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 - **card** — create, inspect, transition, or attach evidence to a Science Card
 - **steward** — inspect durable bank/review/map state and send bounded reminders as the configured steward
 - **fanout** — coordinate separately identified workers on distinct assignments
-- **prune** — drop messages, expired cross-room requests and stale claims older than the retention window (`squad prune --dry-run` first); safe during a live session
+- **prune** — drop messages, expired cross-room requests and stale claims older than the retention window, and return the disk space they took (`squad prune --dry-run` first); safe during a live session
 - **clear** — wipe the room for a fresh session when the user explicitly requests a reset
 
 Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
@@ -869,6 +869,16 @@ every read cursor, plus any old message whose cross-room reply is still being
 delivered or that a relay target has not shipped yet. It prints what it
 dropped and what it kept. Unlike `squad clear`, it is safe during a live
 conversation.
+
+Deleting rows does not shrink `squad.db` on its own: SQLite keeps their pages
+for reuse. A prune that deleted something therefore follows them with a
+`VACUUM` and truncates the write-ahead log, so the space goes back to the
+filesystem, and the report (text and `--json`) ends with the room's size on
+disk: `bytes_before`, `bytes_after` and `bytes_freed` for `squad.db` + `-wal`.
+Should another connection hold the room at that moment, the prune still
+succeeds and says so in `vacuum_deferred`: new rows reuse the freed pages, and
+`squad node compact` on a quiet room returns the space. A dry run, or a prune
+with nothing to delete, leaves the file alone.
 
 ### Cross-room requests and replies
 

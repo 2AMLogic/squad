@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { envMinutes } from "./db.js";
 
@@ -146,10 +147,77 @@ export interface PruneReport {
     open_reviews: number;
     cross_room_requests: number;
   };
+  /**
+   * What the room takes on disk, `squad.db` + `-wal`, before the prune and
+   * once it returned (#419). SQLite keeps the pages of deleted rows for
+   * reuse, so a prune that deleted something follows them with a VACUUM; a
+   * dry run, or a prune with nothing to delete, leaves the files alone.
+   */
+  bytes_before: number;
+  bytes_after: number;
+  /** `bytes_before - bytes_after`. */
+  bytes_freed: number;
+  /**
+   * null once the freed pages are back on the filesystem, else why they are
+   * still in the file -- another connection kept the room busy -- and what
+   * returns them. The room is usable either way: new rows reuse the pages.
+   */
+  vacuum_deferred: string | null;
 }
 
 const count = (db: DatabaseSync, sql: string, ...args: Array<string | number>): number =>
   Number((db.prepare(sql).get(...args) as { n: number }).n);
+
+/** Rows the prune deleted: the ones whose pages a VACUUM can return. */
+const deletedRows = (r: Pick<PruneReport, "messages" | "routes" | "deliveries" | "claims">): number =>
+  r.messages + r.routes + r.deliveries + r.claims.length;
+
+/**
+ * Bytes on disk of a connection's database file and its write-ahead log, or 0
+ * for a database without a file (in memory).
+ */
+function roomBytes(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA database_list").get() as { file: string } | undefined;
+  if (!row?.file) return 0;
+  let bytes = 0;
+  // The log is absent until the first write and after the last connection closes.
+  for (const path of [row.file, `${row.file}-wal`]) {
+    try {
+      bytes += statSync(path).size;
+    } catch {}
+  }
+  return bytes;
+}
+
+/**
+ * Hand the pages a prune freed back to the filesystem (#419). SQLite keeps
+ * them on its free list, so `squad.db` stays as large as before until VACUUM
+ * rewrites it; in WAL mode the rewrite waits in `-wal` for a checkpoint that
+ * also truncates the file, as after `squad node compact` (src/nodes.ts). Runs
+ * after the deletions committed, outside any transaction. Returns null, or
+ * why the space is still allocated: another connection held the room. That is
+ * a note for the report, never a failed prune.
+ */
+function vacuumRoom(db: DatabaseSync): string | null {
+  const remedy = "; 'squad node compact' on a quiet room returns the space";
+  try {
+    db.exec("VACUUM");
+  } catch (err) {
+    return (
+      `VACUUM failed (${err instanceof Error ? err.message : String(err)}): the freed pages ` +
+      `stay in squad.db and are reused by new rows${remedy}`
+    );
+  }
+  let held: string;
+  try {
+    // busy: the log could not be reset. The next checkpoint returns the space.
+    if (!(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number }).busy) return null;
+    held = "another connection kept";
+  } catch (err) {
+    held = `an error (${err instanceof Error ? err.message : String(err)}) kept`;
+  }
+  return `${held} the write-ahead log in place: squad.db keeps its old size until the next checkpoint${remedy}`;
+}
 
 /**
  * `squad prune` (#404): delete what has aged out of live collaboration.
@@ -170,11 +238,19 @@ const count = (db: DatabaseSync, sql: string, ...args: Array<string | number>): 
  * are AUTOINCREMENT, so a deleted id is never reused and every cursor stays
  * valid as is. One transaction; a dry run computes the same counts and rolls
  * back nothing because it writes nothing.
+ *
+ * Deleted rows only move their pages to SQLite's free list, so once that
+ * transaction has committed, a prune that deleted something returns the
+ * space with a VACUUM ({@link vacuumRoom}) and reports the room's size on
+ * disk before and after (#419). A dry run, or a prune with nothing to
+ * delete, leaves the file alone.
  */
 export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
   const nowMs = opts.nowMs ?? Date.now();
   const cutoff = new Date(nowMs - opts.olderThanMs).toISOString();
   const dryRun = opts.dryRun === true;
+  const bytesBefore = roomBytes(db);
+  let report: PruneReport;
   db.exec("SAVEPOINT squad_prune");
   try {
     // A relay target's high-water mark: messages above the lowest one have
@@ -231,7 +307,7 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
     }
 
     const totalMessages = count(db, "SELECT COUNT(*) AS n FROM messages");
-    const report: PruneReport = {
+    report = {
       dry_run: dryRun,
       older_than: formatDuration(opts.olderThanMs),
       cutoff,
@@ -258,13 +334,38 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
             "SELECT COUNT(*) AS n FROM message_routes WHERE direction = 'inbound' AND answered_ts IS NULL",
           ) - (dryRun ? crossRoom : 0),
       },
+      bytes_before: bytesBefore,
+      bytes_after: bytesBefore,
+      bytes_freed: 0,
+      vacuum_deferred: null,
     };
     db.exec("RELEASE squad_prune");
-    return report;
   } catch (err) {
     db.exec("ROLLBACK TO squad_prune; RELEASE squad_prune");
     throw err;
   }
+  // The deletions are committed. Reclaiming their pages cannot fail the prune.
+  if (!dryRun && deletedRows(report) > 0) report.vacuum_deferred = vacuumRoom(db);
+  report.bytes_after = roomBytes(db);
+  report.bytes_freed = report.bytes_before - report.bytes_after;
+  return report;
+}
+
+/** A byte count for people: "96 B", "450 KB", "6.2 MB". */
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  return bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${Math.round(bytes)} B`;
+}
+
+/** The report's last line: what the prune did to the room's size on disk (#419). */
+function diskLine(r: PruneReport): string {
+  const files = "(squad.db + -wal)";
+  if (r.vacuum_deferred !== null)
+    return `disk: ${formatBytes(r.bytes_before)} before, ${formatBytes(r.bytes_after)} after ${files}; vacuum deferred: ${r.vacuum_deferred}`;
+  if (r.dry_run) return `disk: ${formatBytes(r.bytes_before)} ${files}, unchanged (dry run)`;
+  if (deletedRows(r) === 0)
+    return `disk: ${formatBytes(r.bytes_before)} ${files}, unchanged (nothing deleted)`;
+  return `disk: ${formatBytes(r.bytes_before)} before, ${formatBytes(r.bytes_after)} after ${files}: ${formatBytes(r.bytes_freed)} freed`;
 }
 
 /** The human-readable `squad prune` report. */
@@ -286,6 +387,7 @@ export function formatPruneReport(r: PruneReport): string {
     `  open reviews:         ${r.kept.open_reviews}`,
     `  cross-room requests:  ${r.kept.cross_room_requests}`,
     "  Science Cards, nodes, integration state, members and read cursors are never pruned.",
+    diskLine(r),
   ];
   return lines.join("\n") + "\n";
 }
