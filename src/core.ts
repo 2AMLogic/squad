@@ -5,7 +5,12 @@ import {
   validateOutlinePath,
   type OutlinePublishOptions,
 } from "./outline.js";
-import { buildRoomDoctorReport, commitExistsLocally, type RoomReviewRow } from "./room-doctor.js";
+import {
+  buildRoomDoctorReport,
+  commitExistsLocally,
+  inspectRoomStorage,
+  type RoomReviewRow,
+} from "./room-doctor.js";
 import * as nodes from "./nodes.js";
 import { recordNodeRevision, bindNodes, type NodeMetadata } from "./nodes.js";
 import { executeIntegration, type BankOptions } from "./integration-executor.js";
@@ -811,9 +816,14 @@ export class Squad {
    * no reminders sent, no presence touched -- and unlike `send`/`read`, it
    * never renews a session. One SAVEPOINT gives every section of the report
    * a single consistent observed revision/state.
+   *
+   * The storage footprint (#420) is read in the same savepoint, through
+   * strictly read-only SELECT/PRAGMA statements plus a `stat` of the db and
+   * WAL files: no cursor, session or schema is touched.
    */
   roomDoctor(options: { message_limit?: number } = {}) {
     return this.nodeTransaction(() => {
+      const nowMs = Date.now();
       const status = this.stewardStatus();
       const reviewRequests = this.db
         .prepare(
@@ -830,11 +840,13 @@ export class Squad {
         status,
         reviewRequests,
         messages,
+        now: nowMs,
+        storage: inspectRoomStorage(this.db, { now: nowMs }),
         checkCommitExists: status.configuration.config
           ? (repository, commit) => commitExistsLocally(repository, commit)
           : undefined,
-        crossRoomRequests: this.crossRoomRequests(Date.now(), { includeExpired: true }),
-        pendingDeliveries: this.pendingDeliveries(),
+        crossRoomRequests: this.crossRoomRequests(nowMs, { includeExpired: true }),
+        pendingDeliveries: this.pendingDeliveries(nowMs),
       });
     });
   }

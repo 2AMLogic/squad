@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.19.60
+## 0.19.61
 
 - New `squad read --around <id> [--context <k>] [--json]` and MCP `squad_read_context(id, context)`
   (#418) read stored room history around one message: that message plus up to `k` stored messages
@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skip ids `squad prune` removed. Unlike plain `squad read`, the `--around` form opens and renews no
   presence lease and never moves a read cursor; the MCP tool does not renew the caller's lease. The
   CLI text form prints each message with its id and `>` marking the requested one.
+
+## 0.19.60
+
+- `squad doctor --room` (`squad_room_doctor`) now includes a read-only storage breakdown (#420):
+  `squad.db` and `-wal` sizes, top table byte shares via SQLite `dbstat` (falling back to
+  payload-length sums when `dbstat` is unavailable), uncompacted pre-`0.19.50` `node_revisions`
+  detection, and an estimate of prunable message payload, recommending `squad node compact` and/or
+  `squad prune` with concrete byte numbers.
 
 ## 0.19.59
 
