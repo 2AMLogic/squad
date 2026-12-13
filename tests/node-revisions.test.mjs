@@ -539,6 +539,12 @@ test("a revision whose embedded lists no longer match its rows is kept as writte
   assert.equal(report.retained, 1);
   assert.deepEqual(formats(db, card.id), { legacy: 1, compact: 2 });
   assert.deepEqual(history(db, card.id), expected, "the retained revision still reads its original content");
+
+  const doctor = squad.roomDoctor();
+  assert.equal(doctor.storage.uncompacted_revisions.count, 1);
+  const finding = doctor.findings.find((f) => f.next_step.includes("squad node compact"));
+  assert.match(finding.next_step, /candidate/i);
+  assert.match(finding.next_step, /preserves snapshots it cannot reconstruct/i);
 });
 
 test("squad node compact reports the reclaimed history and squad node revision reads one revision", (t) => {

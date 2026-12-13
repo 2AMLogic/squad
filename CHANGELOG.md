@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.19.60
+## 0.19.61
 
 - `squad prune` returns the disk space its deletions free (#419). SQLite keeps the pages of deleted rows for
   reuse, so pruning left `.squad/squad.db` as large as before; a prune that deleted something now follows them
@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bytes_after` and `bytes_freed` for `squad.db` + `-wal`. When another connection keeps the room busy the prune
   still succeeds and reports `vacuum_deferred`; `squad node compact` on a quiet room returns the space. A dry
   run, or a prune with nothing to delete, does not vacuum.
+
+## 0.19.60
+
+- `squad doctor --room` (`squad_room_doctor`) now includes a read-only storage breakdown (#420):
+  `squad.db` and `-wal` sizes, top table byte shares via SQLite `dbstat` (falling back to
+  payload-length sums when `dbstat` is unavailable), uncompacted pre-`0.19.50` `node_revisions`
+  detection, and an estimate of prunable message payload, recommending `squad node compact` and/or
+  `squad prune` with concrete byte numbers.
 
 ## 0.19.59
 
