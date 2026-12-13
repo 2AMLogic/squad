@@ -36,6 +36,16 @@ import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
 import { formatPruneReport, parseDuration, retentionMs } from "./retention.js";
+import {
+  DEFAULT_SEARCH_LIMIT,
+  MAX_SEARCH_LIMIT,
+  SEARCH_KINDS,
+  SEARCH_USAGE,
+  formatSearchResult,
+  searchRoom,
+  toFtsQuery,
+  type SearchKind,
+} from "./search.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import {
   relayConfigFromEnv,
@@ -218,6 +228,65 @@ function isReadAroundArgs(args: string[]): boolean {
   );
 }
 
+export interface ParsedSearchArgs {
+  query: string;
+  /** What `--kind` asked for, in canonical order; null is every kind. */
+  kinds: SearchKind[] | null;
+  sender: string | null;
+  limit: number;
+  json: boolean;
+}
+
+/** `squad search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json]` (#417). */
+export function parseSearchArgs(args: string[]): ParsedSearchArgs {
+  const words: string[] = [];
+  let kinds: SearchKind[] | null = null;
+  let sender: string | null = null;
+  let limit: number | null = null;
+  let json = false;
+  // A flag's value is the word after it, and never another flag: `--sender
+  // --json` is a missing value, not a sender called "--json".
+  const value = (flag: string, i: number): string => {
+    const v = args[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new Error(SEARCH_USAGE);
+    return v;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--json") json = true;
+    else if (a === "--kind" || a.startsWith("--kind=")) {
+      if (kinds !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--kind" ? value(a, i++) : a.slice("--kind=".length);
+      const wanted = new Set<string>();
+      for (const part of raw.split(",")) {
+        const kind = part.trim();
+        if (!(SEARCH_KINDS as readonly string[]).includes(kind))
+          throw new Error(
+            `squad search: unknown kind '${kind}' (choose from ${SEARCH_KINDS.join(", ")})\n${SEARCH_USAGE}`,
+          );
+        wanted.add(kind);
+      }
+      kinds = SEARCH_KINDS.filter((k) => wanted.has(k));
+    } else if (a === "--sender" || a.startsWith("--sender=")) {
+      if (sender !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--sender" ? value(a, i++) : a.slice("--sender=".length);
+      if (!raw.trim()) throw new Error(SEARCH_USAGE);
+      sender = raw.trim();
+    } else if (a === "--limit" || a.startsWith("--limit=")) {
+      if (limit !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--limit" ? value(a, i++) : a.slice("--limit=".length);
+      if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > MAX_SEARCH_LIMIT)
+        throw new Error(SEARCH_USAGE);
+      limit = Number(raw);
+    } else if (a.startsWith("--")) throw new Error(SEARCH_USAGE);
+    else words.push(a);
+  }
+  const query = words.join(" ");
+  // Refused here, before the room is opened: there is nothing to search for.
+  toFtsQuery(query);
+  return { query, kinds, sender, limit: limit ?? DEFAULT_SEARCH_LIMIT, json };
+}
+
 /** claim/release take exactly one path token; flags and stray words are usage errors. */
 function singlePathArg(args: string[], usage: string): string {
   if (args.length !== 1) throw new Error(usage);
@@ -258,6 +327,7 @@ const COMMAND_USAGE: Record<string, string> = {
     "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease)",
   release: "usage: squad release <path> (exactly one path argument; quote paths containing spaces)",
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
+  search: SEARCH_USAGE,
   send:
     "usage: squad send [--room <repo-path>] <text...> | squad send --reply <message-id> <text...> | " +
     "squad send --retry <delivery-id>",
@@ -298,6 +368,16 @@ Human CLI usage:
                                its id and '>' marking the target. Also reads history
                                older than the retention window; touches no cursor and
                                no presence lease
+  squad search <query> [--kind chat,system,card] [--sender <persona>]
+                                [--limit N] [--json]
+                                Search everything the room still stores,
+                                including history that has aged past the
+                                retention window: messages and Science
+                                Cards, best match first, as id, time,
+                                sender, kind and a matching snippet. Every
+                                word must appear; word* matches a prefix
+                                and "..." a phrase. Reads only: no cursor
+                                or presence is touched
   squad tail                  Follow the room live (Ctrl-C to stop)
   squad join --as <label> [--json]
                                Shell-only agents: mint a unique persona, open
@@ -1301,6 +1381,21 @@ export async function runCli(argv: string[]): Promise<void> {
       const slice = new Squad(db, "human").readContext(opts.id, opts.context);
       if (opts.json) console.log(JSON.stringify(slice, null, 2));
       else process.stdout.write(formatReadContext(slice));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "search") {
+    // A read, handled before the shared `Squad` below (#417): searching
+    // neither opens presence nor moves a read cursor. The arguments are
+    // parsed first, so a usage error does not open the room.
+    const opts = parseSearchArgs(rest);
+    const db = openDb();
+    try {
+      const result = searchRoom(db, opts.query, opts);
+      process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatSearchResult(result));
     } finally {
       db.close();
     }
