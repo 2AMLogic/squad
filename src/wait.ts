@@ -16,6 +16,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { envMinutes } from "./db.js";
+import { messageProse } from "./handoff.js";
 import type { Backlog } from "./retention.js";
 import {
   type ClaimView,
@@ -159,7 +160,7 @@ export function wakeReasons(o: WakeObservation): WakeReason[] {
   for (const m of o.unread) {
     if (m.route?.direction === "inbound") reasons.add("cross-room");
     if (isMention(m, o.persona)) reasons.add("mention");
-    if (m.kind === "chat") reasons.add("chat");
+    if (m.kind === "chat" || m.kind === "handoff") reasons.add("chat");
   }
   if (o.reviewMax > o.reviewSeen) reasons.add("review");
   if (o.storedBoard !== null && boardNews(o.storedBoard, o.board, o.persona)) reasons.add("goals");
@@ -168,10 +169,9 @@ export function wakeReasons(o: WakeObservation): WakeReason[] {
 }
 
 function isMention(m: Message, persona: string): boolean {
-  return (
-    m.kind === "chat" &&
-    (mentionsPersona(m.body, persona) || mentionsPersona(m.body, REPO_BROADCAST, { exact: true }))
-  );
+  if (m.kind !== "chat" && m.kind !== "handoff") return false;
+  const prose = messageProse(m);
+  return mentionsPersona(prose, persona) || mentionsPersona(prose, REPO_BROADCAST, { exact: true });
 }
 
 export interface GoalHolder {

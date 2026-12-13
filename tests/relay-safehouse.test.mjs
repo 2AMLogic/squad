@@ -492,15 +492,17 @@ test("relayOnce ships new messages over one connection, hello first, and advance
   assert.equal(cursorRow(db, config.target).last_message_id, 3);
 });
 
-test("real room traffic relays through Squad.send, goal transitions included", async (t) => {
+test("real room traffic relays through Squad.send: chat, goal transitions and handoffs", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
   const squad = new Squad(db, "claude");
   squad.send("hello from the room");
   squad.goalAdd("land the safehouse relay");
-  const result = await relayOnce(db, configFor(daemon));
+  squad.send("tests are in tests/relay-safehouse.test.mjs", "handoff", { title: "Relay to safehouse" });
+  const config = configFor(daemon);
+  const result = await relayOnce(db, config);
   assert.equal(result.status, "ok");
-  assert.ok(result.shipped >= 2);
+  assert.equal(result.shipped, 3);
   const sends = daemon.sends();
   assert.ok(
     sends.some((r) => r.type === "chat" && r.body.startsWith("claude: hello from the room\n\n")),
@@ -511,6 +513,14 @@ test("real room traffic relays through Squad.send, goal transitions included", a
       (r) => r.type === "digest" && r.body.startsWith("claude: claude added goal #1: land the safehouse relay\n\n"),
     ),
     "the goal transition is relayed as a digest",
+  );
+  const handoff = sends.find((r) => r.type === "handoff");
+  assert.ok(handoff, "a handoff is relayed as a handoff");
+  assert.equal(
+    handoff.body,
+    "claude: Title: Relay to safehouse\n\ntests are in tests/relay-safehouse.test.mjs\n\n" +
+      `[squad.message_id=${config.squadRoom}/3]`,
+    "with its title header intact, the sender up front and the idempotency key last",
   );
 });
 

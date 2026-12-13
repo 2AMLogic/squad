@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.19.63
+## 0.19.64
 
 - The relay can now target a local [safehouse](https://github.com/rjwalters/safehouse) daemon (#428). With
   `SQUAD_RELAY_SAFEHOUSE_SOCKET` and `SQUAD_RELAY_SAFEHOUSE_ROOM` set (or `socket` and `room` in
@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its own cursor, and `squad relay status` lists them. A half-configured or malformed safehouse target
   is an error, not a silent no-op. Nothing reaches `squad.db` or `.mcp.json` beyond the target's cursor key
   and last error, and rooms without one are unchanged.
+
+## 0.19.63
+
+- Prune-exempt handoff digests (`kind: "handoff"`, #426): `Squad.send()`, `squad send --handoff [--title <text>] [--artifact <path>]... <text...>`, and MCP `squad_send` with `kind: "handoff"` (optional `title` and `artifacts`) record durable turn/workstream handoff summaries in `messages` without changing `SCHEMA_VERSION`.
+- `squad prune` keeps aged `kind = 'handoff'` rows by default and reports kept handoff counts (`kept.handoffs` in `PruneReport`, and in `squad doctor --room`'s prunable-message estimate); pass `--include-handoffs` to prune aged handoffs as well. The Phase 1 FTS5 search index stays consistent across prunes with and without `--include-handoffs`, and `squad search` / `squad_search` now accept `handoff` under `--kind` / `kind`.
+- `squad_join` (with optional `handoff_limit`, default `5`) and `squad join --as` now return the latest handoffs in chronological order even when older than `SQUAD_RETENTION_DAYS`.
 
 ## 0.19.62
 
