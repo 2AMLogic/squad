@@ -491,7 +491,7 @@ const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** A mock safehoused on a Unix socket (same protocol as relay-safehouse.test.mjs's). */
 async function mockSafehoused(t) {
-  const dir = mkdtempSync(join(tmpdir(), "squad-relay-cli-safehouse-"));
+  const dir = mkdtempSync(join(tmpdir(), "squad-cli-sh-"));
   const socketPath = join(dir, "safehoused.sock");
   const state = { send: "ack", error: "sending to room: M_UNKNOWN" };
   const requests = [];
@@ -541,7 +541,7 @@ async function mockSafehoused(t) {
 
 /** A socket path nothing listens on: the directory exists, the socket file does not. */
 function missingSafehouseSocket(t) {
-  const dir = mkdtempSync(join(tmpdir(), "squad-relay-cli-safehouse-missing-"));
+  const dir = mkdtempSync(join(tmpdir(), "squad-cli-sh-missing-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return join(dir, "safehoused.sock");
 }

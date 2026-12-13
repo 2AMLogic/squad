@@ -35,7 +35,7 @@ const ROOM = "#fleet:example.org";
 
 /** A mock safehoused: the envelope-v1 line protocol on a real AF_UNIX socket. */
 async function mockSafehoused(t, opts = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "squad-safehouse-"));
+  const dir = mkdtempSync(join(tmpdir(), "squad-sh-"));
   const socketPath = join(dir, "safehoused.sock");
   const state = {
     /** The allowlist `hello` is checked against. */
@@ -145,7 +145,7 @@ async function mockSafehoused(t, opts = {}) {
 
 /** A socket path nothing will ever listen on: the directory exists, the socket file does not. */
 function missingSocket(t) {
-  const dir = mkdtempSync(join(tmpdir(), "squad-safehouse-missing-"));
+  const dir = mkdtempSync(join(tmpdir(), "squad-sh-missing-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return join(dir, "safehoused.sock");
 }
@@ -785,7 +785,7 @@ test("an aborted pass leaves the in-flight message unacknowledged and records no
 test("two concurrent passes do not both ship the same batch", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
-  const config = configFor(daemon, {}, { timeoutMs: 300 });
+  const config = configFor(daemon, {}, { timeoutMs: 1_000 });
   seed(db, [{ body: "one" }, { body: "two" }]);
 
   // Hold the first send open so the first pass is still in flight (lease
