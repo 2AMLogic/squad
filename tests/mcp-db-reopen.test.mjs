@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import fs, { cpSync, existsSync, mkdtempSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -53,8 +53,8 @@ function runCli(room, args, extra = {}) {
   return result.stdout;
 }
 
-function readChatMessages(dbFile) {
-  const db = new DatabaseSync(dbFile);
+function readChatMessages(dbFile, readOnly = false) {
+  const db = new DatabaseSync(dbFile, { readOnly });
   try {
     return db
       .prepare("SELECT sender, body FROM messages WHERE kind = 'chat' ORDER BY id ASC")
@@ -462,16 +462,22 @@ for (const staleAction of ["reconnect", "shutdown"]) {
   });
 }
 
-for (const firstOpener of ["MCP", "CLI"]) {
-  test(`${firstOpener} preserves a populated replacement when only squad.db is renamed`, async () => {
+for (const [firstOpener, symlinked] of [["MCP", false], ["CLI", false], ["MCP", true], ["CLI", true]]) {
+  test(`${firstOpener} preserves a populated replacement when only ${symlinked ? "the symlink target" : "squad.db"} is renamed`, async () => {
     const base = mkdtempSync(join(tmpdir(), "squad-mcp-populated-replacement-"));
     const room = join(base, ".squad");
     const backup = join(base, "backup");
-    const dbFile = join(room, "squad.db");
+    const targetRoom = symlinked ? join(base, "target") : room;
+    const dbFile = join(targetRoom, "squad.db");
     const backupFile = join(backup, "squad.db");
     let a;
     let b;
     try {
+      if (symlinked) {
+        mkdirSync(room);
+        mkdirSync(targetRoom);
+        symlinkSync(dbFile, join(room, "squad.db"));
+      }
       a = await connectMcp(room, { SQUAD_PERSONA: "mcp-a" });
       b = await connectMcp(room, { SQUAD_PERSONA: "mcp-b" });
       await callTool(a.client, "squad_send", { body: "old-a" });
@@ -486,7 +492,7 @@ for (const firstOpener of ["MCP", "CLI"]) {
 
       const expected = [{ sender: "backup", body: "from-backup" }];
       if (firstOpener === "CLI") {
-        runCli(room, ["send", "after-cli"], { SQUAD_PERSONA: "cli" });
+        runCli(targetRoom, ["send", "after-cli"], { SQUAD_PERSONA: "cli" });
         expected.push({ sender: "cli", body: "after-cli" });
       }
       await callTool(b.client, "squad_send", { body: "after-b" });
@@ -505,6 +511,39 @@ for (const firstOpener of ["MCP", "CLI"]) {
     }
   });
 }
+
+test("restoring a database and its WAL into an existing room preserves committed frames", () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-mcp-restored-wal-"));
+  const room = join(base, ".squad");
+  const backup = join(base, "backup");
+  const dbFile = join(room, "squad.db");
+  const backupFile = join(backup, "squad.db");
+  const stagedFile = join(base, "snapshot.db");
+  const files = ["", "-wal", "-shm"];
+  try {
+    runCli(room, ["send", "original"], { SQUAD_PERSONA: "old" });
+    runCli(backup, ["send", "checkpointed"], { SQUAD_PERSONA: "backup" });
+    const writer = new DatabaseSync(backupFile);
+    try {
+      writer.exec("PRAGMA wal_autocheckpoint = 0");
+      writer.prepare("UPDATE messages SET body = ? WHERE kind = 'chat'").run("committed-in-wal");
+      for (const suffix of files) cpSync(`${backupFile}${suffix}`, `${stagedFile}${suffix}`);
+    } finally {
+      writer.close();
+    }
+    for (const suffix of files) renameSync(`${stagedFile}${suffix}`, `${dbFile}${suffix}`);
+
+    assert.ok(statSync(`${dbFile}-wal`).size > 0);
+    assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
+    runCli(room, ["send", "after-restore"], { SQUAD_PERSONA: "cli" });
+    assert.deepEqual(readChatMessages(dbFile), [
+      { sender: "backup", body: "committed-in-wal" },
+      { sender: "cli", body: "after-restore" },
+    ]);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test("opening older and copied rooms preserves committed messages in their own WAL", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-existing-wal-"));

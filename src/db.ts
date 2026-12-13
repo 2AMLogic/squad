@@ -576,8 +576,14 @@ function sameFile(a: { dev: bigint; ino: bigint }, b: BigIntStats | null): boole
   return b !== null && a.dev === b.dev && a.ino === b.ino;
 }
 
-function walPaths(path: string): string[] {
+function walPaths(path: string): readonly [string, string] {
   return [`${path}-wal`, `${path}-shm`];
+}
+
+function sidecarIdentity(file: BigIntStats | null): string | null {
+  // Include the creation time so a newly restored file can reuse an inode
+  // that previously belonged to a removed sidecar.
+  return file === null ? null : `${file.dev}:${file.ino}:${file.birthtimeNs}`;
 }
 
 export function openDbHandle(): DbHandle {
@@ -588,15 +594,8 @@ export function openDbHandle(): DbHandle {
     const descriptor = openSync(path, "a+");
     try {
       const file = fstatSync(descriptor, { bigint: true });
-      const db = openRoomDatabase(path, file);
-      try {
-        const sidecars = walPaths(path).map((path) => ({ path, file: databaseFileStat(path) }));
-        assertRoomFile(path, file);
-        return { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
-      } catch (error) {
-        closeConnection(db);
-        throw error;
-      }
+      const { db, sidecars } = openRoomDatabase(path, file);
+      return { db, descriptor, dev: file.dev, ino: file.ino, sidecars };
     } catch (error) {
       closeSync(descriptor);
       throw error;
@@ -996,7 +995,7 @@ export function openDb(): DatabaseSync {
       file = databaseFileStat(path);
     }
     if (file === null) throw new RoomChangedDuringOpen("squad.db disappeared before opening");
-    return openRoomDatabase(path, file);
+    return openRoomDatabase(path, file).db;
   });
 }
 
@@ -1023,8 +1022,19 @@ function openRoomDatabase(
   path: string,
   file: BigIntStats,
   initialize = migrateDb,
-): DatabaseSync {
-  const statePath = `${path}-state`;
+): Pick<DbHandle, "db" | "sidecars"> {
+  // SQLite uses the resolved filename for its sidecars. Use the same paths
+  // for the snapshot, cleanup and lock, including when CLI uses the target
+  // directly and MCP reaches it through a symlink.
+  const resolvedPath = realpathSync(path);
+  const statePath = `${resolvedPath}-state`;
+  const sidecarPaths = walPaths(resolvedPath);
+  const assertCurrent = () => {
+    if (resolvedPath !== path) assertRoomFile(resolvedPath, file);
+    return assertRoomFile(path, file);
+  };
+  assertCurrent();
+
   let state: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
   try {
@@ -1038,48 +1048,59 @@ function openRoomDatabase(
       CREATE TABLE IF NOT EXISTS room_file (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         state_inode TEXT NOT NULL,
-        db_inode TEXT NOT NULL
+        db_inode TEXT NOT NULL,
+        wal_file TEXT,
+        shm_file TEXT
       );
     `);
-    recordRoomFile(state, stateFile, path, file);
-    assertRoomFile(path, file);
-    db = new DatabaseSync(path);
-    assertRoomFile(path, file);
-    initialize(db);
-    assertRoomFile(path, file);
-    return db;
-  } catch (error) {
-    if (db !== undefined) closeConnection(db);
-    assertRoomFile(path, file);
-    throw error;
-  } finally {
-    state?.close();
-  }
-}
-
-function recordRoomFile(state: DatabaseSync, stateFile: BigIntStats, path: string, file: BigIntStats): void {
-  const current = assertRoomFile(path, file);
-  const stateInode = `${stateFile.dev}:${stateFile.ino}`;
-  const dbInode = `${file.dev}:${file.ino}`;
-  const recorded = state.prepare("SELECT state_inode, db_inode FROM room_file WHERE id = 1").get();
-  // A room copied to new inodes may have its own valid WAL. Use the previous
-  // ownership only when the state file is still the one that recorded it.
-  const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
-  if (replaced || current.size === 0n) {
-    for (const sidecar of walPaths(path)) {
-      assertRoomFile(path, file);
+    const columns = state.prepare("PRAGMA table_info(room_file)").all();
+    for (const column of ["wal_file", "shm_file"]) {
+      if (!columns.some(({ name }) => name === column)) {
+        state.exec(`ALTER TABLE room_file ADD COLUMN ${column} TEXT`);
+      }
+    }
+    const stateInode = `${stateFile.dev}:${stateFile.ino}`;
+    const dbInode = `${file.dev}:${file.ino}`;
+    const recorded = state.prepare("SELECT state_inode, db_inode, wal_file, shm_file FROM room_file WHERE id = 1").get();
+    // A copied state file has no authority over this room's WAL. When
+    // replacing a database, discard only sidecars recorded for the old file.
+    const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
+    const previousSidecars = [recorded?.wal_file, recorded?.shm_file];
+    for (const [index, sidecar] of sidecarPaths.entries()) {
+      const current = assertCurrent();
+      const existing = sidecarIdentity(databaseFileStat(sidecar));
+      if (current.size !== 0n && !(replaced && existing !== null && existing === previousSidecars[index])) {
+        continue;
+      }
       try {
         unlinkSync(sidecar);
       } catch (error) {
         if (!missingPath(error)) throw error;
       }
     }
-  }
-  if (recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode) {
-    state.prepare("INSERT OR REPLACE INTO room_file VALUES (1, ?, ?)").run(stateInode, dbInode);
-    // Commit before opening the room. If this process dies during migration,
-    // the next opener must recognize the replacement's own WAL.
-    state.exec("COMMIT; BEGIN EXCLUSIVE");
+    assertCurrent();
+    db = new DatabaseSync(resolvedPath);
+    assertCurrent();
+    initialize(db);
+    const sidecars = sidecarPaths.map((path) => ({ path, file: databaseFileStat(path) }));
+    assertCurrent();
+    const [wal, shm] = sidecars.map(({ file }) => sidecarIdentity(file));
+    if (
+      recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode ||
+      recorded.wal_file !== wal || recorded.shm_file !== shm
+    ) {
+      state.prepare(
+        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, wal_file, shm_file) VALUES (1, ?, ?, ?, ?)",
+      ).run(stateInode, dbInode, wal, shm);
+    }
+    state.exec("COMMIT");
+    return { db, sidecars };
+  } catch (error) {
+    if (db !== undefined) closeConnection(db);
+    assertCurrent();
+    throw error;
+  } finally {
+    state?.close();
   }
 }
 
@@ -1158,7 +1179,7 @@ export function openExistingRoom(dir: string): DatabaseSync {
             "upgrade squad before routing into it",
         );
       migrateDb(db);
-    });
+    }).db;
   } catch (err) {
     if (err instanceof Error && /schema v\d+, newer/.test(err.message)) throw err;
     throw new Error(
