@@ -41,7 +41,7 @@ function freshRoom() {
 /** Presence leases and read cursors: everything a neighbor-context read must leave alone. */
 function presenceState(db) {
   return Object.fromEntries(
-    ["members", "sessions", "cursors", "session_cursors"].map((table) => [
+    ["members", "sessions", "cursors", "session_cursors", "agent_identities"].map((table) => [
       table,
       db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
     ]),
@@ -153,12 +153,19 @@ test("neighbors are the nearest stored messages, across ids that prune removed",
 
 test("the retention window does not hide the neighbors", () => {
   const { db, alice, ids } = seed();
-  db.prepare("UPDATE messages SET ts = ?").run(new Date(Date.now() - 10 * DAY).toISOString());
-  assert.deepEqual(alice.join().recent, [], "join history leaves out what aged out");
-  assert.deepEqual(
-    alice.readContext(ids[4], 2).messages.map((m) => m.body),
-    ["m2", "m3", "m4", "m5", "m6"],
-  );
+  const saved = process.env.SQUAD_RETENTION_DAYS;
+  process.env.SQUAD_RETENTION_DAYS = "7"; // known window; 0 would disable retention
+  try {
+    db.prepare("UPDATE messages SET ts = ?").run(new Date(Date.now() - 10 * DAY).toISOString());
+    assert.deepEqual(alice.join().recent, [], "join history leaves out what aged out");
+    assert.deepEqual(
+      alice.readContext(ids[4], 2).messages.map((m) => m.body),
+      ["m2", "m3", "m4", "m5", "m6"],
+    );
+  } finally {
+    if (saved === undefined) delete process.env.SQUAD_RETENTION_DAYS;
+    else process.env.SQUAD_RETENTION_DAYS = saved;
+  }
 });
 
 test("routed messages keep their route metadata, as in a plain read", () => {
@@ -352,9 +359,13 @@ test("squad read --around opens no lease and moves no cursor", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(presenceStateOf(dir), before, JSON.stringify(identity));
   }
-  const missing = squad(["read", "--around", "999999"], { SQUAD_DIR: dir });
+  // A fresh, unpinned session token: no automatic persona is reserved for it,
+  // whether the read succeeds or is refused.
+  const fresh = { SQUAD_DIR: dir, SQUAD_SESSION_ID: "0f0e0d0c-0401-4401-8401-000000000002" };
+  const missing = squad(["read", "--around", "999999"], fresh);
   assert.equal(missing.status, 1);
   assert.deepEqual(presenceStateOf(dir), before, "a refused read writes nothing either");
+  assert.equal(presenceStateOf(dir).agent_identities.length, 0, "no persona reserved");
 });
 
 // --- MCP -------------------------------------------------------------------

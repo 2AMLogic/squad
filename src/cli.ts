@@ -1290,6 +1290,18 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === "read" && isReadAroundArgs(rest)) {
+    // A neighbor-context read needs only the room and a message id. Handle it
+    // before the shared `Squad` below, whose automatic identity would reserve
+    // a persona name in `agent_identities` for a caller that only looked (#418).
+    warnReplyGap();
+    const opts = parseReadAroundArgs(rest);
+    const slice = new Squad(openDb(), "human").readContext(opts.id, opts.context);
+    if (opts.json) console.log(JSON.stringify(slice, null, 2));
+    else process.stdout.write(formatReadContext(slice));
+    return;
+  }
+
   const dbExisted = existsSync(dbPath());
   const db = openDb();
   const resolved = resolveCliIdentity(dbExisted ? db : null);
@@ -1556,13 +1568,6 @@ export async function runCli(argv: string[]): Promise<void> {
     }
     case "read": {
       warnReplyGap();
-      if (isReadAroundArgs(rest)) {
-        const opts = parseReadAroundArgs(rest);
-        const slice = squad.readContext(opts.id, opts.context);
-        if (opts.json) console.log(JSON.stringify(slice, null, 2));
-        else process.stdout.write(formatReadContext(slice));
-        break;
-      }
       if (rest.includes("--unread")) {
         for (const m of squad.check()) console.log(fmt(m));
         break;
