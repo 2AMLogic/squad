@@ -1143,9 +1143,9 @@ same path as an optional `room` argument. `squad query` is CLI-only, so its
   worktree is its primary clone's room). An MCP server is always an agent and
   always needs the policy. A CLI call is held to it whenever it carries an
   agent identity (`SQUAD_PERSONA`, `SQUAD_SESSION_ID`) or an agent-harness
-  marker such as `CLAUDECODE` — the same evidence that refuses posting as
-  `human` from a harness. A CLI call with none of those is the operator at a
-  terminal, who could read the file directly anyway, and needs no policy.
+  marker such as `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, or `CLAUDECODE`.
+  Operators running the CLI directly without any of these markers can read
+  the room without an allowlist entry.
 - **Parsing.** Like `send --room`, the flag is recognized only as the first
   argument after the command, so it is never mistaken for query text. On `read`
   it applies to the `--around` form only and on `node` to `show` only: every

@@ -1295,13 +1295,14 @@ const AGENT_HARNESS_MARKERS = [
 /**
  * True when an agent, rather than the operator at a terminal, is driving this
  * CLI call: it carries an identity (`SQUAD_PERSONA`, `SQUAD_SESSION_ID`) or a
- * harness marker -- the same evidence guardImplicitHuman() refuses to post as
- * 'human' under. Decides who a cross-room read's policy applies to (#437).
+ * harness marker. Decides who a cross-room read's policy applies to (#437).
  */
 function agentDrivingCli(): boolean {
   return Boolean(
     process.env.SQUAD_PERSONA ||
       process.env.SQUAD_SESSION_ID ||
+      process.env.CODEX_THREAD_ID ||
+      process.env.CODEX_SESSION_ID ||
       AGENT_HARNESS_MARKERS.some((k) => process.env[k]),
   );
 }

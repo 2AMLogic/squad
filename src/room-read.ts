@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
-import { canonicalRoomDir, findRepoRoot, openRoomReadOnly } from "./db.js";
+import { canonicalRoomDir, openRoomReadOnly, roomDirForPath } from "./db.js";
 import { assertContextReadAllowed, roomLabel } from "./routing.js";
 
 /**
@@ -55,8 +55,8 @@ export interface ContextRoomOptions {
 /**
  * The room a `--room` / `room` path names: a repo checkout, any directory in
  * it, a linked worktree (its primary clone's room), or the `.squad` dir
- * itself -- the same resolution as `squad send --room`. Throws, creating
- * nothing, when the path names no existing room: a read must never mint one.
+ * itself. Directory symlinks resolve to their targets. A path with no
+ * existing room raises an error before anything is created.
  */
 export function resolveRoomPath(path: string, opts: Pick<ContextRoomOptions, "flag" | "usage"> = {}): string {
   const flag = opts.flag ?? "--room";
@@ -70,9 +70,8 @@ export function resolveRoomPath(path: string, opts: Pick<ContextRoomOptions, "fl
     // Not there at all: reported by the check below.
   }
   if (!isDir) throw new Error(`${flag} path is not a directory: ${abs}${usage}`);
-  const root = findRepoRoot(abs);
-  if (!root) throw new Error(`${flag} path is not inside a repo: ${abs}${usage}`);
-  const dir = canonicalRoomDir(join(root, ".squad"));
+  const dir = roomDirForPath(abs);
+  if (!dir) throw new Error(`${flag} path is not inside a repo: ${abs}${usage}`);
   if (!existsSync(join(dir, "squad.db")))
     throw new Error(`no squad room at ${dir}; a cross-room read never creates one${usage}`);
   return dir;

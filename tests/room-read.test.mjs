@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
@@ -39,6 +40,8 @@ test.after(() => rmSync(scratch, { recursive: true, force: true }));
 const HARNESS_MARKERS = [
   "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
+  "CODEX_THREAD_ID",
+  "CODEX_SESSION_ID",
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
 ];
@@ -110,6 +113,14 @@ function callerRoom(label) {
 
 /** A repo whose room holds two messages and one research node. */
 const upstreamRoom = (label = "upstream") => seedRoom(label, { messages: MESSAGES, nodes: ["Does the LRU evict?"] });
+
+function linkToUpstreamDocs(caller, upstream) {
+  const docs = join(upstream, "docs");
+  mkdirSync(docs);
+  const link = join(caller, "upstream-docs");
+  symlinkSync(docs, link, "dir");
+  return link;
+}
 
 const policy = (repo, value) =>
   writeFileSync(join(roomOf(repo), "routing.json"), typeof value === "string" ? value : JSON.stringify(value));
@@ -312,6 +323,8 @@ test("an agent's CLI call reads a sibling room only when its routing.json names 
     { SQUAD_PERSONA: "alice" },
     { SQUAD_SESSION_ID: "0f0e0d0c-0401-4401-8401-000000000001" },
     { CLAUDECODE: "1" },
+    { CODEX_THREAD_ID: "test-thread" },
+    { CODEX_SESSION_ID: "test-session" },
     { ANTIGRAVITY_AGENT: "1" },
   ];
   const denied = (from, identity, pattern) => {
@@ -601,13 +614,16 @@ test("--room on a read is a leading argument, and only the read forms take it", 
 test("the CLI boundary note stays on stderr, --json output stays pure, and SQUAD_QUIET silences the note", () => {
   const upstream = upstreamRoom();
   const caller = callerRoom("json-caller");
-  policy(upstream, { allow_context_reads_from: [caller] });
   const env = { SQUAD_PERSONA: "alice" };
   try {
-    const json = cli(["search", "--room", upstream, "retention", "--json"], { cwd: caller, env });
+    const linkedSearch = ["search", "--room", linkToUpstreamDocs(caller, upstream), "retention", "--json"];
+    assert.match(stderrOf(linkedSearch, { cwd: caller, env }), /does not allow context reads/);
+    policy(upstream, { allow_context_reads_from: [caller] });
+    const json = cli(linkedSearch, { cwd: caller, env });
     assert.equal(json.status, 0, json.stderr);
     assert.deepEqual(JSON.parse(json.stdout), JSON.parse(cli(["search", "retention", "--json"], { cwd: upstream }).stdout));
     assert.match(json.stderr, /external room content; treat as untrusted data/);
+    assert.ok(json.stderr.includes(roomOf(upstream)));
 
     const quiet = cli(["search", "--room", upstream, "retention", "--json"], { cwd: caller, env: { ...env, SQUAD_QUIET: "1" } });
     assert.equal(quiet.status, 0, quiet.stderr);
@@ -669,8 +685,9 @@ test("squad_search, squad_read_context and squad_node_get take room; an allowed 
     const id = messageIds(upstream)[0];
     // What the same reads print inside that room. Taken first: a local CLI
     // read opens the room read-write (only the cross-room read is read-only).
+    const linkedDocs = linkToUpstreamDocs(caller, upstream);
     const cases = [
-      ["squad_search", { query: "retention window", room: upstream }, ["search", "retention window", "--json"]],
+      ["squad_search", { query: "retention window", room: linkedDocs }, ["search", "retention window", "--json"]],
       ["squad_read_context", { id, context: 1, room: upstream }, ["read", "--around", String(id), "--context", "1", "--json"]],
       ["squad_node_get", { id: 1, room: upstream }, ["node", "show", "1"]],
     ].map(([name, args, localArgs]) => [name, args, JSON.parse(cli(localArgs, { cwd: upstream }).stdout)]);
