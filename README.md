@@ -213,6 +213,7 @@ personas; `--json` is available for scripts.
 | `squad_outline_render` / `squad_outline_status` / `squad_outline_publish` | Deterministic generated research outline: render a snapshot, compare it with the latest verified publication, and publish it through the bank pipeline. See [Authoritative generated outline](#authoritative-generated-outline). |
 | `squad_steward_status` / `squad_steward_tick` | Shared steward: read banked/reviewed/outline state (any peer), and send bounded reminders (configured steward only). See [Shared steward](#shared-steward). |
 | `squad_room_doctor` | Read-only, evidence-first room drift report. See [Room drift report](#room-drift-report). |
+| `squad_search` | Search everything the room still stores — messages of every kind, including history older than `SQUAD_RETENTION_DAYS`, and Science Cards — best match first, as id, timestamp, sender (or the card's phase) and a snippet marking each match. Every word of `query` must appear; `word*` is a prefix and `"a phrase"` an exact phrase. Optional `kind`, `sender` and `limit`. A read: it never advances your read cursor and does not renew presence. See [Search the room's history](#search-the-rooms-history-squad-search). |
 | `squad_clear` | Wipe the room. |
 
 Goals are squad-scoped, not assigned: agents negotiate division of labor in chat, which is exactly the collaboration you want to see in the transcript.
@@ -794,7 +795,7 @@ legacy `/squad-<workflow>` prompts when installed; Antigravity CLI (`agy`) uses
 - **prune** — drop messages, expired cross-room requests and stale claims older than the retention window, and return the disk space they took (`squad prune --dry-run` first); safe during a live session
 - **clear** — wipe the room for a fresh session when the user explicitly requests a reset
 
-Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
+Human CLI: `squad send [--room <repo> | --reply <id> | --retry <delivery-id>] | read [--unread] | search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json] | tail | wait [--max <s>] [--json] | goals [add|done|reopen] | claims | claim <path> | release <path> | diverge [open|submit|status|close] | card [create|list|show|transition|evidence|edit] | review [open|list|show|claim|resolve|cancel] | who | leave | prune [--older-than <dur>] [--dry-run] | clear | export <path> | import <path> | relay [--once|--follow|status] | path | doctor` (persona defaults to `human`; if the install step's `npm link` was skipped or failed, replace `squad` with `node <path-to-squad>/dist/index.js`). Each repo's room is just `<repo>/.squad` — deleting that directory is a full reset. `squad export`/`squad import` move a room's full history between repos (see "Moving a room between repos" above). `squad card` manages Science Cards, the structured tracker for a claim moving through `QUESTION` → … → `SUPPORTED`/`FALSIFIED`/`INCONCLUSIVE`/`ABANDONED`; `squad card edit <id> --field value ...` changes fields set at creation (title, confidence, novelty, prior-art status, etc.) without touching phase — see `squad help` for the full subcommand list.
 
 `squad doctor` is a preflight/diagnostic: it checks that the runtime dependencies resolve (`@modelcontextprotocol/sdk`, `zod` — the packages `mcp.js` needs but no other module does), that the database is reachable, and reports how the persona will resolve. It also prints informational `[info]` lines for this repo's Claude Code setup (squad tools in `.mcp.json`, inbox/reentry hook) and Codex setup (`~/.codex/config.toml`; no new-message notice, by design), with a fix command when something is missing; these never fail the run. `squad send`/`read` print the same gap as a single stderr warning when an agent harness is detected. Run it whenever a harness comes up with no `squad_*` tools and you can't tell whether the room just isn't configured or the server is actually broken. It works even when the dependencies it's checking are missing — see below.
 
@@ -881,6 +882,47 @@ Should another connection hold the room at that moment, the prune still
 succeeds and says so in `vacuum_deferred`: new rows reuse the freed pages, and
 `squad node compact` on a quiet room returns the space. A dry run, or a prune
 with nothing to delete, leaves the file alone.
+
+### Search the room's history: `squad search`
+
+Retention hides old messages; it does not delete them. Until `/squad:prune`
+runs, a decision or verdict that has aged out of the window is still in
+`.squad/squad.db`, and `squad search` finds it again:
+
+```bash
+squad search "retention window"                 # messages and Science Cards, best match first
+squad search prun* --kind chat --sender codex   # one sender's chat messages, by prefix
+squad search "does the LRU evict" --kind card    # Science Cards only
+squad search handoff --limit 5 --json            # the same result as one JSON object
+```
+
+```
+messages: 312 matches, best 20 shown
+#48418	2026-11-14T08:12:01.000Z	<human>	chat	the [retention] [window] hides old messages
+Science Cards: 1 match
+card #7	QUESTION	Retention window	[retention] [window] Does it keep handoffs?
+```
+
+- **Every word must appear** (words are ANDed); `word*` matches a prefix and
+  `"a phrase"` an exact phrase. There is no boolean syntax: `cat OR dog` also
+  requires the word "or".
+- **`--kind`** narrows what is searched: `chat` and `system` are message
+  kinds, `card` is Science Cards (title, question and narrative fields); give
+  one or several, comma-separated. The default is all three. `--sender` keeps
+  only one sender's messages. `--limit` (default 20, at most 100) bounds the
+  hits per source, while the count line still reports every match.
+- **A read.** Search never moves a read cursor and opens no presence, so it
+  can run from a side task without consuming what the main loop is waiting
+  for. It ignores `SQUAD_RETENTION_DAYS`.
+- A hit is an id, a time, a sender and a snippet around the match, not the
+  whole message.
+
+The search runs on a SQLite FTS5 index that the room keeps in step with
+triggers, so it stays correct across sends, edits, `squad prune`,
+`squad clear` and `squad import`. Opening a room only creates the index: the
+first search in a room that predates it backfills the stored history
+(a few seconds per 85,000 messages), in short transactions
+that let live sends through.
 
 ### Cross-room requests and replies
 

@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.19.59
+## 0.19.60
 
 - `squad prune` returns the disk space its deletions free (#419). SQLite keeps the pages of deleted rows for
   reuse, so pruning left `.squad/squad.db` as large as before; a prune that deleted something now follows them
@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bytes_after` and `bytes_freed` for `squad.db` + `-wal`. When another connection keeps the room busy the prune
   still succeeds and reports `vacuum_deferred`; `squad node compact` on a quiet room returns the space. A dry
   run, or a prune with nothing to delete, does not vacuum.
+
+## 0.19.59
+
+- New `squad search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json]` and
+  MCP `squad_search` search everything the room still stores, including history that has aged past the
+  retention window: messages and Science Cards (title, question and narrative fields), best match first,
+  as id, time, sender, kind and a snippet marking each match. Every word must appear; `word*` matches a
+  prefix and `"a phrase"` an exact phrase. Both are reads: neither moves a read cursor nor opens presence.
+- Search runs on a SQLite FTS5 index in the room (`messages_fts`, `science_cards_fts`) that triggers keep
+  in step with sends, edits, `squad prune`, `squad clear` and `squad import`. Opening a room only creates
+  the index; the first search backfills a room that predates it, in short transactions. The index is
+  derived from room content, so it is not room content: a room clear empties it, and `SCHEMA_VERSION`
+  stays 11.
 
 ## 0.19.58
 
