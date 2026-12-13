@@ -316,6 +316,80 @@ test("queryRoom works cleanly when Node 22 lacks db.setAuthorizer and stmt.colum
   }
 });
 
+// --- SQLite value/identifier fidelity ---------------------------------------
+
+test("preserves a column named __proto__ in JSON and text output", () => {
+  const dir = freshRoomDir();
+  openDb().close();
+  const result = queryRoomAt(dir, 'SELECT 7 AS "__proto__", 8 AS other');
+  assert.deepEqual(result.columns, ["__proto__", "other"]);
+  assert.equal(Object.hasOwn(result.rows[0], "__proto__"), true);
+  assert.match(JSON.stringify(result), /"__proto__":7/);
+  assert.match(formatQueryResult(result), /^__proto__\tother\n7\t8\n/);
+
+  const cli = runCli(["query", 'SELECT 7 AS "__proto__"', "--json"], { dir });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /"__proto__": 7/);
+  const text = runCli(["query", 'SELECT 7 AS "__proto__"'], { dir });
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^__proto__\n7\n/);
+});
+
+test("rejects duplicate result column names with an alias hint instead of dropping a value", () => {
+  const dir = freshRoomDir();
+  openDb().close();
+  for (const sql of [
+    "SELECT 1 AS id, 2 AS id",
+    "SELECT a.id, b.id FROM (SELECT 1 AS id) a JOIN (SELECT 2 AS id) b",
+  ]) {
+    assert.throws(() => queryRoomAt(dir, sql), /duplicate result column name "id".*distinct alias/);
+    for (const args of [[sql], [sql, "--json"]]) {
+      const cli = runCli(["query", ...args], { dir });
+      assert.notEqual(cli.status, 0);
+      assert.match(cli.stderr, /duplicate result column name "id"/);
+    }
+  }
+  const ok = queryRoomAt(
+    dir,
+    "SELECT a.id AS a_id, b.id AS b_id FROM (SELECT 1 AS id) a JOIN (SELECT 2 AS id) b",
+  );
+  assert.deepEqual(ok.rows, [{ a_id: 1, b_id: 2 }]);
+});
+
+test("accepts non-ASCII and single-quoted CTE names and VALUES inside a CTE body", () => {
+  const dir = freshRoomDir();
+  openDb().close();
+  const cases = [
+    ["WITH résumé AS (SELECT 1 AS n) SELECT n FROM résumé", 1],
+    ["WITH 'group total' AS (SELECT 2 AS n) SELECT n FROM 'group total'", 2],
+    ["WITH a AS (WITH b AS (SELECT 3) VALUES (3)) SELECT column1 AS n FROM a", 3],
+  ];
+  for (const [sql, n] of cases) {
+    assert.deepEqual(queryRoomAt(dir, sql).rows, [{ n }], sql);
+  }
+  assert.throws(() => queryRoomAt(dir, "VALUES (1)"), /not allowed/);
+  assert.throws(() => queryRoomAt(dir, "WITH a AS (SELECT 1) VALUES (1)"), /not allowed/);
+  assert.throws(() => queryRoomAt(dir, "WITH a AS (INSERT INTO messages DEFAULT VALUES) SELECT 1"), /not allowed/);
+  assert.throws(() => queryRoomAt(dir, "WITH a AS (SELECT 1) INSERT INTO messages DEFAULT VALUES"), /not allowed/);
+});
+
+test("refuses non-finite REAL values rather than serializing them as null", () => {
+  const dir = freshRoomDir();
+  openDb().close();
+  for (const [sql, shown] of [
+    ["SELECT 1e999 AS reading, NULL AS missing", "Infinity"],
+    ["SELECT -1e999 AS reading", "-Infinity"],
+  ]) {
+    assert.throws(() => queryRoomAt(dir, sql), new RegExp(`"reading".*non-finite REAL ${shown}`));
+    for (const args of [[sql], [sql, "--json"]]) {
+      const cli = runCli(["query", ...args], { dir });
+      assert.notEqual(cli.status, 0);
+      assert.match(cli.stderr, /non-finite REAL/);
+    }
+  }
+  assert.deepEqual(queryRoomAt(dir, "SELECT NULL AS missing, 1.5 AS ok").rows, [{ missing: null, ok: 1.5 }]);
+});
+
 // --- Refusals: writes, ATTACH, multiple statements, non-SELECT -------------
 
 test("rejects writes, DDL, PRAGMA, transactions, ATTACH/DETACH, and multiple statements", () => {

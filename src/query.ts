@@ -200,9 +200,10 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    if (/[A-Za-z_]/.test(ch)) {
+    // SQLite treats every non-ASCII character as an identifier character.
+    if (/[A-Za-z_\u0080-\uFFFF]/.test(ch)) {
       const start = i++;
-      while (i < n && /[A-Za-z0-9_$]/.test(sql[i]!)) i++;
+      while (i < n && /[A-Za-z0-9_$\u0080-\uFFFF]/.test(sql[i]!)) i++;
       tokens.push({ kind: "word", value: sql.slice(start, i), start, end: i });
       continue;
     }
@@ -242,6 +243,8 @@ function rejectNonSelectKeyword(keyword: string): never {
 }
 
 function validateSelectTokens(tokens: readonly SqlToken[], allowValues: boolean): void {
+  // `allowValues` is true inside a CTE body, where a bare VALUES (optionally
+  // behind its own WITH) is a read-only subquery of the outer SELECT.
   if (tokens.length === 0) {
     throw new Error("squad query: SQL query must not be empty");
   }
@@ -261,7 +264,8 @@ function validateSelectTokens(tokens: readonly SqlToken[], allowValues: boolean)
 
   while (true) {
     const name = tokens[i];
-    if (!name || (name.kind !== "word" && name.kind !== "ident")) {
+    // SQLite also accepts a single-quoted string as a CTE name.
+    if (!name || (name.kind !== "word" && name.kind !== "ident" && name.kind !== "string")) {
       throw new Error("squad query: malformed WITH clause; expected CTE name");
     }
     i++;
@@ -309,7 +313,8 @@ function validateSelectTokens(tokens: readonly SqlToken[], allowValues: boolean)
     throw new Error("squad query: WITH clause must be followed by a SELECT query");
   }
   const mainVerb = mainTok.value.toUpperCase();
-  if (mainVerb !== "SELECT") rejectNonSelectKeyword(mainVerb);
+  if (mainVerb === "SELECT" || (allowValues && mainVerb === "VALUES")) return;
+  rejectNonSelectKeyword(mainVerb);
 }
 
 export function validateReadOnlySelect(sql: string): string {
@@ -339,9 +344,20 @@ export function validateReadOnlySelect(sql: string): string {
   return normalized;
 }
 
-function normalizeCell(value: SQLOutputValue): QueryValue {
+function normalizeCell(value: SQLOutputValue, column: string): QueryValue {
   if (value === null) return null;
-  if (typeof value === "string" || typeof value === "number") return value;
+  if (typeof value === "string") return value;
+  if (typeof value === "number") {
+    // JSON has no Infinity; serializing it would yield `null` and make a REAL
+    // overflow indistinguishable from SQL NULL, so refuse instead.
+    if (!Number.isFinite(value)) {
+      throw new Error(
+        `squad query: column ${JSON.stringify(column)} returned the non-finite REAL ${String(value)}, ` +
+          `which cannot be represented in JSON; wrap it (for example CASE WHEN abs(x) > 1e308 THEN NULL ELSE x END or CAST(x AS TEXT))`,
+      );
+    }
+    return value;
+  }
   if (typeof value === "bigint") {
     if (value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)) {
       return Number(value);
@@ -357,7 +373,14 @@ function normalizeCell(value: SQLOutputValue): QueryValue {
 function normalizeRow(raw: Record<string, SQLOutputValue>): QueryRow {
   const out: QueryRow = {};
   for (const [key, value] of Object.entries(raw)) {
-    out[key] = normalizeCell(value);
+    // defineProperty, not assignment: `out["__proto__"] = v` would invoke the
+    // prototype setter and drop the cell.
+    Object.defineProperty(out, key, {
+      value: normalizeCell(value, key),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -425,7 +448,17 @@ export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}
 
     let columns: string[] | null = null;
     if (typeof stmt.columns === "function") {
-      columns = [...new Set(stmt.columns().map((col) => col.name))];
+      columns = stmt.columns().map((col) => col.name);
+      const duplicates = [...new Set(columns.filter((name, idx) => columns!.indexOf(name) !== idx))];
+      if (duplicates.length > 0) {
+        // node:sqlite returns each row as an object keyed by column name, so a
+        // repeated name would silently drop all but the last value.
+        throw new Error(
+          `squad query: duplicate result column name${duplicates.length > 1 ? "s" : ""} ` +
+            `${duplicates.map((name) => JSON.stringify(name)).join(", ")}; ` +
+            `give each projected column a distinct alias (for example SELECT a.id AS a_id, b.id AS b_id)`,
+        );
+      }
     }
 
     const rows: QueryRow[] = [];
@@ -513,7 +546,11 @@ export function formatQueryResult(result: QueryResult): string {
   }
   const lines: string[] = [result.columns.join("\t")];
   for (const row of result.rows) {
-    lines.push(result.columns.map((col) => formatCell(row[col] ?? null)).join("\t"));
+    lines.push(
+      result.columns
+        .map((col) => formatCell(Object.hasOwn(row, col) ? (row[col] ?? null) : null))
+        .join("\t"),
+    );
   }
   const rowWord = result.row_count === 1 ? "row" : "rows";
   const meta = [`${result.row_count} ${rowWord}`, `${result.bytes} bytes`];
