@@ -46,7 +46,7 @@ import { squadDir } from "./db.js";
  * env block is an explicit allowlist that does not include it. The safehouse
  * target has nothing secret to keep: access to the daemon is the socket's own
  * file permissions, so only a socket path, a room and a persona are
- * configured, and only the cursor key built from them reaches squad.db.
+ * configured, and of those only the cursor key reaches squad.db.
  */
 
 /** OTLP/HTTP+JSON attribute value. int64 is a string in proto3 JSON. */
