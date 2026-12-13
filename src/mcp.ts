@@ -38,7 +38,7 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(db);
 
-  const server = new McpServer({ name: "squad", version: "0.19.58" });
+  const server = new McpServer({ name: "squad", version: "0.19.59" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -130,7 +130,7 @@ export async function runMcpServer(): Promise<void> {
     "squad_room_doctor",
     {
       description:
-        "Read-only room drift report: known unbanked work, integration/outline divergence, overdue/missing independent reviews, claim hygiene, unanswered cross-room requests and undelivered cross-room replies (with age and origin, from durable routing state -- never another room's database), and possible chat 'banked' claims requiring verification against the integration ledger (heuristic warnings, not proven contradictions). Every finding cites its evidence, age and a concrete next command. Declared artifact commits are classified verified-clean, observed-unbanked, unreachable (absent from the configured integration repository) or unobserved (no integration target configured, or the check itself failed) -- an unreachable branch is never conflated with a verified-clean one. Any identity; never mutates the room.",
+        "Read-only room drift report: known unbanked work, integration/outline divergence, overdue/missing independent reviews, claim hygiene, unanswered cross-room requests and undelivered cross-room replies (with age and origin, from durable routing state -- never another room's database), possible chat 'banked' claims requiring verification against the integration ledger (heuristic warnings, not proven contradictions), and storage footprint diagnostics (squad.db + WAL size, top table byte shares via dbstat or payload-length sums, uncompacted pre-0.19.50 node_revisions, and prunable message byte estimate). Every finding cites its evidence, age and a concrete next command. Declared artifact commits are classified verified-clean, observed-unbanked, unreachable (absent from the configured integration repository) or unobserved (no integration target configured, or the check itself failed) -- an unreachable branch is never conflated with a verified-clean one. Any identity; never mutates the room.",
       inputSchema: z
         .object({
           message_limit: z

@@ -380,10 +380,12 @@ Human CLI usage:
   squad doctor                Preflight: runtime deps resolve, DB reachable, persona resolves
   squad doctor --room         Read-only room drift report: known unbanked work,
                                integration/outline divergence, overdue/missing
-                               reviews, and chat "banked" claims that disagree
-                               with the verified integration ledger. Every
-                               finding cites its evidence, age and a concrete
-                               next command; never writes to the room.
+                               reviews, storage footprint (db + WAL size, top
+                               tables, uncompacted snapshots, prunable bytes),
+                               and chat "banked" claims that disagree with the
+                               verified integration ledger. Every finding cites
+                               its evidence, age and a concrete next command;
+                               never writes to the room.
   squad heal [--root <dir>]   Keep dormant rooms out of git: for <root>/.squad
                                and each immediate subdirectory's .squad (no
                                recursion, symlinks not followed), add the room

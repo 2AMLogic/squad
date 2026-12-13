@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.59
+
+- `squad doctor --room` (`squad_room_doctor`) now includes a read-only storage breakdown (#420):
+  `squad.db` and `-wal` sizes, top table byte shares via SQLite `dbstat` (falling back to
+  payload-length sums when `dbstat` is unavailable), uncompacted pre-`0.19.50` `node_revisions`
+  detection, and a prunable-message byte estimate, recommending `squad node compact` and/or
+  `squad prune` with concrete byte numbers.
+
 ## 0.19.58
 
 - Retention window (#404): `SQUAD_RETENTION_DAYS` (default 3, `0` turns it off). `squad_join` history and

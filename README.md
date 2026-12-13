@@ -1176,7 +1176,13 @@ room, sends chat, or renews presence. It also lists cross-room requests with no
 delivered reply and stored replies whose delivery is still pending (see
 [Cross-room requests and replies](#cross-room-requests-and-replies)), with
 origin, age and the `squad send --reply` / `--retry` command. It reads only this
-room's routing state and never opens another room's database.
+room's routing state and never opens another room's database. It also reports a
+read-only storage breakdown (`squad.db` and `-wal` size, top table byte shares
+via SQLite `dbstat` with a payload-length fallback when `dbstat` is unavailable,
+uncompacted pre-`0.19.50` `node_revisions` snapshots, and a prunable-message
+byte estimate under `SQUAD_RETENTION_DAYS`), recommending `squad node compact`
+and/or `squad prune` with concrete byte numbers when reclaimable storage is
+present.
 
 ## Design notes
 
