@@ -1,5 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import { basename, dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
 import { squadDir } from "./db.js";
 
@@ -11,8 +13,9 @@ import { squadDir } from "./db.js";
  * This module is the engine: `relayOnce()` is a plain function. Its callers
  * (#113) are `squad relay [--once|--follow|status]` in src/cli.ts and the
  * fire-and-forget `opportunisticRelay()` trigger below, which src/mcp.ts hangs
- * off every message a live MCP server inserts. It is off unless
- * `SQUAD_RELAY_ENDPOINT` is set, and it never throws at the caller: a relay is an observability side channel, so an unreachable
+ * off every message a live MCP server inserts. It is off unless a target is
+ * configured -- `SQUAD_RELAY_ENDPOINT` for this one -- and it never throws at
+ * the caller: a relay is an observability side channel, so an unreachable
  * collector must degrade to "nothing shipped, cursor unmoved" rather than
  * failing the room operation that triggered it.
  *
@@ -27,11 +30,23 @@ import { squadDir } from "./db.js";
  * (`ExportLogsServiceRequest`), so `fetch` is the whole transport and squad
  * takes no new dependency for it.
  *
+ * A second kind of target rides on the same outbox, cursor and lease (#428):
+ * the sibling `safehouse` daemon's local AF_UNIX socket
+ * (`safehouseConfigFromEnv`). Messages go to it one at a time as envelope-v1
+ * `send` RPCs and it posts them into the end-to-end-encrypted Matrix room it
+ * owns -- squad still holds no key and speaks no Matrix. That target answers
+ * each message, so its cursor moves per acknowledged message: a daemon that
+ * is missing, refuses a send, or never answers leaves exactly the
+ * unacknowledged tail for the next pass, still held back from `squad prune`.
+ *
  * Credential hygiene: `SQUAD_RELAY_HEADERS` is read from the environment on
  * every call and held only in the in-memory config. Nothing here writes it to
  * squad.db (and `target` below strips any query string, so a key smuggled
  * through the endpoint URL is not persisted either); the installer's .mcp.json
- * env block is an explicit allowlist that does not include it.
+ * env block is an explicit allowlist that does not include it. The safehouse
+ * target has nothing secret to keep: access to the daemon is the socket's own
+ * file permissions, so only a socket path, a room and a persona are
+ * configured, and only the cursor key built from them reaches squad.db.
  */
 
 /** OTLP/HTTP+JSON attribute value. int64 is a string in proto3 JSON. */
@@ -72,6 +87,48 @@ export interface RelayConfig {
   /** Shipping-lease duration, ms. */
   leaseMs: number;
 }
+
+/**
+ * The safehouse relay target (#428): the sibling daemon's local socket and
+ * the Matrix room it posts into. Shares `kinds`, the batch size, the timeout
+ * and the lease with the OTLP target; `RelayConfig`'s OTLP-only fields
+ * (endpoint, headers, repo path, host) have no counterpart, because the
+ * daemon takes the sender from the socket identity and the room from `room`.
+ */
+export interface SafehouseRelayConfig {
+  /** Path of the local safehoused's AF_UNIX socket. */
+  socket: string;
+  /** The Matrix room to relay into, as safehoused resolves it: an id, a name or an alias. */
+  room: string;
+  /** Persona announced in the `hello` handshake. safehoused must allowlist it. */
+  persona: string;
+  /** This squad room's label (what `RelayConfig.room` is), scoping `squad.message_id`. */
+  squadRoom: string;
+  /** Cursor key: the socket and the room. */
+  target: string;
+  /** Message kinds to ship; null ships every kind. */
+  kinds: string[] | null;
+  /** Max `messages` rows read per batch. */
+  batchSize: number;
+  /** Per-request timeout, ms: connecting, the handshake and each send. */
+  timeoutMs: number;
+  /** Shipping-lease duration, ms, renewed as the pass advances. */
+  leaseMs: number;
+}
+
+/** Anything `relayOnce()` can ship to: one relay target. */
+export type RelayTargetConfig = RelayConfig | SafehouseRelayConfig;
+
+/** Per-target config overrides; see `opportunisticRelay()`. */
+export interface RelayOverrides {
+  /** Applied to the OTLP target. */
+  otlp?: Partial<RelayConfig>;
+  /** Applied to the safehouse target. */
+  safehouse?: Partial<SafehouseRelayConfig>;
+}
+
+/** Which transport a target speaks: the safehouse one is the config that names a socket. */
+export const isSafehouseConfig = (config: RelayTargetConfig): config is SafehouseRelayConfig => "socket" in config;
 
 export type RelayStatus = "ok" | "empty" | "lease-held" | "failed";
 
@@ -177,6 +234,18 @@ export function defaultRelayRoomName(dir: string = squadDir()): string {
 }
 
 /**
+ * `SQUAD_RELAY_KINDS`: comma-separated message kinds to ship, shared by every
+ * relay target. Empty or unset means "every kind", not "no kinds".
+ */
+function relayKinds(env: NodeJS.ProcessEnv): string[] | null {
+  const kinds = (env.SQUAD_RELAY_KINDS ?? "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+  return kinds.length ? kinds : null;
+}
+
+/**
  * Build a config from the environment, or null when relaying is off (no
  * `SQUAD_RELAY_ENDPOINT`). Throws only on config that is present but invalid:
  * a caller that set it wrongly wants to hear so, whereas an unset endpoint is
@@ -202,10 +271,6 @@ export function relayConfigFromEnv(
   }
   if (url.protocol !== "http:" && url.protocol !== "https:")
     throw new Error(`relay: SQUAD_RELAY_ENDPOINT must be http(s), got ${url.protocol}`);
-  const kinds = (env.SQUAD_RELAY_KINDS ?? "")
-    .split(",")
-    .map((k) => k.trim())
-    .filter(Boolean);
   const dir = squadDir();
   return {
     endpoint,
@@ -213,13 +278,126 @@ export function relayConfigFromEnv(
     room: env.SQUAD_RELAY_ROOM_NAME?.trim() || defaultRelayRoomName(dir),
     repoPath: dirname(dir),
     host: hostname(),
-    kinds: kinds.length ? kinds : null,
+    kinds: relayKinds(env),
     target: relayTarget(endpoint),
     batchSize: DEFAULT_BATCH_SIZE,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     leaseMs: DEFAULT_LEASE_MS,
     ...overrides,
   };
+}
+
+/** The file a room's safehouse relay target can be configured in, next to squad.db. */
+export const SAFEHOUSE_CONFIG_FILE = "safehouse.json";
+
+const SAFEHOUSE_FILE_KEYS = ["socket", "room", "persona"] as const;
+const SAFEHOUSE_FILE_SHAPE =
+  '{"socket": "<absolute socket path>", "room": "<matrix room>", "persona": "<persona>"}';
+/** `[a-z0-9_]`, 1..=64 characters: the only persona safehoused's `hello` accepts. */
+const SAFEHOUSE_PERSONA_RE = /^[a-z0-9_]{1,64}$/;
+const DEFAULT_SAFEHOUSE_PERSONA = "squad";
+
+type SafehouseFileConfig = Partial<Record<(typeof SAFEHOUSE_FILE_KEYS)[number], string>>;
+
+/**
+ * Read `<room>/safehouse.json`. An absent file is no target at all; a present
+ * one that cannot be used is an error that names the file, never a silent
+ * no-op -- someone who wrote a safehouse target for this room meant it.
+ */
+function readSafehouseFile(dir: string): SafehouseFileConfig {
+  const file = join(dir, SAFEHOUSE_CONFIG_FILE);
+  if (!existsSync(file)) return {};
+  const fail: (why: string) => never = (why) => {
+    throw new Error(`relay: invalid safehouse config at ${file}: ${why}. Expected ${SAFEHOUSE_FILE_SHAPE}`);
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    fail(`not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("the top level must be a JSON object");
+  const config: SafehouseFileConfig = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!(SAFEHOUSE_FILE_KEYS as readonly string[]).includes(key)) fail(`unknown key "${key}"`);
+    if (typeof value !== "string" || !value.trim()) fail(`"${key}" must be a non-empty string`);
+    config[key as (typeof SAFEHOUSE_FILE_KEYS)[number]] = value.trim();
+  }
+  return config;
+}
+
+/** The cursor key of a safehouse target: the daemon's socket and the room. */
+export function safehouseTarget(socket: string, room: string): string {
+  return `safehouse:${socket} room=${room}`;
+}
+
+/**
+ * Build the safehouse target's config, or null when the room has none. The
+ * same contract as `relayConfigFromEnv()`: absent means off, present but
+ * unusable throws. Each key resolves as environment > `.squad/safehouse.json`
+ * (in the room directory, next to squad.db):
+ *
+ *  - `SQUAD_RELAY_SAFEHOUSE_SOCKET`   safehoused's AF_UNIX socket, an absolute path
+ *  - `SQUAD_RELAY_SAFEHOUSE_ROOM`     the Matrix room: id, name or alias
+ *  - `SQUAD_RELAY_SAFEHOUSE_PERSONA`  hello persona (default `squad`), which
+ *                                     safehoused's `personas` allowlist must name
+ *
+ * `SQUAD_RELAY_KINDS` and `SQUAD_RELAY_ROOM_NAME` apply to it as to the OTLP
+ * target. Nothing here is a credential: the daemon is gated by its socket's
+ * file permissions, so there is nothing to keep out of squad.db beyond what
+ * `target` names.
+ */
+export function safehouseConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: Partial<SafehouseRelayConfig> = {},
+): SafehouseRelayConfig | null {
+  const dir = squadDir();
+  const file = readSafehouseFile(dir);
+  const socket = env.SQUAD_RELAY_SAFEHOUSE_SOCKET?.trim() || file.socket;
+  const room = env.SQUAD_RELAY_SAFEHOUSE_ROOM?.trim() || file.room;
+  const persona = env.SQUAD_RELAY_SAFEHOUSE_PERSONA?.trim() || file.persona || DEFAULT_SAFEHOUSE_PERSONA;
+  if (!socket && !room) return null;
+  if (!socket || !room)
+    throw new Error(
+      "relay: the safehouse target needs both a socket and a room -- set SQUAD_RELAY_SAFEHOUSE_SOCKET and " +
+        `SQUAD_RELAY_SAFEHOUSE_ROOM, or "socket" and "room" in ${join(dir, SAFEHOUSE_CONFIG_FILE)}`,
+    );
+  if (!isAbsolute(socket))
+    throw new Error(`relay: the safehouse socket must be an absolute path, got ${socket}`);
+  if (!SAFEHOUSE_PERSONA_RE.test(persona))
+    throw new Error(
+      `relay: the safehouse persona "${persona}" must match [a-z0-9_]{1,64}: ` +
+        "safehoused refuses any other hello persona",
+    );
+  if (hasControlCharacter(room)) throw new Error("relay: the safehouse room has a control character in it");
+  return {
+    socket,
+    room,
+    persona,
+    squadRoom: env.SQUAD_RELAY_ROOM_NAME?.trim() || defaultRelayRoomName(dir),
+    target: safehouseTarget(socket, room),
+    kinds: relayKinds(env),
+    batchSize: DEFAULT_BATCH_SIZE,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    leaseMs: DEFAULT_LEASE_MS,
+    ...overrides,
+  };
+}
+
+/**
+ * Every relay target the environment configures, OTLP first. Throws on the
+ * first config that is present but invalid, like the two readers it composes.
+ */
+export function relayConfigsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: RelayOverrides = {},
+): RelayTargetConfig[] {
+  const targets: RelayTargetConfig[] = [];
+  const otlp = relayConfigFromEnv(env, overrides.otlp);
+  if (otlp) targets.push(otlp);
+  const safehouse = safehouseConfigFromEnv(env, overrides.safehouse);
+  if (safehouse) targets.push(safehouse);
+  return targets;
 }
 
 function attr(key: string, value: string): OtlpAttribute {
@@ -280,6 +458,87 @@ export function toExportRequest(records: OtlpLogRecord[], config: RelayConfig): 
   };
 }
 
+/** The envelope-v1 `type`s a squad message ships as. */
+export type SafehouseEnvelopeType = "chat" | "handoff" | "digest";
+
+/**
+ * One `send` RPC to safehoused, exactly the fields its `send` reads. `from`
+ * is not among them on purpose: the daemon stamps it from the connection's
+ * hello persona, so a client can never impersonate anyone.
+ */
+export type SafehouseSendRequest = {
+  /** Request id, echoed by the reply. `hello` takes 0; sends count from 1. */
+  id: number;
+  op: "send";
+  /** A room broadcast: the relay mirrors the room, it addresses nobody. */
+  to: "*";
+  type: SafehouseEnvelopeType;
+  body: string;
+  room: string;
+};
+
+/**
+ * The envelope-v1 `type` a squad message kind ships as. `chat` and `handoff`
+ * speak for themselves. Every `system` notice -- goal and review transitions
+ * included -- is a `digest`: narration a reader is not expected to answer,
+ * which an external waker should not act on either. A kind this build does
+ * not know still reaches the room, as plain chat.
+ */
+function envelopeType(kind: string): SafehouseEnvelopeType {
+  return kind === "handoff" ? "handoff" : kind === "system" ? "digest" : "chat";
+}
+
+/**
+ * The idempotency key of one relayed message, as the last line of its body:
+ * `[squad.message_id=<squad room>/<message id>]`. Delivery is at-least-once,
+ * so a reader of the room de-duplicates by it, exactly as the OTLP dashboard
+ * does by its `squad.message_id` attribute.
+ *
+ * It travels in the body because that is the only agent-set field the send
+ * RPC carries for a non-`completion` type: `meta` is completion-only there
+ * (refused on any other type), and a `task_id` per message would add an entry
+ * per relayed message to the daemon's thread index for the life of its
+ * process. The squad room label scopes it, so two squad rooms sharing one
+ * Matrix room never collide on the same message id.
+ */
+export function messageIdTag(squadRoom: string, id: number): string {
+  return `[squad.message_id=${squadRoom}/${id}]`;
+}
+
+const MESSAGE_ID_TAG_RE = /^\[squad\.message_id=(.*)\/(\d+)\]$/;
+
+/**
+ * Read back the idempotency key of a relayed body ({@link messageIdTag}), or
+ * null when it carries none. Only the last line is read: a message whose own
+ * text ends with a look-alike tag is followed by the real one, so the tag a
+ * reader sees is always the one the relay wrote.
+ */
+export function safehouseMessageId(body: string): { room: string; id: number } | null {
+  const match = MESSAGE_ID_TAG_RE.exec(body.slice(body.lastIndexOf("\n") + 1));
+  return match ? { room: match[1], id: Number(match[2]) } : null;
+}
+
+/**
+ * Map one message row to its `send` request. Deterministic: the same row
+ * always maps to the same request, so the retry of an unacknowledged message
+ * is byte-identical to its first send.
+ *
+ * The body leads with the squad sender (`claude: hello room`) because every
+ * relayed message otherwise looks like it came from the one hello persona,
+ * and ends with the idempotency tag ({@link messageIdTag}) after a blank
+ * line, so safehoused's Markdown rendering keeps it a paragraph of its own.
+ */
+export function toSendRequest(row: MessageRow, config: SafehouseRelayConfig, id: number): SafehouseSendRequest {
+  return {
+    id,
+    op: "send",
+    to: "*",
+    type: envelopeType(row.kind),
+    body: `${row.sender}: ${row.body}\n\n${messageIdTag(config.squadRoom, row.id)}`,
+    room: config.room,
+  };
+}
+
 /**
  * Acquire (or steal an expired) shipping lease for `target`, returning the
  * fencing token -- the exact `lease_expires` written -- or null when another
@@ -335,6 +594,30 @@ function advanceCursor(
   return Number(changed.changes) > 0;
 }
 
+/**
+ * `advanceCursor()` for a pass that is answered per message. The cursor and
+ * the lease move in one fenced statement, and the lease's new expiry becomes
+ * the holder's next fencing token (a lease is fenced by the exact expiry it
+ * wrote). So a backfill that outlives the lease granted at its start keeps a
+ * token it can still use for as long as it keeps making progress, instead of
+ * being stolen mid-pass. Returns that token, or null when the lease is gone.
+ */
+function advanceCursorRenewing(
+  db: DatabaseSync,
+  target: string,
+  id: number,
+  token: number,
+  nowIso: string,
+  leaseUntil: number,
+): number | null {
+  const changed = db
+    .prepare(
+      "UPDATE relay_cursors SET last_message_id=?, updated_at=?, lease_expires=? WHERE target=? AND lease_expires=?",
+    )
+    .run(id, nowIso, leaseUntil, target, token);
+  return Number(changed.changes) > 0 ? leaseUntil : null;
+}
+
 /** Quote a collector's error body without assuming it is JSON, or large. */
 async function errorDetail(response: Response): Promise<string> {
   let body = "";
@@ -366,13 +649,15 @@ async function rejectedCount(response: Response): Promise<number> {
 
 /**
  * Ship every message past the cursor for `config.target`, in batches, and
- * report what happened. Never throws.
+ * report what happened. Never throws. Whichever transport `config` names, the
+ * outbox, the cursor and the lease are the same.
  *
  * Semantics worth knowing:
- *  - **Cursor advances only after the collector accepts a batch** (2xx). A
- *    network error, a timeout, or any non-2xx stops the pass with
- *    `status: "failed"` and leaves the cursor where it was, so the next call
- *    re-sends the same rows.
+ *  - **Cursor advances only after the target acknowledges.** For the OTLP
+ *    target that is the collector accepting a batch (2xx); for the safehouse
+ *    target, the daemon's `ok` reply to each message. A network error, a
+ *    timeout, or any refusal stops the pass with `status: "failed"` and
+ *    leaves the cursor where it was, so the next call re-sends the same rows.
  *  - **Filtered rows still advance the cursor.** With `SQUAD_RELAY_KINDS` set,
  *    a batch whose rows all filter out ships nothing and advances past them:
  *    the cursor tracks *considered*, not *sent*. Otherwise a room whose recent
@@ -385,10 +670,12 @@ async function rejectedCount(response: Response): Promise<number> {
  */
 export async function relayOnce(
   db: DatabaseSync,
-  config: RelayConfig,
+  config: RelayTargetConfig,
   options: RelayOptions = {},
 ): Promise<RelayResult> {
-  const result = await relayPass(db, config, options.signal);
+  const result = isSafehouseConfig(config)
+    ? await safehousePass(db, config, options.signal)
+    : await relayPass(db, config, options.signal);
   recordOutcome(db, result, options.signal);
   return result;
 }
@@ -396,10 +683,11 @@ export async function relayOnce(
 /** Options for `relayOnce()`. */
 export interface RelayOptions {
   /**
-   * Stop early (between batches, or by aborting an in-flight POST). Progress
-   * already accepted by the collector keeps its cursor advance, so a stopped
-   * pass is safely resumable; an interrupted POST leaves its batch unshipped
-   * and it is re-sent next pass, exactly like any other failed request.
+   * Stop early (between batches, or by aborting an in-flight POST -- or, for
+   * the safehouse target, an in-flight send). Progress already accepted by the
+   * target keeps its cursor advance, so a stopped pass is safely resumable; an
+   * interrupted request leaves its message unacknowledged and it is re-sent
+   * next pass, exactly like any other failed request.
    */
   signal?: AbortSignal;
 }
@@ -428,34 +716,40 @@ function recordOutcome(db: DatabaseSync, result: RelayResult, signal?: AbortSign
   }
 }
 
+/** A pass's result before it has done anything. */
+function newRelayResult(target: string): RelayResult {
+  return { target, status: "ok", scanned: 0, shipped: 0, rejected: 0, batches: 0, cursor: 0 };
+}
+
+/**
+ * Take the shipping lease for a pass on `target`, so that two processes
+ * cannot drain one outbox at once. Fills `result` for the two outcomes that
+ * end a pass before it starts -- a db that cannot be written (`failed`) and a
+ * lease another process holds (`lease-held`) -- and returns the fencing
+ * token, or null in those two cases.
+ */
+function claimOutbox(db: DatabaseSync, target: string, leaseMs: number, result: RelayResult): number | null {
+  try {
+    const token = acquireLease(db, target, leaseMs, Date.now());
+    if (token !== null) return token;
+    result.status = "lease-held";
+    result.cursor = readCursor(db, target);
+  } catch (err) {
+    // A closed or locked db: report it rather than break the never-throws contract.
+    result.status = "failed";
+    result.error = `relay: could not open the outbox for ${target}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  return null;
+}
+
 async function relayPass(
   db: DatabaseSync,
   config: RelayConfig,
   signal: AbortSignal | undefined,
 ): Promise<RelayResult> {
-  const result: RelayResult = {
-    target: config.target,
-    status: "ok",
-    scanned: 0,
-    shipped: 0,
-    rejected: 0,
-    batches: 0,
-    cursor: 0,
-  };
-  let token: number | null;
-  try {
-    token = acquireLease(db, config.target, config.leaseMs, Date.now());
-  } catch (err) {
-    // A closed or locked db: report it rather than break the never-throws contract.
-    result.status = "failed";
-    result.error = `relay: could not open the outbox for ${config.target}: ${err instanceof Error ? err.message : String(err)}`;
-    return result;
-  }
-  if (token === null) {
-    result.status = "lease-held";
-    result.cursor = readCursor(db, config.target);
-    return result;
-  }
+  const result = newRelayResult(config.target);
+  const token = claimOutbox(db, config.target, config.leaseMs, result);
+  if (token === null) return result;
   try {
     let cursor = readCursor(db, config.target);
     result.cursor = cursor;
@@ -513,6 +807,341 @@ async function relayPass(
     result.error = `relay: ${config.target}: ${err instanceof Error ? err.message : String(err)}`;
     return result;
   } finally {
+    try {
+      releaseLease(db, config.target, token);
+    } catch {
+      // Closed db: the lease simply expires on its own after leaseMs.
+    }
+  }
+}
+
+/** One reply line from safehoused. A reply echoes the request `id`. */
+interface SafehouseReply {
+  id?: number;
+  ok?: boolean;
+  error?: string;
+  degraded_from?: string;
+  [key: string]: unknown;
+}
+
+/** Anything written to the daemon as one request line, identified by `id`. */
+type SafehouseRequest = { id: number } & Record<string, unknown>;
+
+/** Why a request on a safehouse connection failed. */
+type SendFailureKind = "timeout" | "closed" | "transport";
+
+class SafehouseRequestError extends Error {
+  constructor(
+    message: string,
+    readonly kind: SendFailureKind,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * One connection to the local safehoused: newline-delimited JSON, one request
+ * in flight at a time. The daemon interleaves async push lines (`event` key,
+ * no `id`) with its replies, so a push is skipped and a reply is matched by
+ * `id`. Any failure -- a timeout, a closed connection, a reply that does not
+ * match, an aborted pass -- fails the request in flight and takes the
+ * connection down with it: a stream the relay can no longer line up with its
+ * requests is not reused.
+ */
+class SafehouseConnection {
+  private readonly socket: Socket;
+  private buffer = "";
+  /** The first thing that went wrong; every later request reports it. */
+  private failure: Error | null = null;
+  private pending: {
+    id: number;
+    resolve: (reply: SafehouseReply) => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+  } | null = null;
+  private readonly onAbort: () => void;
+
+  private constructor(
+    socket: Socket,
+    private readonly timeoutMs: number,
+    private readonly signal?: AbortSignal,
+  ) {
+    this.socket = socket;
+    this.onAbort = () => this.fail(new SafehouseRequestError("aborted", "transport"));
+    signal?.addEventListener("abort", this.onAbort, { once: true });
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => this.onData(chunk));
+    socket.on("error", (err) => this.fail(err));
+    socket.on("close", () =>
+      this.fail(new SafehouseRequestError("safehoused closed the connection", "closed")),
+    );
+  }
+
+  /**
+   * Connect and complete the mandatory `hello` handshake. Rejects with a
+   * `relay: ...` message when the daemon cannot be reached or refuses the
+   * persona; either way nothing is left open.
+   */
+  static async open(config: SafehouseRelayConfig, signal?: AbortSignal): Promise<SafehouseConnection> {
+    let socket: Socket;
+    try {
+      socket = await connectUnixSocket(config.socket, config.timeoutMs, signal);
+    } catch (err) {
+      throw signal?.aborted
+        ? new Error(`relay: safehouse ${config.socket}: pass interrupted while connecting`)
+        : unreachableError(config.socket, err);
+    }
+    const connection = new SafehouseConnection(socket, config.timeoutMs, signal);
+    const hello = await connection.request({ id: 0, op: "hello", persona: config.persona }).catch(
+      (err: Error) => {
+        connection.close();
+        throw signal?.aborted
+          ? new Error(`relay: safehouse ${config.socket}: pass interrupted during the hello handshake`)
+          : new Error(
+              `relay: safehouse ${config.socket}: hello handshake failed: ` +
+                `${err instanceof Error ? err.message : String(err)}`,
+            );
+      },
+    );
+    if (hello.ok !== true) {
+      connection.close();
+      throw new Error(
+        `relay: safehoused rejected persona "${config.persona}": ${hello.error ?? "no reason given"}`,
+      );
+    }
+    return connection;
+  }
+
+  /** Write one request line and resolve with the reply that echoes its `id`. */
+  request(request: SafehouseRequest): Promise<SafehouseReply> {
+    // The pass may have been aborted between the connection opening and now.
+    if (this.signal?.aborted && !this.failure) this.onAbort();
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.pending) return Promise.reject(new Error("relay: a safehouse request is already in flight"));
+    return new Promise<SafehouseReply>((resolve, reject) => {
+      const timer = setTimeout(
+        () => this.fail(new SafehouseRequestError(`no reply within ${this.timeoutMs}ms`, "timeout")),
+        this.timeoutMs,
+      );
+      this.pending = { id: request.id, resolve, reject, timer };
+      this.socket.write(`${JSON.stringify(request)}\n`, (err) => {
+        if (err) this.fail(err);
+      });
+    });
+  }
+
+  close(): void {
+    this.detach();
+    this.socket.destroy();
+  }
+
+  private onData(chunk: string): void {
+    this.buffer += chunk;
+    for (let nl = this.buffer.indexOf("\n"); nl >= 0; nl = this.buffer.indexOf("\n")) {
+      const line = this.buffer.slice(0, nl);
+      this.buffer = this.buffer.slice(nl + 1);
+      this.onLine(line);
+    }
+  }
+
+  private onLine(line: string): void {
+    if (this.failure) return;
+    const text = line.trim();
+    if (!text) return;
+    const bad = (why: string): void =>
+      this.fail(new SafehouseRequestError(`safehoused ${why}: ${text.slice(0, 100)}`, "transport"));
+    let reply: SafehouseReply;
+    try {
+      reply = JSON.parse(text) as SafehouseReply;
+    } catch {
+      return bad("sent a line that is not JSON");
+    }
+    if (!reply || typeof reply !== "object") return bad("sent a line that is not a JSON object");
+    // An async push of a room event: not a reply, and never ours to act on.
+    if ("event" in reply) return;
+    const pending = this.pending;
+    if (!pending || reply.id !== pending.id) {
+      return bad(`replied with id ${JSON.stringify(reply.id)} where request ${pending?.id ?? "none"} was expected`);
+    }
+    this.pending = null;
+    clearTimeout(pending.timer);
+    pending.resolve(reply);
+  }
+
+  private fail(err: Error): void {
+    const pending = this.pending;
+    this.pending = null;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.failure ??= err;
+    this.detach();
+    this.socket.destroy();
+  }
+
+  private detach(): void {
+    this.signal?.removeEventListener("abort", this.onAbort);
+  }
+}
+
+/** Connect to an `AF_UNIX` socket, giving up after `timeoutMs` or on `signal`. */
+function connectUnixSocket(socketPath: string, timeoutMs: number, signal?: AbortSignal): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new SafehouseRequestError("aborted", "transport"));
+      return;
+    }
+    const socket = createConnection(socketPath);
+    let settled = false;
+    const finish = (err: Error | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) {
+        socket.destroy();
+        reject(err);
+      } else resolve(socket);
+    };
+    const onAbort = (): void => finish(new SafehouseRequestError("aborted", "transport"));
+    const timer = setTimeout(() => finish(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // Stays attached for the connection's life: a socket with no error
+    // listener throws on the first one.
+    socket.on("error", (err) => finish(err));
+    socket.once("connect", () => finish(null));
+  });
+}
+
+/**
+ * Why the daemon's socket could not be reached, in the operator's terms.
+ * Node's own message (`connect ENOENT /path`) follows in parentheses.
+ */
+function unreachableError(socketPath: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  const detail = err instanceof Error ? err.message : String(err);
+  const cause =
+    code === "ENOENT"
+      ? "no safehouse daemon is listening there; the socket file does not exist"
+      : code === "ECONNREFUSED"
+        ? "nothing is listening there; a stopped daemon left its socket file behind"
+        : code === "EACCES" || code === "EPERM"
+          ? "this user is not permitted to connect"
+          : null;
+  return new Error(
+    `relay: safehouse ${socketPath} unreachable: ${cause ? `${cause} (${detail})` : detail}`,
+  );
+}
+
+/** The `error` of a pass whose send of message `id` failed on the wire. */
+function sendFailure(
+  config: SafehouseRelayConfig,
+  id: number,
+  err: unknown,
+  signal: AbortSignal | undefined,
+): string {
+  if (signal?.aborted) return `relay: ${config.target}: pass interrupted at message #${id}`;
+  const unknown = "whether it reached the room is unknown, so it will be sent again";
+  if (err instanceof SafehouseRequestError && err.kind === "timeout")
+    return (
+      `relay: safehouse ${config.target} did not acknowledge message #${id} within ${config.timeoutMs}ms; ` +
+      unknown
+    );
+  if (err instanceof SafehouseRequestError && err.kind === "closed")
+    return `relay: safehouse ${config.target} closed the connection before acknowledging message #${id}; ${unknown}`;
+  return `relay: safehouse ${config.target}: ${err instanceof Error ? err.message : String(err)} (message #${id})`;
+}
+
+/**
+ * `relayPass()` for the safehouse target. A pass uses one connection:
+ * `hello`, then one `send` per message, oldest first. The cursor moves to a
+ * message only once the daemon has answered `ok` for it (or the row was
+ * filtered out by `kinds`), so a failure of any kind leaves that message and
+ * everything after it to the next pass. Nothing is retried inside the pass:
+ * a daemon that is down would only make it wait longer.
+ */
+async function safehousePass(
+  db: DatabaseSync,
+  config: SafehouseRelayConfig,
+  signal: AbortSignal | undefined,
+): Promise<RelayResult> {
+  const result = newRelayResult(config.target);
+  // Before any connection is attempted, so that a daemon which is down still
+  // leaves the cursor row behind to hold its unshipped messages.
+  let token = claimOutbox(db, config.target, config.leaseMs, result);
+  if (token === null) return result;
+  let connection: SafehouseConnection | null = null;
+  try {
+    let cursor = readCursor(db, config.target);
+    result.cursor = cursor;
+    const select = db.prepare(
+      "SELECT id, sender, kind, body, ts, occurrences FROM messages WHERE id>? ORDER BY id LIMIT ?",
+    );
+    let nextId = 1;
+    for (;;) {
+      if (signal?.aborted) break;
+      const rows = select.all(cursor, config.batchSize) as unknown as MessageRow[];
+      if (!rows.length) break;
+      result.scanned += rows.length;
+      result.batches += 1;
+      // Lazily: a pass with nothing to consider never opens a socket.
+      if (!connection) {
+        try {
+          connection = await SafehouseConnection.open(config, signal);
+        } catch (err) {
+          result.status = "failed";
+          result.error = err instanceof Error ? err.message : String(err);
+          return result;
+        }
+      }
+      for (const row of rows) {
+        if (signal?.aborted) break;
+        if (!config.kinds || config.kinds.includes(row.kind)) {
+          let reply: SafehouseReply;
+          try {
+            reply = await connection.request(toSendRequest(row, config, nextId++));
+          } catch (err) {
+            result.status = "failed";
+            result.error = sendFailure(config, row.id, err, signal);
+            return result;
+          }
+          if (reply.ok !== true) {
+            result.status = "failed";
+            result.rejected += 1;
+            result.error =
+              `relay: ${config.target} rejected message #${row.id}: ${reply.error ?? "no reason given"}`;
+            return result;
+          }
+          result.shipped += 1;
+        }
+        const renewed = advanceCursorRenewing(
+          db,
+          config.target,
+          row.id,
+          token,
+          new Date().toISOString(),
+          Date.now() + config.leaseMs,
+        );
+        if (renewed === null) {
+          result.status = "failed";
+          result.error = `relay: lost the shipping lease for ${config.target} mid-pass`;
+          return result;
+        }
+        token = renewed;
+        cursor = row.id;
+        result.cursor = cursor;
+      }
+      if (rows.length < config.batchSize) break;
+    }
+    if (result.batches === 0 && result.scanned === 0) result.status = "empty";
+    return result;
+  } catch (err) {
+    result.status = "failed";
+    result.error = `relay: ${config.target}: ${err instanceof Error ? err.message : String(err)}`;
+    return result;
+  } finally {
+    connection?.close();
     try {
       releaseLease(db, config.target, token);
     } catch {
@@ -602,47 +1231,65 @@ export function relayKnownTargets(db: DatabaseSync): string[] {
  * or fail the tool call that triggered it.
  *
  * Passes are coalesced: while one is in flight, further triggers just mark
- * the outbox dirty and one follow-up pass runs when it finishes, so a burst
- * of messages costs at most two passes rather than one POST per message.
- * Config is re-read from the environment on every pass (nothing to do when
- * `SQUAD_RELAY_ENDPOINT` is unset); an invalid config is reported once on
- * stderr -- stdout is the MCP transport -- and otherwise ignored.
+ * the outbox dirty and one follow-up round runs when it finishes, so a burst
+ * of messages costs at most two rounds rather than one POST per message.
+ * Config is re-read from the environment on every round (nothing to do when
+ * neither `SQUAD_RELAY_ENDPOINT` nor a safehouse target is configured); an
+ * invalid config is reported once on stderr -- stdout is the MCP transport --
+ * and otherwise ignored, for that target only: the other one still drains.
  */
 export function opportunisticRelay(
   db: DatabaseSync,
   options: {
     env?: NodeJS.ProcessEnv;
-    overrides?: Partial<RelayConfig>;
-    /** Observes each finished pass; for tests. Must not throw (it is caught if it does). */
+    overrides?: RelayOverrides;
+    /** Observes each finished pass, one per target per round; for tests. Must not throw (it is caught if it does). */
     onPass?: (result: RelayResult) => void;
   } = {},
 ): () => void {
   const env = options.env ?? process.env;
+  const targets = [
+    {
+      name: "otlp" as const,
+      read: () => relayConfigFromEnv(env, options.overrides?.otlp),
+      disabled: "relay disabled",
+    },
+    {
+      name: "safehouse" as const,
+      read: () => safehouseConfigFromEnv(env, options.overrides?.safehouse),
+      disabled: "safehouse relay disabled",
+    },
+  ];
+  const warned = { otlp: false, safehouse: false };
   let scheduled = false,
     running = false,
-    dirty = false,
-    warned = false;
+    dirty = false;
   const drain = async (): Promise<void> => {
     running = true;
     try {
       do {
         dirty = false;
-        let config: RelayConfig | null;
-        try {
-          config = relayConfigFromEnv(env, options.overrides);
-        } catch (err) {
-          if (!warned) {
-            warned = true;
-            console.error(`squad: ${err instanceof Error ? err.message : String(err)} (relay disabled)`);
+        // One target at a time: each has its own config, cursor and lease.
+        for (const target of targets) {
+          let config: RelayTargetConfig | null;
+          try {
+            config = target.read();
+          } catch (err) {
+            if (!warned[target.name]) {
+              warned[target.name] = true;
+              console.error(
+                `squad: ${err instanceof Error ? err.message : String(err)} (${target.disabled})`,
+              );
+            }
+            continue;
           }
-          return;
-        }
-        if (!config) return;
-        const result = await relayOnce(db, config);
-        try {
-          options.onPass?.(result);
-        } catch {
-          // observer errors are not the caller's problem either
+          if (!config) continue;
+          const result = await relayOnce(db, config);
+          try {
+            options.onPass?.(result);
+          } catch {
+            // observer errors are not the caller's problem either
+          }
         }
       } while (dirty);
     } finally {

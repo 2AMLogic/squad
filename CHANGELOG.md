@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.63
+
+- The relay can now target a local [safehouse](https://github.com/rjwalters/safehouse) daemon (#428). With
+  `SQUAD_RELAY_SAFEHOUSE_SOCKET` and `SQUAD_RELAY_SAFEHOUSE_ROOM` set (or `socket` and `room` in
+  `.squad/safehouse.json`), `squad relay` and a live MCP server ship each room message to that daemon's Unix
+  socket as one `envelope-v1` `send` request, addressed to everyone, for the encrypted Matrix room it owns.
+  `chat` and `handoff` messages ship as `chat` and `handoff` and `system` notices as `digest`; each body leads
+  with the squad sender and ends with `[squad.message_id=<room>/<id>]`, the key a reader de-duplicates a
+  re-sent message on. `SQUAD_RELAY_SAFEHOUSE_PERSONA` names the `hello` persona (default `squad`), which
+  safehoused must allowlist.
+- The safehouse target shares the relay cursor and lease, and its cursor advances only after the daemon
+  acknowledges a message: a missing daemon, a refused send or a lost reply leaves that message and the ones
+  after it for the next pass, held back from `squad prune`. Every pass drains every configured target, each
+  with its own cursor, and `squad relay status` lists them. A half-configured or malformed safehouse target
+  is an error, not a silent no-op. Nothing reaches `squad.db` or `.mcp.json` beyond the target's cursor key
+  and last error, and rooms without one are unchanged.
+
 ## 0.19.62
 
 - `squad prune` returns the disk space its deletions free (#419). SQLite keeps the pages of deleted rows for
