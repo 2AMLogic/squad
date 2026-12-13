@@ -381,7 +381,7 @@ Human CLI usage:
   squad doctor --room         Read-only room drift report: known unbanked work,
                                integration/outline divergence, overdue/missing
                                reviews, storage footprint (db + WAL size, top
-                               tables, uncompacted snapshots, prunable bytes),
+                               tables, uncompacted snapshots, prunable payload),
                                and chat "banked" claims that disagree with the
                                verified integration ledger. Every finding cites
                                its evidence, age and a concrete next command;

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `squad doctor --room` (`squad_room_doctor`) now includes a read-only storage breakdown (#420):
   `squad.db` and `-wal` sizes, top table byte shares via SQLite `dbstat` (falling back to
   payload-length sums when `dbstat` is unavailable), uncompacted pre-`0.19.50` `node_revisions`
-  detection, and a prunable-message byte estimate, recommending `squad node compact` and/or
+  detection, and an estimate of prunable message payload, recommending `squad node compact` and/or
   `squad prune` with concrete byte numbers.
 
 ## 0.19.58

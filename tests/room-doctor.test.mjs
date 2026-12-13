@@ -515,7 +515,9 @@ test("storage diagnostics report prunable-message byte estimate and recommend sq
   const bloat = findings(report, "storage_bloat");
   const pruneFinding = bloat.find((f) => /squad prune/.test(f.next_step));
   assert.ok(pruneFinding, `expected a storage_bloat finding recommending squad prune: ${JSON.stringify(bloat)}`);
-  assert.match(pruneFinding.evidence, /\d/);
+  assert.ok(pruneFinding.evidence.includes(`${prunable.estimated_bytes} payload bytes`));
+  assert.match(pruneFinding.next_step, /remove ~[\d.]+ KiB of message payload/i);
+  assert.match(pruneFinding.next_step, /database file may stay the same size/i);
 
   const formatted = formatRoomDoctorReport(report);
   assert.match(formatted, /squad prune/);
@@ -618,18 +620,25 @@ test("storage fallback runs automatically when dbstat throws on the connection",
   assert.ok(msgEntry && msgEntry.bytes >= 1500);
 });
 
-test("storage dbstat path prioritizes populated tables over empty schema-stub tables", (t) => {
-  const { squad } = bareRoom(t);
-  squad.send(`small-message ${"s".repeat(200)}`);
+test("storage dbstat ranking includes empty tables with more allocated bytes than messages", (t) => {
+  const { db, squad } = bareRoom(t);
+  if (!db.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'dbstat'").get()) {
+    return t.skip("SQLite was built without dbstat");
+  }
+  squad.send("room started");
 
-  const report = squad.roomDoctor();
-  assert.ok(report.storage.tables.length > 0);
-  assert.ok(
-    report.storage.tables.every((entry) => entry.row_count > 0),
-    `populated room should surface populated tables, got ${JSON.stringify(report.storage.tables)}`,
+  const { storage } = squad.roomDoctor();
+  assert.equal(storage.table_bytes_source, "dbstat");
+  const allocated = db.prepare(
+    "SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name = ?)",
   );
-  assert.ok(
-    report.storage.tables.some((entry) => entry.table === "messages"),
-    "messages should not be crowded out by empty schema tables",
-  );
+  const messageBytes = allocated.get("messages").bytes;
+  for (const table of ["integration_attempts", "message_routes"]) {
+    const bytes = allocated.get(table).bytes;
+    assert.ok(bytes > messageBytes, `${table} and its indexes occupy more pages than messages`);
+    const entry = storage.tables.find((r) => r.table === table);
+    assert.ok(entry, `expected ${table} in the top tables`);
+    assert.equal(entry.row_count, 0);
+    assert.equal(entry.bytes, bytes);
+  }
 });

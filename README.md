@@ -1179,10 +1179,11 @@ origin, age and the `squad send --reply` / `--retry` command. It reads only this
 room's routing state and never opens another room's database. It also reports a
 read-only storage breakdown (`squad.db` and `-wal` size, top table byte shares
 via SQLite `dbstat` with a payload-length fallback when `dbstat` is unavailable,
-uncompacted pre-`0.19.50` `node_revisions` snapshots, and a prunable-message
-byte estimate under `SQUAD_RETENTION_DAYS`), recommending `squad node compact`
-and/or `squad prune` with concrete byte numbers when reclaimable storage is
-present.
+and payload sizes for legacy snapshots and prunable messages). For pre-`0.19.50`
+`node_revisions`, `squad node compact` rewrites only snapshots it can reconstruct.
+The prune estimate covers message and route payload eligible for removal under
+`SQUAD_RETENTION_DAYS`. SQLite may keep the freed pages in the database file
+for reuse.
 
 ## Design notes
 

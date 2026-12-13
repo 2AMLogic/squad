@@ -142,6 +142,7 @@ export interface PrunableMessagesReport {
   older_than: string | null;
   cutoff: string | null;
   count: number;
+  /** Estimated payload in prunable messages and their removable route metadata. */
   estimated_bytes: number;
   kept_pending_deliveries: number;
   kept_unshipped: number;
@@ -180,7 +181,7 @@ export interface RoomDoctorInput {
   crossRoomRequests?: CrossRoomRequestView[];
   /** Stored cross-room replies whose delivery is still pending (#144). */
   pendingDeliveries?: PendingDeliveryView[];
-  /** Read-only storage footprint and reclaimable-space diagnostics. */
+  /** Read-only storage footprint, legacy snapshot payload and prunable message payload. */
   storage?: RoomStorageReport;
 }
 
@@ -538,8 +539,7 @@ function tableBreakdownViaDbstat(
               SUM(d.pgsize) AS bytes
          FROM dbstat d
          LEFT JOIN sqlite_master m ON m.name = d.name
-        GROUP BY tbl
-        ORDER BY bytes DESC, tbl ASC`,
+        GROUP BY tbl`,
     )
     .all() as unknown as Array<{ tbl: string; bytes: number }>;
   const userSet = new Set(userTables);
@@ -551,10 +551,8 @@ function tableBreakdownViaDbstat(
       row_count: tableRowCount(db, r.tbl),
     }));
   const totalBytes = measured.reduce((acc, r) => acc + r.bytes, 0);
-  const nonEmpty = measured.filter((r) => r.row_count > 0);
-  const ranked = nonEmpty.length ? nonEmpty : measured;
-  ranked.sort((a, b) => b.bytes - a.bytes || b.row_count - a.row_count || a.table.localeCompare(b.table));
-  return ranked.slice(0, topTables).map((r) => ({
+  measured.sort((a, b) => b.bytes - a.bytes || b.row_count - a.row_count || a.table.localeCompare(b.table));
+  return measured.slice(0, topTables).map((r) => ({
     table: r.table,
     bytes: r.bytes,
     share_pct: roundShare(r.bytes, totalBytes),
@@ -878,7 +876,7 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
         summary: `${legacy.count} uncompacted pre-0.19.50 node_revisions snapshot(s) hold ${formatBytes(legacy.payload_bytes)} (${legacy.payload_bytes} bytes).`,
         evidence: `node_revisions has ${legacy.count} of ${legacy.total_revisions} revision(s) embedding full evidence/transition lists (${legacy.payload_bytes} payload bytes, ${formatBytes(legacy.payload_bytes)}; room total ${formatBytes(storage.total_bytes)} = ${formatBytes(storage.db_bytes)} db + ${formatBytes(storage.wal_bytes)} WAL).`,
         age_ms: legacy.oldest_ts ? now - Date.parse(legacy.oldest_ts) : null,
-        next_step: `Run 'squad node compact' to rewrite ${legacy.count} legacy revision(s) (~${formatBytes(legacy.payload_bytes)} payload) and reclaim freed pages.`,
+        next_step: `Run 'squad node compact' to check ~${formatBytes(legacy.payload_bytes)} of candidate snapshots against the stored evidence and transitions. It rewrites matching snapshots and preserves snapshots it cannot reconstruct.`,
       });
     }
     const prunable = storage.prunable_messages;
@@ -893,10 +891,10 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
       findings.push({
         category: "storage_bloat",
         severity: prunable.estimated_bytes >= PRUNE_WARNING_BYTES ? "warning" : "info",
-        summary: `${prunable.count} message(s) older than ${prunable.older_than} (~${formatBytes(prunable.estimated_bytes)}, ${prunable.estimated_bytes} bytes) can be pruned.`,
+        summary: `${prunable.count} message(s) older than ${prunable.older_than} can be pruned (~${formatBytes(prunable.estimated_bytes)} of payload).`,
         evidence: `${prunable.count} prunable message(s) before ${prunable.cutoff} totaling ~${prunable.estimated_bytes} payload bytes (${formatBytes(prunable.estimated_bytes)})${heldSuffix}; room total ${formatBytes(storage.total_bytes)}.`,
         age_ms: prunable.oldest_ts ? now - Date.parse(prunable.oldest_ts) : null,
-        next_step: `Preview with 'squad prune --dry-run' and reclaim ~${formatBytes(prunable.estimated_bytes)} across ${prunable.count} message(s) with 'squad prune'.`,
+        next_step: `Preview with 'squad prune --dry-run', then run 'squad prune' to remove ~${formatBytes(prunable.estimated_bytes)} of message payload, including associated route data. SQLite can reuse freed pages, so the database file may stay the same size.`,
       });
     }
   }
@@ -1006,7 +1004,7 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
       ].filter(Boolean);
       const heldNote = held.length ? `; held: ${held.join(", ")}` : "";
       lines.push(
-        `  prunable messages (older than ${prunable.older_than}): ${prunable.count} (~${formatBytes(prunable.estimated_bytes)}, ${prunable.estimated_bytes} bytes${heldNote})`,
+        `  prunable messages (older than ${prunable.older_than}): ${prunable.count} (~${formatBytes(prunable.estimated_bytes)}, ${prunable.estimated_bytes} payload bytes${heldNote})`,
       );
     }
     lines.push("");
