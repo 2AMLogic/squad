@@ -1438,7 +1438,7 @@ export interface SafehouseSyncOutcome {
   inserted: number;
   /** Pulled again, an echo of this room's own send, or already stored under its event id. */
   deduped: number;
-  /** Another room's mail, a redaction notice, or not a usable envelope of the supported version. */
+  /** Another room's mail, an applied redaction notice, or not a usable envelope of the supported version. */
   ignored: number;
   /** Entries the daemon still holds because the pull stopped early. */
   remaining: number;
@@ -1460,10 +1460,16 @@ type ParsedInboundEntry =
       kind: "echo";
       eventId: string;
       localMessageId: number;
+    }
+  | {
+      /** A Matrix redaction: removes the inbound copy of `redacts` in this room. */
+      kind: "redact";
+      eventId: string;
+      redacts: string;
     };
 
 /** Why a `check` entry is skipped without touching `safehouse_events`. */
-type IgnoredReason = "redaction" | "unsupported";
+type IgnoredReason = "unsupported";
 type DeferredEntry = { kind: "defer"; roomId: string; eventId: string };
 
 export interface SafehouseSyncOptions {
@@ -1534,8 +1540,9 @@ function inboundKind(type: string): MessageKind {
 
 /**
  * Read one `check` entry. The daemon files every room's mail into the
- * persona's mailbox, so an entry of another room is out of scope here; a
- * redaction notice carries no message to insert. A body that ends in this
+ * persona's mailbox, so an entry of another room is deferred here; a
+ * redaction notice removes the stored copy of the event it redacts (a
+ * redaction of another room is deferred like any other mail). A body that ends in this
  * room's own idempotency tag is an echo of a send the relay made, kept out
  * whether or not its send reply was ever recorded (a reply can be lost while
  * the event still reached the room); another room's tag is stripped from the
@@ -1548,11 +1555,21 @@ function readInboundEntry(
 ): ParsedInboundEntry | DeferredEntry | IgnoredReason {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unsupported";
   const entry = raw as Record<string, unknown>;
-  if (entry.redaction != null) return "redaction";
   const entryRoom = typeof entry.room_id === "string" ? entry.room_id.trim() : "";
   if (!/^!\S+$/.test(entryRoom)) return "unsupported";
   const eventId = typeof entry.event_id === "string" ? entry.event_id.trim() : "";
   if (!eventId || eventId.length > 255 || hasControlCharacter(eventId)) return "unsupported";
+  if (entry.redaction != null) {
+    const redaction = entry.redaction;
+    const redacts =
+      redaction && typeof redaction === "object" && !Array.isArray(redaction)
+        ? (redaction as Record<string, unknown>).redacts
+        : null;
+    const target = typeof redacts === "string" ? redacts.trim() : "";
+    if (!target || target.length > 255 || hasControlCharacter(target)) return "unsupported";
+    if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId };
+    return { kind: "redact", eventId, redacts: target };
+  }
   const envelope =
     entry.envelope && typeof entry.envelope === "object" && !Array.isArray(entry.envelope)
       ? (entry.envelope as Record<string, unknown>)
@@ -1593,6 +1610,7 @@ function ingestInboundPage(
   seen: StatementSync,
   insertMessage: StatementSync,
   insertEvent: StatementSync,
+  redactEvent: StatementSync,
   batch: ParsedInboundEntry[],
   roomId: string,
   target: string,
@@ -1612,6 +1630,11 @@ function ingestInboundPage(
   try {
     const ts = new Date().toISOString();
     for (const item of batch) {
+      if (item.kind === "redact") {
+        // Idempotent on replay. The event row stays, so the original never comes back.
+        redactEvent.run(roomId, item.redacts);
+        continue;
+      }
       if (seen.get(roomId, item.eventId)) {
         deduped += 1;
         continue;
@@ -1663,6 +1686,10 @@ export async function syncSafehouseInbound(
       "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
         "VALUES (?, ?, ?, ?, ?, ?)",
     );
+    const redactEvent = db.prepare(
+      "DELETE FROM messages WHERE id IN (SELECT message_id FROM safehouse_events " +
+        "WHERE room_id = ? AND remote_event_id = ? AND direction = 'inbound' AND message_id IS NOT NULL)",
+    );
     await withSafehouseInbox(config.socket, config.persona, config.timeoutMs, options.signal, async (inbox) => {
       const receive = (entries: unknown[]) => {
         // The first outbound send may have created the source while this page was in flight.
@@ -1677,12 +1704,13 @@ export async function syncSafehouseInbound(
             deferred.push({ ...parsed, raw, index });
             result.ignored++;
           } else {
+            if (parsed.kind === "redact") result.ignored++;
             batch.push(parsed);
           }
         }
         const blocked = queueDeferred(inbox, deferred);
         const { insertedIds, deduped } = ingestInboundPage(
-          db, seen, insertMessage, insertEvent, batch, session.roomId, config.target,
+          db, seen, insertMessage, insertEvent, redactEvent, batch, session.roomId, config.target,
         );
         result.inserted += insertedIds.length;
         result.deduped += deduped;

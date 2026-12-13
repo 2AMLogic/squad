@@ -1209,7 +1209,7 @@ test("qualifySafehouseSender always yields qualified <from>@<host-or-matrix> att
   }
 });
 
-test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, maps kinds, and skips redactions", async (t) => {
+test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, maps kinds, and applies redactions", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
   const config = configFor(daemon);
@@ -1265,17 +1265,11 @@ test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, m
     .prepare("SELECT sender, kind, body, session_id FROM messages ORDER BY id ASC")
     .all()
     .map((r) => ({ ...r }));
-  assert.equal(rows.length, 3);
-  assert.deepEqual(rows[0], {
-    sender: "alice@example.org",
-    kind: "chat",
-    body: "voice note transcript: ship it",
-    session_id: null,
-  });
-  assert.equal(rows[1].sender, "codex@studio:example.org");
-  assert.equal(rows[1].kind, "handoff");
-  assert.ok(rows[1].body.includes("actual handoff prose"));
-  assert.deepEqual(rows[2], {
+  assert.equal(rows.length, 2, "the redacted chat is removed");
+  assert.equal(rows[0].sender, "codex@studio:example.org");
+  assert.equal(rows[0].kind, "handoff");
+  assert.ok(rows[0].body.includes("actual handoff prose"));
+  assert.deepEqual(rows[1], {
     sender: "loom_daemon@studio:example.org",
     kind: "system",
     body: "loom_daemon@studio:example.org: nightly summary",
@@ -1291,6 +1285,36 @@ test("syncSafehouseInbound pulls pending envelopes, scopes to configured room, m
     { room_id: ROOM_ID, remote_event_id: "$in_handoff", direction: "inbound" },
     { room_id: ROOM_ID, remote_event_id: "$in_digest", direction: "inbound" },
   ]);
+});
+
+test("a redaction removes the imported copy and a deferred room's copy before it polls", async (t) => {
+  const a = room(t);
+  const b = room(t);
+  const daemon = await mockSafehoused(t);
+  const other = "!other:example.org";
+  daemon.state.inbox.push(
+    mailboxEntry({ event_id: "$a1", envelope: { body: "A doomed" } }),
+    mailboxEntry({ room_id: other, event_id: "$b1", envelope: { body: "B doomed" } }),
+    mailboxEntry({ event_id: "$a_keep", envelope: { body: "A kept" } }),
+    mailboxEntry({ event_id: "$redact_a", redaction: { redacts: "$a1" } }),
+    mailboxEntry({ room_id: other, event_id: "$redact_b", redaction: { redacts: "$b1" } }),
+  );
+  const first = await syncSafehouseInbound(a.db, configFor(daemon));
+  assert.equal(first.status, "ok");
+  assert.equal(first.remaining, 0);
+  assert.deepEqual(a.db.prepare("SELECT body FROM messages").all().map((r) => r.body), ["A kept"]);
+
+  daemon.state.members.room_id = other;
+  const second = await syncSafehouseInbound(b.db, configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other }));
+  assert.equal(second.status, "ok");
+  assert.deepEqual(b.db.prepare("SELECT body FROM messages").all().map((r) => r.body), []);
+
+  // Replaying the original never resurrects it.
+  daemon.state.members.room_id = ROOM_ID;
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$a1", envelope: { body: "A doomed" } }));
+  const replay = await syncSafehouseInbound(a.db, configFor(daemon));
+  assert.equal(replay.inserted, 0);
+  assert.deepEqual(a.db.prepare("SELECT body FROM messages").all().map((r) => r.body), ["A kept"]);
 });
 
 test("interleaved push lines during check are skipped and multi-page check drains over one connection", async (t) => {
