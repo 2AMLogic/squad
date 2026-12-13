@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
 import { liveNodeReviewRequests } from "./steward.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
-import { formatDuration, retentionMs } from "./retention.js";
+import { formatDuration, prunableMessageSql, retentionMs } from "./retention.js";
 
 /**
  * `squad doctor --room`: a read-only, evidence-first drift report over the
@@ -144,6 +144,7 @@ export interface PrunableMessagesReport {
   count: number;
   /** Estimated payload in prunable messages and their removable route metadata. */
   estimated_bytes: number;
+  kept_handoffs: number;
   kept_pending_deliveries: number;
   kept_unshipped: number;
   oldest_ts: string | null;
@@ -459,6 +460,7 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
       cutoff: null,
       count: 0,
       estimated_bytes: 0,
+      kept_handoffs: 0,
       kept_pending_deliveries: 0,
       kept_unshipped: 0,
       oldest_ts: null,
@@ -471,7 +473,7 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
   const floor = relayFloor ?? Number.MAX_SAFE_INTEGER;
   const old = "m.ts < ?";
   const pending = "m.id IN (SELECT message_id FROM route_deliveries WHERE status = 'pending')";
-  const prunable = `${old} AND NOT (${pending}) AND m.id <= ?`;
+  const prunable = prunableMessageSql(false);
   const rowBytes =
     "LENGTH(CAST(m.sender AS BLOB)) + LENGTH(CAST(m.kind AS BLOB)) + LENGTH(CAST(m.body AS BLOB)) + " +
     "LENGTH(CAST(m.ts AS BLOB)) + COALESCE(LENGTH(CAST(m.session_id AS BLOB)), 0)";
@@ -509,12 +511,18 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
   const keptUnshipped = db
     .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id > ?`)
     .get(cutoff, floor) as { n: number };
+  const keptHandoffs = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id <= ? AND m.kind = 'handoff'`,
+    )
+    .get(cutoff, floor) as { n: number };
 
   return {
     older_than: formatDuration(windowMs),
     cutoff,
     count: Number(stats.count),
     estimated_bytes: Number(stats.bytes) + Number(routeBytes.bytes),
+    kept_handoffs: Number(keptHandoffs.n),
     kept_pending_deliveries: Number(keptPending.n),
     kept_unshipped: Number(keptUnshipped.n),
     oldest_ts: stats.oldest_ts ?? null,
@@ -884,6 +892,9 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
     const prunable = storage.prunable_messages;
     if (prunable.count > 0 && prunable.older_than && prunable.cutoff) {
       const heldNotes = [
+        prunable.kept_handoffs
+          ? `${prunable.kept_handoffs} handoff${prunable.kept_handoffs === 1 ? "" : "s"} kept`
+          : "",
         prunable.kept_pending_deliveries
           ? `${prunable.kept_pending_deliveries} held for pending reply delivery`
           : "",
@@ -1001,6 +1012,7 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
       lines.push("  prunable messages: retention window disabled (SQUAD_RETENTION_DAYS=0)");
     } else {
       const held = [
+        prunable.kept_handoffs ? `${prunable.kept_handoffs} handoff${prunable.kept_handoffs === 1 ? "" : "s"}` : "",
         prunable.kept_pending_deliveries ? `${prunable.kept_pending_deliveries} pending delivery` : "",
         prunable.kept_unshipped ? `${prunable.kept_unshipped} unshipped` : "",
       ].filter(Boolean);

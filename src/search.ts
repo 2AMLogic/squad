@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { cardSearchTextSql } from "./db.js";
+import type { MessageKind } from "./core.js";
 
 /**
  * Full-history search (#417): `squad search` and the `squad_search` MCP tool.
@@ -20,8 +21,8 @@ import { cardSearchTextSql } from "./db.js";
  * that costs two row counts.
  */
 
-/** What a search looks through: the two message kinds, and Science Cards. */
-export const SEARCH_KINDS = ["chat", "system", "card"] as const;
+/** What a search looks through: the message kinds, and Science Cards. */
+export const SEARCH_KINDS = ["chat", "system", "handoff", "card"] as const;
 export type SearchKind = (typeof SEARCH_KINDS)[number];
 
 /** Hits per source when `limit` is not given, and the most a search returns. */
@@ -29,7 +30,7 @@ export const DEFAULT_SEARCH_LIMIT = 20;
 export const MAX_SEARCH_LIMIT = 100;
 
 export const SEARCH_USAGE =
-  "usage: squad search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json] " +
+  "usage: squad search <query> [--kind chat,system,handoff,card] [--sender <persona>] [--limit N] [--json] " +
   "(search every stored message and Science Card, including what has aged past the retention window; " +
   "every word must appear, word* matches a prefix and \"...\" a phrase; a read that moves no cursor)";
 
@@ -282,7 +283,7 @@ export interface MessageHit {
   id: number;
   ts: string;
   sender: string;
-  kind: "chat" | "system";
+  kind: MessageKind;
   /** The passage around the match, each matched term wrapped in `[` `]`. */
   snippet: string;
 }
@@ -318,7 +319,7 @@ interface MessageRow {
   id: number;
   ts: string;
   sender: string;
-  kind: "chat" | "system";
+  kind: MessageKind;
   snippet: string;
 }
 
