@@ -311,24 +311,35 @@ test("the operator's own CLI call reads a sibling room with no policy, on search
   }
 });
 
-test("a repo and its symlinked .squad return the same messages and source room", () => {
+test("a repo and its symlinked .squad resolve relative read permissions from the repo root", async () => {
   const team = callerRoom("team");
   const storage = callerRoom("storage");
   const reader = callerRoom("reader");
   const teamData = join(storage, "room-data");
+  const clients = [];
   try {
     renameSync(roomOf(team), teamData);
     symlinkSync(teamData, roomOf(team), "dir");
-    for (const repo of [team, storage]) policy(repo, { allow_context_reads_from: [reader] });
+    for (const repo of [team, storage]) policy(repo, { allow_context_reads_from: [relative(repo, reader)] });
 
+    const client = await connect(reader, clients);
     const query = ["query", "SELECT body FROM messages WHERE kind = 'chat'", "--json"];
     for (const target of [team, roomOf(team)]) {
       const result = cli(withRoom(query, relative(reader, target)), { cwd: reader, env: { SQUAD_PERSONA: "alice" } });
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(JSON.parse(result.stdout).rows, [{ body: "team note" }], target);
       assert.equal(diagnostics(result.stderr), `squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${teamData})`);
+
+      const search = await call(client, "squad_search", { query: "team note", room: target });
+      assert.ok(search.content[0].text.includes(EXTERNAL_ROOM_NOTE));
+      assert.ok(search.content[0].text.includes(teamData));
+      assert.equal(JSON.parse(search.content[1].text).message_matches, 1);
+
+      const refused = stderrOf(withRoom(query, target), { cwd: storage, env: { SQUAD_PERSONA: "alice" } });
+      assert.match(refused, /does not allow context reads from/);
     }
   } finally {
+    await Promise.allSettled(clients.map((client) => client.close()));
     for (const repo of [team, storage, reader]) rmSync(repo, { recursive: true, force: true });
   }
 });

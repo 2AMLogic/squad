@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { canonicalRoomDir, roomDirForPath } from "./db.js";
 
 /**
@@ -57,18 +57,21 @@ const POLICY_SHAPE =
   '"allow_context_reads_from": ["<repo-path>", ...]} (any key may be omitted)';
 
 /** The canonical room an allowlist entry names. */
-function canonicalEntry(entry: string, roomDir: string): string {
-  const base = basename(roomDir) === ".squad" ? dirname(roomDir) : roomDir;
-  const abs = isAbsolute(entry) ? entry : resolve(base, entry);
+function canonicalEntry(entry: string, policyRoot: string): string {
+  const abs = resolve(policyRoot, entry);
   return roomDirForPath(abs) ?? canonicalRoomDir(abs);
 }
 
 /**
  * Load and validate a room's routing policy. Throws an actionable error for a
  * malformed file rather than guessing: a policy someone wrote to restrict a
- * room must never be silently treated as "no policy".
+ * room must never be silently treated as "no policy". If the room directory
+ * is stored outside its repo, pass the repo root to resolve relative entries.
  */
-export function loadRoutingPolicy(roomDir: string): RoutingPolicy {
+export function loadRoutingPolicy(
+  roomDir: string,
+  policyRoot = basename(roomDir) === ".squad" ? dirname(roomDir) : roomDir,
+): RoutingPolicy {
   const file = join(roomDir, ROUTING_POLICY_FILE);
   if (!existsSync(file))
     return { accept_from: null, reply_to: null, allow_context_reads_from: null, file: null };
@@ -90,7 +93,7 @@ export function loadRoutingPolicy(roomDir: string): RoutingPolicy {
     if (value === undefined) return null;
     if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v.trim()))
       fail(`"${key}" must be an array of non-empty path strings`);
-    return (value as string[]).map((entry) => canonicalEntry(entry.trim(), roomDir));
+    return (value as string[]).map((entry) => canonicalEntry(entry.trim(), policyRoot));
   };
   return {
     accept_from: list("accept_from"),
@@ -130,8 +133,8 @@ export function assertReplyAllowed(replyingRoom: string, destRoom: string): void
  * absent key denies: a room stays unreadable from outside until its owner
  * lists who may look.
  */
-export function assertContextReadAllowed(targetRoom: string, callerRoom: string): void {
-  const policy = loadRoutingPolicy(targetRoom);
+export function assertContextReadAllowed(targetRoom: string, callerRoom: string, repoRoot?: string): void {
+  const policy = loadRoutingPolicy(targetRoom, repoRoot);
   const caller = canonicalRoomDir(callerRoom);
   const list = policy.allow_context_reads_from;
   if (list?.includes(caller)) return;

@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
-import { canonicalRoomDir, openRoomReadOnly, roomDirForPath } from "./db.js";
+import { canonicalRoomDir, openRoomReadOnly, roomLocationForPath } from "./db.js";
 import { assertContextReadAllowed, roomLabel } from "./routing.js";
 
 /**
@@ -58,7 +58,7 @@ export interface ContextRoomOptions {
  * itself. Directory symlinks resolve to their targets. A path with no
  * existing room raises an error before anything is created.
  */
-export function resolveRoomPath(path: string, opts: Pick<ContextRoomOptions, "flag" | "usage"> = {}): string {
+function resolveRoomLocation(path: string, opts: Pick<ContextRoomOptions, "flag" | "usage">) {
   const flag = opts.flag ?? "--room";
   const usage = opts.usage ? `\n${opts.usage}` : "";
   if (!path?.trim()) throw new Error(`${flag} needs the path of a repo or a directory inside it${usage}`);
@@ -70,11 +70,15 @@ export function resolveRoomPath(path: string, opts: Pick<ContextRoomOptions, "fl
     // Not there at all: reported by the check below.
   }
   if (!isDir) throw new Error(`${flag} path is not a directory: ${abs}${usage}`);
-  const dir = roomDirForPath(abs);
-  if (!dir) throw new Error(`${flag} path is not inside a repo: ${abs}${usage}`);
-  if (!existsSync(join(dir, "squad.db")))
-    throw new Error(`no squad room at ${dir}; a cross-room read never creates one${usage}`);
-  return dir;
+  const room = roomLocationForPath(abs);
+  if (!room) throw new Error(`${flag} path is not inside a repo: ${abs}${usage}`);
+  if (!existsSync(join(room.dir, "squad.db")))
+    throw new Error(`no squad room at ${room.dir}; a cross-room read never creates one${usage}`);
+  return room;
+}
+
+export function resolveRoomPath(path: string, opts: Pick<ContextRoomOptions, "flag" | "usage"> = {}): string {
+  return resolveRoomLocation(path, opts).dir;
 }
 
 /**
@@ -92,9 +96,9 @@ export function resolveContextRoom(
   callerRoom: string,
   opts: ContextRoomOptions = {},
 ): ExternalRoom | null {
-  const dir = resolveRoomPath(path, opts);
+  const { dir, repoRoot } = resolveRoomLocation(path, opts);
   if (dir === canonicalRoomDir(callerRoom)) return null;
-  if (!opts.operator) assertContextReadAllowed(dir, callerRoom);
+  if (!opts.operator) assertContextReadAllowed(dir, callerRoom, repoRoot);
   return { dir, label: roomLabel(dir) };
 }
 
