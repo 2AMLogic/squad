@@ -977,7 +977,7 @@ export function openDbReadOnly(): DatabaseSync {
   try {
     const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
     if (version.user_version !== SCHEMA_VERSION)
-      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying doctor --room.`);
+      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
     db.exec("PRAGMA busy_timeout = 5000");
     return db;
   } catch (error) {

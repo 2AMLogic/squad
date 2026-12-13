@@ -1296,9 +1296,14 @@ export async function runCli(argv: string[]): Promise<void> {
     // a persona name in `agent_identities` for a caller that only looked (#418).
     warnReplyGap();
     const opts = parseReadAroundArgs(rest);
-    const slice = new Squad(openDb(), "human").readContext(opts.id, opts.context);
-    if (opts.json) console.log(JSON.stringify(slice, null, 2));
-    else process.stdout.write(formatReadContext(slice));
+    const db = openDbReadOnly();
+    try {
+      const slice = new Squad(db, "human").readContext(opts.id, opts.context);
+      if (opts.json) console.log(JSON.stringify(slice, null, 2));
+      else process.stdout.write(formatReadContext(slice));
+    } finally {
+      db.close();
+    }
     return;
   }
 

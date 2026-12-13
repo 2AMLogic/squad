@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -230,12 +230,12 @@ test("readContext leaves presence leases and read cursors untouched", () => {
 
 // --- CLI -------------------------------------------------------------------
 
-function squad(args, env = {}) {
+function squad(args, env = {}, cwd = scratch) {
   const e = { ...process.env };
   for (const key of Object.keys(e))
     if (key.startsWith("SQUAD_") || HARNESS_MARKERS.includes(key)) delete e[key];
   Object.assign(e, env);
-  return spawnSync(process.execPath, [entry, ...args], { cwd: scratch, env: e, encoding: "utf8" });
+  return spawnSync(process.execPath, [entry, ...args], { cwd, env: e, encoding: "utf8" });
 }
 
 /** A room with nine messages from `bob`, posted through the CLI. */
@@ -344,6 +344,35 @@ test("squad read --around: an unknown id and bad arguments exit 1 and say why", 
     assert.equal(r.stdout, "", args.join(" "));
     assert.match(r.stderr, /usage: squad read/, args.join(" "));
   }
+});
+
+test("squad read --around reads committed history while another connection holds a WAL write transaction", () => {
+  const { db, ids } = seed();
+  const id = ids[4];
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("UPDATE messages SET body = ? WHERE id = ?").run("uncommitted", id);
+    const r = squad(["read", "--around", String(id), "--context", "0", "--json"], {
+      SQUAD_DIR: process.env.SQUAD_DIR,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).messages.map((m) => [m.id, m.body]), [[id, "m4"]]);
+  } finally {
+    db.close();
+  }
+});
+
+test("squad read --around in a checkout without a room leaves the checkout untouched", () => {
+  const cwd = mkdtempSync(join(scratch, "checkout-"));
+  execFileSync("git", ["init", "-q", cwd]);
+  const exclude = join(cwd, ".git", "info", "exclude");
+  const readExclude = () => existsSync(exclude) ? readFileSync(exclude, "utf8") : null;
+  const before = readExclude();
+  const r = squad(["read", "--around", "1"], {}, cwd);
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stdout, "");
+  assert.equal(existsSync(join(cwd, ".squad")), false);
+  assert.equal(readExclude(), before);
 });
 
 test("squad read --around opens no lease and moves no cursor", () => {
