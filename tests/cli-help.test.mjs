@@ -28,6 +28,7 @@ const DOCUMENTED = [
   "send",
   "read",
   "search",
+  "query",
   "tail",
   "wait",
   "join",

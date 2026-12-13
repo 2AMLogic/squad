@@ -47,6 +47,17 @@ import {
   toFtsQuery,
   type SearchKind,
 } from "./search.js";
+import {
+  DEFAULT_QUERY_BYTES,
+  DEFAULT_QUERY_LIMIT,
+  MAX_QUERY_BYTES,
+  MAX_QUERY_LIMIT,
+  MIN_QUERY_BYTES,
+  QUERY_USAGE,
+  formatQueryResult,
+  queryRoomAt,
+  validateReadOnlySelect,
+} from "./query.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import {
   isSafehouseConfig,
@@ -344,6 +355,82 @@ export function parseSearchArgs(args: string[]): ParsedSearchArgs {
   return { query, kinds, sender, limit: limit ?? DEFAULT_SEARCH_LIMIT, json };
 }
 
+export interface ParsedQueryArgs {
+  sql: string;
+  limit: number;
+  offset: number;
+  maxBytes: number;
+  json: boolean;
+}
+
+export function parseQueryArgs(args: string[]): ParsedQueryArgs {
+  const parts: string[] = [];
+  let limit: number | null = null;
+  let offset: number | null = null;
+  let maxBytes: number | null = null;
+  let json = false;
+  let afterSeparator = false;
+
+  const parseNonNegInt = (raw: string | undefined): number => {
+    if (raw === undefined || !/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error(QUERY_USAGE);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(QUERY_USAGE);
+    return n;
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (afterSeparator) {
+      parts.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (a === "--json") {
+      json = true;
+    } else if (a === "--limit" || a.startsWith("--limit=")) {
+      if (limit !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--limit" ? args[++i] : a.slice("--limit=".length);
+      const n = parseNonNegInt(raw);
+      if (n < 1 || n > MAX_QUERY_LIMIT) {
+        throw new Error(`squad query: --limit must be an integer from 1 to ${MAX_QUERY_LIMIT}\n${QUERY_USAGE}`);
+      }
+      limit = n;
+    } else if (a === "--offset" || a.startsWith("--offset=")) {
+      if (offset !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--offset" ? args[++i] : a.slice("--offset=".length);
+      offset = parseNonNegInt(raw);
+    } else if (a === "--max-bytes" || a.startsWith("--max-bytes=")) {
+      if (maxBytes !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--max-bytes" ? args[++i] : a.slice("--max-bytes=".length);
+      const n = parseNonNegInt(raw);
+      if (n < MIN_QUERY_BYTES || n > MAX_QUERY_BYTES) {
+        throw new Error(
+          `squad query: --max-bytes must be an integer from ${MIN_QUERY_BYTES} to ${MAX_QUERY_BYTES}\n${QUERY_USAGE}`,
+        );
+      }
+      maxBytes = n;
+    } else if (/^(--[^\s]+|-[a-zA-Z][^\s]*)$/.test(a)) {
+      throw new Error(QUERY_USAGE);
+    } else {
+      parts.push(a);
+    }
+  }
+
+  const sql = parts.join(" ").trim();
+  if (!sql) throw new Error(QUERY_USAGE);
+  validateReadOnlySelect(sql);
+  return {
+    sql,
+    limit: limit ?? DEFAULT_QUERY_LIMIT,
+    offset: offset ?? 0,
+    maxBytes: maxBytes ?? DEFAULT_QUERY_BYTES,
+    json,
+  };
+}
+
 /** claim/release take exactly one path token; flags and stray words are usage errors. */
 function singlePathArg(args: string[], usage: string): string {
   if (args.length !== 1) throw new Error(usage);
@@ -379,6 +466,7 @@ const COMMAND_USAGE: Record<string, string> = {
     "usage: squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json] (delete messages, expired " +
     "cross-room requests and stale claims older than the window, default SQUAD_RETENTION_DAYS; " +
     "duration like 3d, 36h, 2w; keeps kind='handoff' messages unless --include-handoffs is passed)",
+  query: QUERY_USAGE,
   read:
     "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor) | " +
     "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease)",
@@ -443,6 +531,16 @@ Human CLI usage:
                                 word must appear; word* matches a prefix
                                 and "..." a phrase. Reads only: no cursor
                                 or presence is touched
+  squad query "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json]
+                                Run one read-only SQL SELECT against the room
+                                over a dedicated read-only connection
+                                (readOnly: true, PRAGMA query_only = 1).
+                                Rejects writes, ATTACH and multiple statements;
+                                bounds rows (default 100, max 1000) and
+                                serialized bytes (default 65536, max 1048576),
+                                with deterministic --offset pagination
+                                reporting next_offset when more rows remain.
+                                Touches no cursor, presence or room state
   squad tail                  Follow the room live (Ctrl-C to stop)
   squad join --as <label> [--json]
                                Shell-only agents: mint a unique persona, open
@@ -1541,6 +1639,13 @@ export async function runCli(argv: string[]): Promise<void> {
     } finally {
       db.close();
     }
+    return;
+  }
+
+  if (cmd === "query") {
+    const opts = parseQueryArgs(rest);
+    const result = queryRoomAt(squadDir(), opts.sql, opts);
+    process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatQueryResult(result));
     return;
   }
 
