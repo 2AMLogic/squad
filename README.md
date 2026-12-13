@@ -1123,7 +1123,10 @@ same path as an optional `room` argument. `squad query` is CLI-only, so its
   Entries are paths resolved and canonicalized exactly like the send policies
   above. With the file absent or the key omitted, every agent read is refused
   with an error that names the file and the list to add; an empty list refuses
-  everyone. A malformed file is an error, never "no policy".
+  everyone. A malformed file is an error, never "no policy". So is a key the
+  reading build does not know: a policy file is read by whichever squad build
+  acts on it, so upgrade the builds that send into a room before adding this
+  key there, or their cross-room sends fail closed with `unknown key`.
 - **Strictly read-only.** The target is opened with `readOnly: true` and
   `PRAGMA query_only = 1`. No directory or database is created (a missing room
   is an error), no `sessions` row or presence lease is opened there, and no
