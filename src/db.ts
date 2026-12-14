@@ -1,8 +1,11 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, statSync, writeFileSync, type BigIntStats,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1014,6 +1017,11 @@ export function canonicalRoomDir(dir: string): string {
   }
 }
 
+/** SQLite places journals beside the resolved database file, including through a file symlink. */
+export function canonicalRoomDbPath(dir: string): string {
+  return canonicalRoomDir(join(dir, "squad.db"));
+}
+
 /**
  * Locate the owning repo and canonical room for a repo, a directory inside
  * it, or its explicit `.squad` path. A checkout can share another checkout's
@@ -1119,25 +1127,62 @@ function openQueryConnection(file: string): DatabaseSync {
   }
 }
 
-/** Run a synchronous, repeatable read without creating sidecars in an idle room. */
+function readStamp(file: string): BigIntStats | undefined {
+  return statSync(file, { bigint: true, throwIfNoEntry: false });
+}
+
+function sameReadStamp(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return after.dev === before.dev && after.ino === before.ino &&
+    after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs && after.size === before.size;
+}
+
+/** Run a synchronous, repeatable read without creating sidecars in the source room. */
 export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
-  const file = join(dir, "squad.db");
-  const journalExists = () => existsSync(file + "-wal") || existsSync(file + "-journal");
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = statSync(file, { bigint: true, throwIfNoEntry: false });
+    const file = canonicalRoomDbPath(dir);
+    const before = readStamp(file);
     if (!before) throw new Error(`no squad room at ${dir}; no room was created`);
-    // A normal SQLite reader sees live WAL commits, but can create -wal and
-    // -shm in a checkpointed room. Only use immutable mode for a journal-free
-    // read, and validate the whole operation since that mode skips locking.
-    const useJournal = journalExists();
-    const unchanged = () => {
-      if (useJournal) return true; // SQLite handles concurrent writers.
-      const after = statSync(file, { bigint: true, throwIfNoEntry: false });
-      return after && after.dev === before.dev && after.ino === before.ino &&
-        after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs &&
-        after.size === before.size && !journalExists();
-    };
-    const db = useJournal ? openRoomReadOnly(dir) : openQueryConnection(pathToFileURL(file).href + "?immutable=1");
+    const wal = readStamp(file + "-wal");
+    const rollback = readStamp(file + "-journal");
+    const unchanged = () =>
+      canonicalRoomDbPath(dir) === file &&
+      sameReadStamp(before, readStamp(file)) &&
+      sameReadStamp(wal, readStamp(file + "-wal")) &&
+      sameReadStamp(rollback, readStamp(file + "-journal"));
+
+    if (wal || rollback) {
+      // SQLite can recreate sidecars when the last writer checkpoints and exits
+      // just before a live reader's first SELECT. Copy the matching database and
+      // journal so SQLite can handle them privately. Retry if a commit,
+      // checkpoint or replacement changed either file during the copy.
+      const scratch = mkdtempSync(join(tmpdir(), "squad-read-"));
+      try {
+        const copy = join(scratch, "squad.db");
+        try {
+          copyFileSync(file, copy, constants.COPYFILE_FICLONE);
+          if (wal) copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_FICLONE);
+          if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
+        } catch (error) {
+          if (unchanged()) throw error;
+          continue;
+        }
+        if (!unchanged()) continue;
+
+        const db = openRoomReadOnly(scratch);
+        try {
+          return read(db);
+        } finally {
+          db.close();
+        }
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+
+    // A journal-free read can skip the copy. Validate after reading because
+    // SQLite's immutable mode skips locking and ignores live journals.
+    const db = openQueryConnection(pathToFileURL(file).href + "?immutable=1");
     try {
       const result = read(db);
       if (unchanged()) return result;

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { canonicalRoomDir, findRepoRoot, readRoom, squadDir } from "./db.js";
+import { canonicalRoomDbPath, canonicalRoomDir, findRepoRoot, readRoom, squadDir } from "./db.js";
 import { DEFAULT_JOIN_HANDOFFS } from "./handoff.js";
 import { resolveRoomPath } from "./room-read.js";
 
@@ -97,13 +97,13 @@ function shellPath(path: string): string {
   return `'${path.replaceAll("'", "'\"'\"'")}'`;
 }
 
-function promptCheckout(room: string, dir: string): string | undefined {
+function promptCheckout(db: string, dir: string): string | undefined {
   const absolute = resolve(dir);
   const candidates = [findRepoRoot(process.cwd()), basename(absolute) === ".squad" ? dirname(absolute) : null];
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
-      if (resolveRoomPath(candidate) === room) {
+      if (canonicalRoomDbPath(resolveRoomPath(candidate)) === db) {
         // The MCP schema trims its room argument. A trailing slash preserves
         // any literal whitespace at the end of the checkout's name.
         return candidate === candidate.trimEnd() ? candidate : `${candidate}/`;
@@ -115,7 +115,7 @@ function promptCheckout(room: string, dir: string): string | undefined {
   return undefined;
 }
 
-export function formatRoomPrompt(input: RoomPromptFormatInput, checkout?: string): string {
+export function formatRoomPrompt(input: RoomPromptFormatInput, checkout?: string, cliRoom = input.room): string {
   const goalsText = `${input.open_goals} open ${input.open_goals === 1 ? "goal" : "goals"}`;
   const handoffsBase = `${input.recent_handoffs} recent ${input.recent_handoffs === 1 ? "handoff" : "handoffs"}`;
   const handoffsText =
@@ -124,7 +124,7 @@ export function formatRoomPrompt(input: RoomPromptFormatInput, checkout?: string
       : handoffsBase;
 
   const room = pathJson(input.room);
-  const roomEnv = `SQUAD_DIR=${shellPath(input.room)}`;
+  const roomEnv = `SQUAD_DIR=${shellPath(cliRoom)}`;
   if (input.mode === "context-only") {
     const query = `"SELECT id, sender, body FROM messages WHERE kind = 'handoff' ORDER BY id DESC LIMIT ${DEFAULT_JOIN_HANDOFFS}"`;
     const crossRoom = checkout
@@ -155,12 +155,14 @@ export function buildRoomPrompt(
   dir: string = squadDir(),
   opts: { contextOnly?: boolean } = {},
 ): RoomPromptResult {
-  const room = canonicalRoomDir(dir);
-  const db = join(room, "squad.db");
+  const cliRoom = canonicalRoomDir(dir);
+  const db = canonicalRoomDbPath(cliRoom);
+  // A renamed database still needs its alias directory to be openable by Squad.
+  const room = basename(db) === "squad.db" ? dirname(db) : cliRoom;
   const mode: PromptMode = opts.contextOnly ? "context-only" : "read-write";
-  const counts = inspectPromptCounts(room);
-  const checkout = opts.contextOnly && counts.room_exists ? promptCheckout(room, dir) : undefined;
-  const prompt = formatRoomPrompt({ room, mode, ...counts }, checkout);
+  const counts = inspectPromptCounts(cliRoom);
+  const checkout = opts.contextOnly && counts.room_exists ? promptCheckout(db, dir) : undefined;
+  const prompt = formatRoomPrompt({ room, mode, ...counts }, checkout, cliRoom);
   return {
     room,
     db,

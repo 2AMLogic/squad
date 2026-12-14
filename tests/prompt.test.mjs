@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -17,6 +18,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(repoRoot, "dist", "index.js");
@@ -486,6 +489,110 @@ test("an idle room read retries if a writer checkpoints during the read", () => 
   assert.equal(calls, 2);
   assert.deepEqual(readdirSync(room), ["squad.db"]);
 });
+
+for (const readOnly of [false, true]) {
+  test(`a live reader leaves a ${readOnly ? "read-only" : "writable"} room clean when its last writer closes before SELECT`, (t) => {
+    const room = join(scratch, `closing-writer-${readOnly}`);
+    process.env.SQUAD_DIR = room;
+    const writer = openDb();
+    let writerClosed = false;
+    t.after(() => {
+      if (!writerClosed) writer.close();
+      chmodSync(room, 0o700);
+    });
+    new Squad(writer, "alice").goalAdd("Goal committed before the writer closes");
+    assert.ok(existsSync(join(room, "squad.db-wal")));
+
+    const count = readRoom(room, (reader) => {
+      writer.close();
+      writerClosed = true;
+      assert.deepEqual(readdirSync(room), ["squad.db"]);
+      if (readOnly) chmodSync(room, 0o555);
+      return reader.prepare("SELECT COUNT(*) AS count FROM goals").get().count;
+    });
+    assert.equal(count, 1);
+    assert.deepEqual(readdirSync(room), ["squad.db"]);
+  });
+}
+
+for (const filename of ["squad.db", "renamed.sqlite"]) {
+  test(`file symlink to ${filename} preserves live WAL reads and MCP room selection`, async () => {
+    const repo = makeGitRepo("file-symlink");
+    const caller = makeGitRepo("file-symlink-caller");
+    const room = join(repo, ".squad");
+    const storage = join(scratch, `file-symlink-storage-${++seq}`);
+    process.env.SQUAD_DIR = storage;
+    openDb().close();
+    const target = join(storage, filename);
+    if (filename !== "squad.db") renameSync(join(storage, "squad.db"), target);
+    mkdirSync(room);
+    symlinkSync(target, join(room, "squad.db"));
+    writeFileSync(join(room, "routing.json"), JSON.stringify({ allow_context_reads_from: [caller] }));
+
+    process.env.SQUAD_DIR = room;
+    const writer = openDb();
+    const client = new Client({ name: "symlink-test", version: "1" });
+    try {
+      const alice = new Squad(writer, "alice");
+      alice.goalAdd("Checkpointed goal");
+      alice.send("Checkpointed handoff", "handoff");
+      writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      alice.goalAdd("Uncheckpointed goal");
+      alice.send("Uncheckpointed handoff", "handoff");
+      assert.ok(statSync(target + "-wal").size > 0);
+      assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
+
+      const prompt = cli(["prompt", "--json"], { cwd: repo });
+      assert.equal(prompt.status, 0, prompt.stderr);
+      const data = JSON.parse(prompt.stdout);
+      assert.equal(data.open_goals, 2);
+      assert.equal(data.recent_handoffs, 2);
+      assert.equal(data.db, target);
+      assert.equal(data.room, filename === "squad.db" ? storage : room);
+      const consult = cli(["prompt", "--context-only"], { cwd: repo });
+      assert.equal(consult.status, 0, consult.stderr);
+      for (const query of [
+        runFixtureCommand(consult.stdout, localQuery, {
+          path: room,
+          quotedPath: `'${room.replaceAll("'", "'\"'\"'")}'`,
+          cwd: caller,
+        }),
+        runFixtureCommand(consult.stdout, crossRoomQuery, {
+          path: repo,
+          quotedPath: `'${repo.replaceAll("'", "'\"'\"'")}'`,
+          cwd: caller,
+          env: { SQUAD_PERSONA: "reviewer" },
+        }),
+      ]) {
+        assert.equal(query.status, 0, query.stderr);
+        assert.deepEqual(JSON.parse(query.stdout).rows.map((row) => row.body), [
+          "Uncheckpointed handoff",
+          "Checkpointed handoff",
+        ]);
+      }
+
+      await client.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [entry],
+        cwd: repo,
+        env: cliEnv({ SQUAD_DIR: room }),
+        stderr: "pipe",
+      }));
+      const sessionCount = () => writer.prepare("SELECT COUNT(*) AS count FROM sessions").get().count;
+      const beforeJoin = sessionCount();
+      const wrong = await client.callTool({ name: "squad_join", arguments: { expected_room: join(caller, ".squad") } });
+      assert.equal(wrong.isError, true);
+      assert.equal(sessionCount(), beforeJoin);
+      const args = JSON.parse(data.prompt.match(/`(\{"expected_room":.*?\})`/)[1]);
+      const joined = await client.callTool({ name: "squad_join", arguments: args });
+      assert.ok(!joined.isError, JSON.stringify(joined.content));
+      assert.equal(sessionCount(), beforeJoin + 1);
+    } finally {
+      await client.close();
+      writer.close();
+    }
+  });
+}
 
 test("squad prompt is strictly read-only on a live WAL room and leaves zero write footprint", () => {
   const repo = makeGitRepo("readonly");
