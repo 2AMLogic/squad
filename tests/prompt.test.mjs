@@ -533,47 +533,44 @@ test("a reader keeps a committed snapshot while the WAL writer continues appendi
   }
 });
 
-test("an active room stays readable when the scratch filesystem cannot hold a copy", (t) => {
-  const room = join(scratch, "scratch-full");
+test("prompt, local and authorized cross-room queries read a live WAL with unavailable TMPDIR", (t) => {
+  const repo = makeGitRepo("scratch-unavailable");
+  const caller = makeGitRepo("scratch-caller");
+  const room = join(repo, ".squad");
   process.env.SQUAD_DIR = room;
   const writer = openDb();
   t.after(() => writer.close());
   writer.exec("PRAGMA wal_autocheckpoint = 0");
   new Squad(writer, "alice").goalAdd("Only goal");
+  writeFileSync(join(room, "routing.json"), JSON.stringify({ allow_context_reads_from: [caller] }));
   const before = readdirSync(room).sort();
   assert.ok(before.includes("squad.db-wal"), "the writer's WAL must be live");
-
-  const copyFile = fs.copyFileSync;
-  const mkdtemp = fs.mkdtempSync;
-  const noSpace = () => Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
-  const count = (db) => db.prepare("SELECT COUNT(*) AS n FROM goals").get().n;
-  try {
-    // The database copy itself runs out of space.
-    let copies = 0;
-    t.mock.method(fs, "copyFileSync", () => { copies++; throw noSpace(); });
-    syncBuiltinESMExports();
-    assert.equal(readRoom(room, count), 1);
-    assert.equal(copies, 1);
-    t.mock.restoreAll();
-
-    // Not even the scratch directory can be created.
-    t.mock.method(fs, "mkdtempSync", () => { throw noSpace(); });
-    syncBuiltinESMExports();
-    assert.equal(readRoom(room, count), 1);
-    t.mock.restoreAll();
-
-    // Other copy failures are still reported.
-    t.mock.method(fs, "copyFileSync", () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); });
-    syncBuiltinESMExports();
-    assert.throws(() => readRoom(room, count), /EACCES/);
-  } finally {
-    t.mock.restoreAll();
-    fs.copyFileSync = copyFile;
-    fs.mkdtempSync = mkdtemp;
-    syncBuiltinESMExports();
+  const readOnlyTemp = join(scratch, "read-only-tmp");
+  mkdirSync(readOnlyTemp, { mode: 0o555 });
+  t.after(() => chmodSync(readOnlyTemp, 0o700));
+  const runtime = mkdtempSync(join(scratch, "runtime-"));
+  const sql = "SELECT COUNT(*) AS n FROM goals";
+  for (const temp of [readOnlyTemp, join(scratch, "missing-tmp")]) {
+    const env = { TMPDIR: temp, XDG_RUNTIME_DIR: runtime, SQUAD_PERSONA: "reviewer" };
+    const prompt = cli(["prompt", "--context-only", "--json"], { cwd: repo, env });
+    assert.equal(prompt.status, 0, prompt.stderr);
+    assert.equal(JSON.parse(prompt.stdout).open_goals, 1);
+    for (const result of [
+      cli(["query", sql, "--json"], { cwd: repo, env }),
+      cli(["query", "--room", repo, sql, "--json"], { cwd: caller, env }),
+    ]) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).rows, [{ n: 1 }]);
+    }
+    assert.deepEqual(readdirSync(runtime), []);
+    assert.deepEqual(readdirSync(room).sort(), before);
   }
-  assert.deepEqual(readdirSync(room).sort(), before);
-  assert.equal(count(writer), 1);
+
+  // Permission errors reading the source still reach the caller.
+  t.mock.method(fs, "copyFileSync", () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.throws(() => readRoom(room, () => assert.fail("source copy failed")), { code: "EACCES" });
 });
 
 test("local and authorized cross-room queries expose the selected room's native SQLite metadata", () => {
@@ -604,29 +601,66 @@ test("local and authorized cross-room queries expose the selected room's native 
   checkMetadata();
 });
 
-for (const readOnly of [false, true]) {
-  test(`a live reader leaves a ${readOnly ? "read-only" : "writable"} room clean when its last writer closes before SELECT`, (t) => {
-    const room = join(scratch, `closing-writer-${readOnly}`);
-    process.env.SQUAD_DIR = room;
-    const writer = openDb();
-    let writerClosed = false;
-    t.after(() => {
-      if (!writerClosed) writer.close();
-      chmodSync(room, 0o700);
-    });
-    new Squad(writer, "alice").goalAdd("Goal committed before the writer closes");
-    assert.ok(existsSync(join(room, "squad.db-wal")));
-
-    const count = readRoom(room, (reader) => {
-      writer.close();
-      writerClosed = true;
-      assert.deepEqual(readdirSync(room), ["squad.db"]);
-      if (readOnly) chmodSync(room, 0o555);
-      return reader.prepare("SELECT COUNT(*) AS count FROM goals").get().count;
-    });
-    assert.equal(count, 1);
-    assert.deepEqual(readdirSync(room), ["squad.db"]);
+// Fail just the primary temp volume. For a copy failure the database has
+// already been copied, so the reader must clean up that partial snapshot too.
+function rejectScratch(t, method, code) {
+  const primary = realpathSync(tmpdir());
+  const original = fs[method];
+  const mock = t.mock.method(fs, method, (...args) => {
+    const onPrimary = method === "mkdtempSync"
+      ? dirname(args[0]) === primary
+      : args[0].endsWith("-wal") && dirname(dirname(args[1])) === primary;
+    if (onPrimary) throw Object.assign(new Error(code), { code });
+    return original(...args);
   });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return mock;
+}
+
+for (const [method, code] of [
+  [null, "available"],
+  ["copyFileSync", "ENOSPC"],
+  ["mkdtempSync", "ENOSPC"],
+  ["mkdtempSync", "EROFS"],
+]) {
+  for (const readOnly of [false, true]) {
+    const condition = method ? `${code} on ${method}` : code;
+    test(`last writer closes before SELECT, room ${readOnly ? "0555" : "writable"}, scratch ${condition}`, (t) => {
+      const room = mkdtempSync(join(scratch, "closing-writer-"));
+      process.env.SQUAD_DIR = room;
+      const writer = openDb();
+      let writerClosed = false;
+      t.after(() => {
+        if (!writerClosed) writer.close();
+        chmodSync(room, 0o700);
+      });
+      new Squad(writer, "alice").goalAdd("Goal committed before the writer closes");
+      assert.ok(existsSync(join(room, "squad.db-wal")));
+
+      const mock = method && rejectScratch(t, method, code);
+      const countGoals = (db) => db.prepare("SELECT COUNT(*) AS n FROM goals").get().n;
+      const liveEntries = readdirSync(room);
+      assert.equal(readRoom(room, countGoals), 1);
+      assert.deepEqual(readdirSync(room), liveEntries);
+      const count = readRoom(room, (reader) => {
+        writer.close();
+        writerClosed = true;
+        assert.deepEqual(readdirSync(room), ["squad.db"]);
+        if (readOnly) chmodSync(room, 0o555);
+        return countGoals(reader);
+      });
+      assert.equal(count, 1);
+      assert.deepEqual(readdirSync(room), ["squad.db"]);
+      if (mock) {
+        const failures = mock.mock.calls.filter((call) => call.error?.code === code);
+        assert.equal(failures.length, 2);
+        if (method === "copyFileSync") {
+          for (const call of failures) assert.equal(existsSync(dirname(call.arguments[1])), false);
+        }
+      }
+    });
+  }
 }
 
 for (const filename of ["squad.db", "renamed.sqlite"]) {

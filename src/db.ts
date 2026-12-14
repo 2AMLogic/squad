@@ -1148,25 +1148,47 @@ function readWalHeader(file: string): Buffer {
   }
 }
 
-/** The private copy could not be written: the scratch filesystem is full, over quota, or file-size limited. */
-function isScratchExhausted(error: unknown): boolean {
+/** mkdtemp errors describe the destination. A copy error can also come from the source. */
+function scratchUnavailable(error: unknown, creatingDirectory: boolean): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ENOSPC" || code === "EDQUOT" || code === "EFBIG";
+  return code === "ENOSPC" || code === "EDQUOT" || code === "EFBIG" || code === "EROFS" ||
+    (creatingDirectory && (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR"));
 }
 
 /**
- * Read the live room through a native read-only connection. Used only when no
- * private copy fits: the room already has its WAL or journal sidecars, so the
- * connection does not create them, and SQLite's own locking keeps the read
- * consistent with the active writer.
+ * Keep SQLite on a private snapshot even when the configured temp volume is
+ * unavailable. Each candidate gets its own mode-0700 directory. Remove
+ * partial copies before moving to another filesystem.
  */
-function readLiveRoom<T>(file: string, read: (db: DatabaseSync) => T): T {
-  const db = openQueryConnection(file);
-  try {
-    return read(db);
-  } finally {
-    db.close();
+function copyRoomFiles(room: string, file: string, wal: boolean, rollback: boolean): string {
+  const roots = new Set([
+    resolve(tmpdir()),
+    process.env.XDG_RUNTIME_DIR,
+    process.platform === "linux" ? "/dev/shm" : undefined,
+    process.env.XDG_CACHE_HOME,
+    homedir(),
+  ]);
+  const sourceDirs = [canonicalRoomDir(room), dirname(file)];
+  let firstError: unknown;
+  for (const root of roots) {
+    if (!root || !isAbsolute(root)) continue;
+    let scratch: string | undefined;
+    try {
+      const parent = realpathSync(root);
+      if (sourceDirs.some((dir) => parent === dir || parent.startsWith(join(dir, sep)))) continue;
+      scratch = mkdtempSync(join(parent, "squad-read-"));
+      const copy = join(scratch, "squad.db");
+      copyFileSync(file, copy, constants.COPYFILE_FICLONE);
+      if (wal) copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_FICLONE);
+      if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
+      return scratch;
+    } catch (error) {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+      if (!scratchUnavailable(error, scratch === undefined)) throw error;
+      firstError ??= error;
+    }
   }
+  throw firstError ?? new Error("no scratch directory available outside the source room");
 }
 
 /** Run a synchronous, repeatable read without creating sidecars in the source room. */
@@ -1192,22 +1214,19 @@ export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
       // a generation and SQLite's checksums delimit the last complete commit
       // in the copy. An append need not invalidate the snapshot, but a reset
       // changes the header salts and a checkpoint can change the main file.
-      // When the scratch filesystem cannot hold the copy, fall back to a live
-      // read rather than making an active room unreadable.
       let scratch: string;
+      let header: Buffer | undefined;
       try {
-        scratch = mkdtempSync(join(tmpdir(), "squad-read-"));
+        header = wal && readWalHeader(walPath);
+        scratch = copyRoomFiles(dir, file, !!wal, !!rollback);
       } catch (error) {
-        if (isScratchExhausted(error)) return readLiveRoom(file, read);
-        throw error;
+        if (unchanged()) throw error;
+        continue;
       }
       try {
         const copy = join(scratch, "squad.db");
         try {
-          const header = wal && readWalHeader(walPath);
-          copyFileSync(file, copy, constants.COPYFILE_FICLONE);
           if (wal && header) {
-            copyFileSync(walPath, copy + "-wal", constants.COPYFILE_FICLONE);
             const copiedHeader = readWalHeader(copy + "-wal");
             const sourceHeader = readWalHeader(walPath);
             const current = readStamp(walPath);
@@ -1216,9 +1235,7 @@ export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
           } else if (readStamp(walPath)) {
             continue;
           }
-          if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
         } catch (error) {
-          if (isScratchExhausted(error)) return readLiveRoom(file, read);
           if (unchanged()) throw error;
           continue;
         }
