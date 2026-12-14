@@ -11,7 +11,10 @@ export const QUERY_USAGE =
   `usage: squad query "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json] ` +
   `(run one read-only SELECT on a dedicated read-only connection with PRAGMA query_only = 1; ` +
   `rejects writes, ATTACH and multiple statements; default ${DEFAULT_QUERY_LIMIT} rows / max ${MAX_QUERY_LIMIT}, ` +
-  `default ${DEFAULT_QUERY_BYTES} serialized bytes / max ${MAX_QUERY_BYTES}, deterministic --offset pagination with next_offset)`;
+  `default ${DEFAULT_QUERY_BYTES} serialized bytes / max ${MAX_QUERY_BYTES}, deterministic --offset pagination with next_offset) | ` +
+  `squad query --room <repo-path> "<SELECT ...>" [the same flags] ` +
+  `(the same query against another repo's room, read-only; leading argument only, and only when that room's ` +
+  `routing.json allows context reads from this one)`;
 
 export type QueryValue = null | number | string;
 export type QueryRow = Record<string, QueryValue>;
