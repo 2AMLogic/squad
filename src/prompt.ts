@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { canonicalRoomDir, findRepoRoot, openRoomReadOnly, squadDir } from "./db.js";
+import { canonicalRoomDir, findRepoRoot, readRoom, squadDir } from "./db.js";
 import { DEFAULT_JOIN_HANDOFFS } from "./handoff.js";
 import { resolveRoomPath } from "./room-read.js";
 
@@ -57,8 +57,7 @@ function inspectPromptCounts(roomDir: string): {
       total_handoffs: 0,
     };
   }
-  const db = openRoomReadOnly(roomDir);
-  try {
+  return readRoom(roomDir, (db) => {
     const row = db
       .prepare(
         `SELECT
@@ -74,9 +73,7 @@ function inspectPromptCounts(roomDir: string): {
       recent_handoffs: Math.min(totalHandoffs, DEFAULT_JOIN_HANDOFFS),
       total_handoffs: totalHandoffs,
     };
-  } finally {
-    db.close();
-  }
+  });
 }
 
 const PATH_ESCAPE = /[`\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;

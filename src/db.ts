@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * Bumped whenever a table is added to (or removed from) ROOM_TABLES
@@ -1103,6 +1104,10 @@ export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
   const file = join(dir, "squad.db");
   if (!existsSync(file))
     throw new Error(`no squad room at ${dir}; no room was created`);
+  return openQueryConnection(file);
+}
+
+function openQueryConnection(file: string): DatabaseSync {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout = 5000");
@@ -1112,4 +1117,35 @@ export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
     db.close();
     throw error;
   }
+}
+
+/** Run a synchronous, repeatable read without creating sidecars in an idle room. */
+export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
+  const file = join(dir, "squad.db");
+  const journalExists = () => existsSync(file + "-wal") || existsSync(file + "-journal");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!before) throw new Error(`no squad room at ${dir}; no room was created`);
+    // A normal SQLite reader sees live WAL commits, but can create -wal and
+    // -shm in a checkpointed room. Only use immutable mode for a journal-free
+    // read, and validate the whole operation since that mode skips locking.
+    const useJournal = journalExists();
+    const unchanged = () => {
+      if (useJournal) return true; // SQLite handles concurrent writers.
+      const after = statSync(file, { bigint: true, throwIfNoEntry: false });
+      return after && after.dev === before.dev && after.ino === before.ino &&
+        after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs &&
+        after.size === before.size && !journalExists();
+    };
+    const db = useJournal ? openRoomReadOnly(dir) : openQueryConnection(pathToFileURL(file).href + "?immutable=1");
+    try {
+      const result = read(db);
+      if (unchanged()) return result;
+    } catch (error) {
+      if (unchanged()) throw error;
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error(`room at ${dir} changed repeatedly during a read-only operation; retry`);
 }

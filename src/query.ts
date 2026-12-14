@@ -1,5 +1,5 @@
 import { constants as sqliteConstants, type DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import { openRoomReadOnly } from "./db.js";
+import { readRoom } from "./db.js";
 
 export const DEFAULT_QUERY_LIMIT = 100;
 export const MAX_QUERY_LIMIT = 1000;
@@ -529,12 +529,7 @@ export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}
 export function queryRoomAt(dir: string, sql: string, opts: QueryOptions = {}): QueryResult {
   const normalizedSql = validateReadOnlySelect(sql);
   const bounds = resolveBounds(opts);
-  const db = openRoomReadOnly(dir);
-  try {
-    return queryRoom(db, normalizedSql, bounds);
-  } finally {
-    db.close();
-  }
+  return readRoom(dir, (db) => queryRoom(db, normalizedSql, bounds));
 }
 
 function formatCell(value: QueryValue): string {

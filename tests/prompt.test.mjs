@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,7 +23,7 @@ const entry = join(repoRoot, "dist", "index.js");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "squad-prompt-")));
 process.env.SQUAD_DIR = join(scratch, "boot");
 
-const { openDb, ROOM_TABLES } = await import("../dist/db.js");
+const { openDb, readRoom, ROOM_TABLES } = await import("../dist/db.js");
 const { Squad } = await import("../dist/core.js");
 const { DEFAULT_JOIN_HANDOFFS } = await import("../dist/handoff.js");
 const {
@@ -419,6 +420,71 @@ test("squad prompt canonicalizes paths across subdirectories, symlinks, worktree
     assert.equal(variant.recent_handoffs, 1);
     assert.equal(variant.prompt, base.prompt);
   }
+});
+
+for (const readOnly of [false, true]) {
+  test(`prompt and local consult leave a closed ${readOnly ? "read-only" : "writable"} room untouched`, (t) => {
+    const repo = makeGitRepo("closed #100%");
+    const room = join(repo, ".squad");
+    const file = join(room, "squad.db");
+    process.env.SQUAD_DIR = room;
+    const writer = openDb();
+    try {
+      const alice = new Squad(writer, "alice");
+      alice.goalAdd("Checkpointed goal");
+      alice.send("Checkpointed handoff", "handoff");
+    } finally {
+      writer.close();
+    }
+    if (readOnly) {
+      t.after(() => {
+        chmodSync(room, 0o700);
+        chmodSync(file, 0o600);
+      });
+      chmodSync(file, 0o444);
+      chmodSync(room, 0o555);
+    }
+    assert.deepEqual(readdirSync(room), ["squad.db"]);
+    for (const flags of [[], ["--json"], ["--context-only"], ["--context-only", "--json"]]) {
+      const result = cli(["prompt", ...flags], { cwd: repo });
+      assert.equal(result.status, 0, result.stderr);
+      const prompt = flags.includes("--json") ? JSON.parse(result.stdout).prompt : result.stdout;
+      assert.match(prompt, /1 open goal, 1 recent handoff/);
+      assert.deepEqual(readdirSync(room), ["squad.db"]);
+      if (flags.includes("--context-only")) {
+        const consult = runFixtureCommand(prompt, localQuery, {
+          path: room,
+          quotedPath: `'${room.replaceAll("'", "'\"'\"'")}'`,
+          cwd: repo,
+        });
+        assert.equal(consult.status, 0, consult.stderr);
+        assert.equal(JSON.parse(consult.stdout).rows[0].body, "Checkpointed handoff");
+        assert.deepEqual(readdirSync(room), ["squad.db"]);
+      }
+    }
+  });
+}
+
+test("an idle room read retries if a writer checkpoints during the read", () => {
+  const room = join(scratch, "checkpoint-race");
+  process.env.SQUAD_DIR = room;
+  openDb().close();
+  let calls = 0;
+  const count = readRoom(room, (db) => {
+    const row = db.prepare("SELECT count(*) AS n FROM goals").get();
+    if (++calls === 1) {
+      const writer = openDb();
+      try {
+        new Squad(writer, "alice").goalAdd("Concurrent goal");
+      } finally {
+        writer.close();
+      }
+    }
+    return row.n;
+  });
+  assert.equal(count, 1);
+  assert.equal(calls, 2);
+  assert.deepEqual(readdirSync(room), ["squad.db"]);
 });
 
 test("squad prompt is strictly read-only on a live WAL room and leaves zero write footprint", () => {
