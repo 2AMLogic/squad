@@ -264,6 +264,48 @@ test("squad prompt works on an uninitialized repo without creating .squad or squ
   assert.equal(existsSync(expectedRoom), false);
 });
 
+function assertPromptLookupFailure(room, errorCode) {
+  for (const flags of [[], ["--json"], ["--context-only"], ["--context-only", "--json"]]) {
+    const result = cli(["prompt", ...flags], { env: { SQUAD_DIR: room } });
+    assert.equal(result.status, 1, `prompt ${flags.join(" ")}\n${result.stdout}${result.stderr}`);
+    assert.equal(result.stdout, "");
+    assert.match(diagnostics(result.stderr), errorCode);
+  }
+}
+
+test("squad prompt rejects a regular file as the room path", () => {
+  const room = join(scratch, "not-a-room-directory");
+  writeFileSync(room, "fixture\n");
+  assertPromptLookupFailure(room, /\bENOTDIR\b/);
+});
+
+test("squad prompt rejects a populated room without directory traversal permission", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, () => {
+  const room = join(scratch, "inaccessible-room");
+  process.env.SQUAD_DIR = room;
+  const writer = openDb();
+  try {
+    new Squad(writer, "alice").goalAdd("Existing goal");
+  } finally {
+    writer.close();
+  }
+
+  chmodSync(room, 0o600);
+  try {
+    assert.throws(() => statSync(join(room, "squad.db")), { code: "EACCES" });
+    assertPromptLookupFailure(room, /\bEACCES\b/);
+  } finally {
+    chmodSync(room, 0o700);
+  }
+
+  const result = cli(["prompt", "--context-only", "--json"], { env: { SQUAD_DIR: room } });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.room_exists, true);
+  assert.equal(payload.open_goals, 1);
+});
+
 test("following the CLI join from another checkout binds the join to the literal room path", () => {
   const repo = makeGitRepo("join-target");
   const other = makeGitRepo("join-origin");

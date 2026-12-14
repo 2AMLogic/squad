@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { canonicalRoomDbPath, canonicalRoomDir, findRepoRoot, readRoom, squadDir } from "./db.js";
 import { DEFAULT_JOIN_HANDOFFS } from "./handoff.js";
@@ -49,7 +49,10 @@ function inspectPromptCounts(roomDir: string): {
   recent_handoffs: number;
   total_handoffs: number;
 } {
-  if (!existsSync(join(roomDir, "squad.db"))) {
+  try {
+    statSync(join(roomDir, "squad.db"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return {
       room_exists: false,
       open_goals: 0,
