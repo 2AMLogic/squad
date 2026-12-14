@@ -62,15 +62,21 @@ function cli(args, { cwd = scratch, env = {} } = {}) {
   });
 }
 
-function followPrompt(prompt, command, cwd, env = {}) {
-  const snippet = [...prompt.matchAll(/`([^`]+)`/g)]
-    .map((match) => match[1])
-    .find((value) => value.includes(command));
-  assert.ok(snippet, prompt);
+const handoffQuery = `"SELECT id, sender, body FROM messages WHERE kind = 'handoff' ORDER BY id DESC LIMIT ${DEFAULT_JOIN_HANDOFFS}"`;
+const localQuery = `SQUAD_DIR="$fixture_path" squad query ${handoffQuery}`;
+const crossRoomQuery = `squad query --room "$fixture_path" ${handoffQuery}`;
+const joinCommand = 'SQUAD_DIR="$fixture_path" squad join --as LABEL';
+
+function runFixtureCommand(prompt, command, { path, quotedPath, cwd, env = {} }) {
+  const expected = command.replace('"$fixture_path"', () => quotedPath);
+  const snippets = Array.from(prompt.matchAll(/`([^`]+)`/g), (match) => match[1]);
+  assert.ok(snippets.includes(expected), `Missing prompt command: ${expected}\n${prompt}`);
+
+  // Bash receives the fixture command and its path argument separately.
   const script =
-    'test_node=$1; test_entry=$2\nsquad() { "$test_node" "$test_entry" "$@"; }\n' +
-    `${snippet.replace("--as LABEL", "--as reviewer")} --json`;
-  return spawnSync("bash", ["-c", script, "prompt", process.execPath, entry], {
+    'test_node=$1; test_entry=$2; fixture_path=$3\nsquad() { "$test_node" "$test_entry" "$@"; }\n' +
+    `${command.replace("--as LABEL", "--as reviewer")} --json`;
+  return spawnSync("bash", ["-c", script, "prompt", process.execPath, entry, path], {
     cwd,
     env: cliEnv(env),
     encoding: "utf8",
@@ -238,7 +244,11 @@ test("squad prompt works on an uninitialized repo without creating .squad or squ
   assert.equal(roPayload.context_only, true);
   assert.equal(roPayload.room_exists, false);
   assert.equal(roPayload.prompt, roLine);
-  const consult = followPrompt(roLine, "squad query", repo);
+  const consult = runFixtureCommand(roLine, localQuery, {
+    path: expectedRoom,
+    quotedPath: `'${expectedRoom.replaceAll("'", "'\"'\"'")}'`,
+    cwd: repo,
+  });
   assert.equal(consult.status, 1, consult.stderr);
   assert.match(consult.stderr, /no squad room/);
   assert.equal(existsSync(expectedRoom), false);
@@ -253,9 +263,12 @@ test("following the CLI join from another checkout binds the join to the literal
   assert.doesNotMatch(result.stdout.slice(0, -1), /[\n\r\u2028]/);
   assert.ok(result.stdout.includes(JSON.stringify(room).replaceAll("\x60", "\\u0060").replaceAll("\u2028", "\\u2028")));
 
-  const joined = followPrompt(result.stdout, "squad join", other, {
-    SQUAD_DIR: join(other, ".squad"),
-    LC_ALL: "C",
+  const joined = runFixtureCommand(result.stdout, joinCommand, {
+    path: room,
+    quotedPath: `$'${repo.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}/` +
+      String.raw`O\'Brien\'s \x60room\x60 $HOME\xe2\x80\xa8\x0a'`,
+    cwd: other,
+    env: { SQUAD_DIR: join(other, ".squad"), LC_ALL: "C" },
   });
   assert.equal(joined.status, 0, joined.stderr);
   const db = new DatabaseSync(join(room, "squad.db"), { readOnly: true });
@@ -285,8 +298,19 @@ test("following context-only commands reads a symlinked room locally and through
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trimEnd().split("\n").length, 1);
     assert.ok(result.stdout.includes(JSON.stringify(room)));
-    const local = followPrompt(result.stdout, "squad query \"", repo, { CODEX_THREAD_ID: "test" });
-    const external = followPrompt(result.stdout, "squad query --room", reader, { CODEX_THREAD_ID: "test" });
+    const env = { CODEX_THREAD_ID: "test" };
+    const local = runFixtureCommand(result.stdout, localQuery, {
+      path: room,
+      quotedPath: `$'${scratch.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}/external room\\x0a'`,
+      cwd: repo,
+      env,
+    });
+    const external = runFixtureCommand(result.stdout, crossRoomQuery, {
+      path: repo,
+      quotedPath: `'${repo.replaceAll("'", "'\"'\"'")}'`,
+      cwd: reader,
+      env,
+    });
     for (const read of [local, external]) {
       assert.equal(read.status, 0, read.stderr);
       assert.equal(JSON.parse(read.stdout).rows[0].body, "Prior handoff");
