@@ -1,9 +1,14 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync,
+  writeFileSync, type BigIntStats,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * Bumped whenever a table is added to (or removed from) ROOM_TABLES
@@ -1013,6 +1018,11 @@ export function canonicalRoomDir(dir: string): string {
   }
 }
 
+/** SQLite places journals beside the resolved database file, including through a file symlink. */
+export function canonicalRoomDbPath(dir: string): string {
+  return canonicalRoomDir(join(dir, "squad.db"));
+}
+
 /**
  * Locate the owning repo and canonical room for a repo, a directory inside
  * it, or its explicit `.squad` path. A checkout can share another checkout's
@@ -1103,6 +1113,10 @@ export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
   const file = join(dir, "squad.db");
   if (!existsSync(file))
     throw new Error(`no squad room at ${dir}; no room was created`);
+  return openQueryConnection(file);
+}
+
+function openQueryConnection(file: string): DatabaseSync {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout = 5000");
@@ -1112,4 +1126,143 @@ export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
     db.close();
     throw error;
   }
+}
+
+function readStamp(file: string): BigIntStats | undefined {
+  return statSync(file, { bigint: true, throwIfNoEntry: false });
+}
+
+function sameReadStamp(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return after.dev === before.dev && after.ino === before.ino &&
+    after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs && after.size === before.size;
+}
+
+function readWalHeader(file: string): Buffer {
+  const fd = openSync(file, "r");
+  try {
+    const header = Buffer.alloc(32);
+    return header.subarray(0, readSync(fd, header, 0, header.length, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** mkdtemp errors describe the destination. A copy error can also come from the source. */
+function scratchUnavailable(error: unknown, creatingDirectory: boolean): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOSPC" || code === "EDQUOT" || code === "EFBIG" || code === "EROFS" ||
+    (creatingDirectory && (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR"));
+}
+
+/**
+ * Keep SQLite on a private snapshot even when the configured temp volume is
+ * unavailable. Each candidate gets its own mode-0700 directory. Remove
+ * partial copies before moving to another filesystem.
+ */
+function copyRoomFiles(room: string, file: string, wal: boolean, rollback: boolean): string {
+  const roots = new Set([
+    resolve(tmpdir()),
+    process.env.XDG_RUNTIME_DIR,
+    process.platform === "linux" ? "/dev/shm" : undefined,
+    process.env.XDG_CACHE_HOME,
+    homedir(),
+  ]);
+  const sourceDirs = [canonicalRoomDir(room), dirname(file)];
+  let firstError: unknown;
+  for (const root of roots) {
+    if (!root || !isAbsolute(root)) continue;
+    let scratch: string | undefined;
+    try {
+      const parent = realpathSync(root);
+      if (sourceDirs.some((dir) => parent === dir || parent.startsWith(join(dir, sep)))) continue;
+      scratch = mkdtempSync(join(parent, "squad-read-"));
+      const copy = join(scratch, "squad.db");
+      copyFileSync(file, copy, constants.COPYFILE_FICLONE);
+      if (wal) copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_FICLONE);
+      if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
+      return scratch;
+    } catch (error) {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+      if (!scratchUnavailable(error, scratch === undefined)) throw error;
+      firstError ??= error;
+    }
+  }
+  throw firstError ?? new Error("no scratch directory available outside the source room");
+}
+
+/** Run a synchronous, repeatable read without creating sidecars in the source room. */
+export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const file = canonicalRoomDbPath(dir);
+    const walPath = file + "-wal";
+    const before = readStamp(file);
+    if (!before) throw new Error(`no squad room at ${dir}; no room was created`);
+    const wal = readStamp(walPath);
+    const rollback = readStamp(file + "-journal");
+    const databaseUnchanged = () =>
+      canonicalRoomDbPath(dir) === file &&
+      sameReadStamp(before, readStamp(file)) &&
+      sameReadStamp(rollback, readStamp(file + "-journal"));
+    const unchanged = () =>
+      databaseUnchanged() && sameReadStamp(wal, readStamp(walPath));
+
+    if (wal || rollback) {
+      // SQLite can recreate sidecars when the last writer checkpoints and exits
+      // just before a live reader's first SELECT. Copy the matching database and
+      // journal so SQLite can handle them privately. WAL frames append within
+      // a generation and SQLite's checksums delimit the last complete commit
+      // in the copy. An append need not invalidate the snapshot, but a reset
+      // changes the header salts and a checkpoint can change the main file.
+      let scratch: string;
+      let header: Buffer | undefined;
+      try {
+        header = wal && readWalHeader(walPath);
+        scratch = copyRoomFiles(dir, file, !!wal, !!rollback);
+      } catch (error) {
+        if (unchanged()) throw error;
+        continue;
+      }
+      try {
+        const copy = join(scratch, "squad.db");
+        try {
+          if (wal && header) {
+            const copiedHeader = readWalHeader(copy + "-wal");
+            const sourceHeader = readWalHeader(walPath);
+            const current = readStamp(walPath);
+            if (!current || current.ino !== wal.ino || current.dev !== wal.dev ||
+                !header.equals(copiedHeader) || !header.equals(sourceHeader)) continue;
+          } else if (readStamp(walPath)) {
+            continue;
+          }
+        } catch (error) {
+          if (unchanged()) throw error;
+          continue;
+        }
+        if (!databaseUnchanged()) continue;
+
+        const db = openRoomReadOnly(scratch);
+        try {
+          return read(db);
+        } finally {
+          db.close();
+        }
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+
+    // A journal-free read can skip the copy. Validate after reading because
+    // SQLite's immutable mode skips locking and ignores live journals.
+    const db = openQueryConnection(pathToFileURL(file).href + "?immutable=1");
+    try {
+      const result = read(db);
+      if (unchanged()) return result;
+    } catch (error) {
+      if (unchanged()) throw error;
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error(`room at ${dir} changed repeatedly during a read-only operation; retry`);
 }

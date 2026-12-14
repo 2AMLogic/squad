@@ -2,7 +2,7 @@ import { identityFromEnv, PERSONA_PATTERN } from "./identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { openDb, dbPath, canonicalRoomDir, squadDir } from "./db.js";
+import { openDb, dbPath, canonicalRoomDbPath, canonicalRoomDir, squadDir } from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
   readExternalRoom,
@@ -86,11 +86,15 @@ export async function runMcpServer(): Promise<void> {
 
   // This server's own room: the "caller" another room's policy allows or refuses (#437).
   const ownRoom = squad.roomDir ?? canonicalRoomDir(squadDir());
+  const { file: ownDb } = db
+    .prepare("SELECT file FROM pragma_database_list WHERE name = 'main'")
+    .get() as { file: string };
+  const ownDbPath = canonicalRoomDir(ownDb);
   /** Resolve a read tool's `room`: null when absent or naming this room, which is a local read. */
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom, { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.67" });
+  const server = new McpServer({ name: "squad", version: "0.19.68" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -420,6 +424,9 @@ export async function runMcpServer(): Promise<void> {
         "one slot in the returned history, not one per occurrence — check its occurrences field " +
         "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event.",
       inputSchema: {
+        expected_room: z.string().min(1).optional().describe(
+          "Canonical room directory from squad prompt. A mismatch refuses to join before opening presence.",
+        ),
         persona: z
           .string()
           .regex(PERSONA_PATTERN)
@@ -448,7 +455,13 @@ export async function runMcpServer(): Promise<void> {
           ),
       },
     },
-    async ({ persona: requested, model, handoff_limit }) => {
+    async ({ persona: requested, model, handoff_limit, expected_room }) => {
+      if (expected_room !== undefined && canonicalRoomDbPath(expected_room) !== ownDbPath) {
+        throw new Error(
+          `squad_join: this connection serves ${JSON.stringify(ownRoom)}. ` +
+          `Connect to ${JSON.stringify(expected_room)} before joining.`,
+        );
+      }
       const notes: string[] = [];
       if (requested && requested !== squad.persona) {
         const outcome = squad.requestPersona(requested, pinned ?? null);

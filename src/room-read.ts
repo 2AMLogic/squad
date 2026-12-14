@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
-import { canonicalRoomDir, openRoomReadOnly, roomLocationForPath } from "./db.js";
+import { canonicalRoomDir, readRoom, roomLocationForPath } from "./db.js";
 import { assertContextReadAllowed, roomLabel } from "./routing.js";
 
 /**
@@ -16,7 +16,7 @@ import { assertContextReadAllowed, roomLabel } from "./routing.js";
  *  - **The target opts in.** Its `routing.json` lists the caller under
  *    `allow_context_reads_from` (src/routing.ts). No entry, no read.
  *  - **The target is opened strictly read-only**: `readOnly: true` and
- *    `PRAGMA query_only = 1` (openRoomReadOnly, src/db.ts), so no directory or
+ *    `PRAGMA query_only = 1` (readRoom, src/db.ts), so no directory or
  *    database is ever created and no statement can write. Nothing here
  *    constructs a persona, so no `sessions` row and no cursor are touched.
  *
@@ -108,12 +108,7 @@ export function resolveContextRoom(
  * through it fails rather than landing.
  */
 export function readExternalRoom<T>(room: ExternalRoom, read: (db: DatabaseSync) => T): T {
-  const db = openRoomReadOnly(room.dir);
-  try {
-    return read(db);
-  } finally {
-    db.close();
-  }
+  return readRoom(room.dir, read);
 }
 
 /**

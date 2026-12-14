@@ -54,6 +54,7 @@ const DOCUMENTED = [
   "heal",
   "wake-handle",
   "path",
+  "prompt",
 ];
 
 const HARNESS_MARKERS = [
