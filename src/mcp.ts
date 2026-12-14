@@ -90,7 +90,7 @@ export async function runMcpServer(): Promise<void> {
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom, { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.67" });
+  const server = new McpServer({ name: "squad", version: "0.19.68" });
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
