@@ -2,8 +2,9 @@ import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import {
-  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
-  readlinkSync, realpathSync, rmSync, statSync, writeFileSync, type BigIntStats,
+  closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync,
+  writeFileSync, type BigIntStats,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1137,37 +1138,61 @@ function sameReadStamp(before: BigIntStats | undefined, after: BigIntStats | und
     after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs && after.size === before.size;
 }
 
+function readWalHeader(file: string): Buffer {
+  const fd = openSync(file, "r");
+  try {
+    const header = Buffer.alloc(32);
+    return header.subarray(0, readSync(fd, header, 0, header.length, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Run a synchronous, repeatable read without creating sidecars in the source room. */
 export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
   for (let attempt = 0; attempt < 3; attempt++) {
     const file = canonicalRoomDbPath(dir);
+    const walPath = file + "-wal";
     const before = readStamp(file);
     if (!before) throw new Error(`no squad room at ${dir}; no room was created`);
-    const wal = readStamp(file + "-wal");
+    const wal = readStamp(walPath);
     const rollback = readStamp(file + "-journal");
-    const unchanged = () =>
+    const databaseUnchanged = () =>
       canonicalRoomDbPath(dir) === file &&
       sameReadStamp(before, readStamp(file)) &&
-      sameReadStamp(wal, readStamp(file + "-wal")) &&
       sameReadStamp(rollback, readStamp(file + "-journal"));
+    const unchanged = () =>
+      databaseUnchanged() && sameReadStamp(wal, readStamp(walPath));
 
     if (wal || rollback) {
       // SQLite can recreate sidecars when the last writer checkpoints and exits
       // just before a live reader's first SELECT. Copy the matching database and
-      // journal so SQLite can handle them privately. Retry if a commit,
-      // checkpoint or replacement changed either file during the copy.
+      // journal so SQLite can handle them privately. WAL frames append within
+      // a generation and SQLite's checksums delimit the last complete commit
+      // in the copy. An append need not invalidate the snapshot, but a reset
+      // changes the header salts and a checkpoint can change the main file.
       const scratch = mkdtempSync(join(tmpdir(), "squad-read-"));
       try {
         const copy = join(scratch, "squad.db");
         try {
+          const header = wal && readWalHeader(walPath);
           copyFileSync(file, copy, constants.COPYFILE_FICLONE);
-          if (wal) copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_FICLONE);
+          if (wal && header) {
+            copyFileSync(walPath, copy + "-wal", constants.COPYFILE_FICLONE);
+            const copiedHeader = readWalHeader(copy + "-wal");
+            const sourceHeader = readWalHeader(walPath);
+            const current = readStamp(walPath);
+            if (!current || current.ino !== wal.ino || current.dev !== wal.dev ||
+                !header.equals(copiedHeader) || !header.equals(sourceHeader)) continue;
+          } else if (readStamp(walPath)) {
+            continue;
+          }
           if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
         } catch (error) {
           if (unchanged()) throw error;
           continue;
         }
-        if (!unchanged()) continue;
+        if (!databaseUnchanged()) continue;
 
         const db = openRoomReadOnly(scratch);
         try {

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
+import { syncBuiltinESMExports } from "node:module";
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -66,26 +67,31 @@ function cli(args, { cwd = scratch, env = {} } = {}) {
   });
 }
 
-const handoffQuery = `"SELECT id, sender, body FROM messages WHERE kind = 'handoff' ORDER BY id DESC LIMIT ${DEFAULT_JOIN_HANDOFFS}"`;
-const localQuery = `SQUAD_DIR="$fixture_path" squad query ${handoffQuery}`;
-const crossRoomQuery = `squad query --room "$fixture_path" ${handoffQuery}`;
-const joinCommand = 'SQUAD_DIR="$fixture_path" squad join --as LABEL';
+const handoffQuery = `SELECT id, sender, body FROM messages WHERE kind = 'handoff' ORDER BY id DESC LIMIT ${DEFAULT_JOIN_HANDOFFS}`;
+const localQuery = {
+  snippet: (path) => `SQUAD_DIR=${path} squad query "${handoffQuery}"`,
+  args: () => ["query", handoffQuery, "--json"],
+  env: (path) => ({ SQUAD_DIR: path }),
+};
+const crossRoomQuery = {
+  snippet: (path) => `squad query --room ${path} "${handoffQuery}"`,
+  args: (path) => ["query", "--room", path, handoffQuery, "--json"],
+  env: () => ({}),
+};
+const joinCommand = {
+  snippet: (path) => `SQUAD_DIR=${path} squad join --as LABEL`,
+  args: () => ["join", "--as", "reviewer", "--json"],
+  env: (path) => ({ SQUAD_DIR: path }),
+};
 
 function runFixtureCommand(prompt, command, { path, quotedPath, cwd, env = {} }) {
-  const expected = command.replace('"$fixture_path"', () => quotedPath);
+  const expected = command.snippet(quotedPath);
   const snippets = Array.from(prompt.matchAll(/`([^`]+)`/g), (match) => match[1]);
   assert.ok(snippets.includes(expected), `Missing prompt command: ${expected}\n${prompt}`);
 
-  // Bash receives the fixture command and its path argument separately.
-  const script =
-    'test_node=$1; test_entry=$2; fixture_path=$3\nsquad() { "$test_node" "$test_entry" "$@"; }\n' +
-    `${command.replace("--as LABEL", "--as reviewer")} --json`;
-  return spawnSync("bash", ["-c", script, "prompt", process.execPath, entry, path], {
-    cwd,
-    env: cliEnv(env),
-    encoding: "utf8",
-    timeout: 30_000,
-  });
+  // Check the printed shell spelling above and exercise the equivalent CLI
+  // arguments directly. The prompt never becomes executable input.
+  return cli(command.args(path), { cwd, env: { ...env, ...command.env(path) } });
 }
 
 function diagnostics(stderr) {
@@ -488,6 +494,71 @@ test("an idle room read retries if a writer checkpoints during the read", () => 
   assert.equal(count, 1);
   assert.equal(calls, 2);
   assert.deepEqual(readdirSync(room), ["squad.db"]);
+});
+
+test("a reader keeps a committed snapshot while the WAL writer continues appending", (t) => {
+  const room = join(scratch, "appending-writer");
+  process.env.SQUAD_DIR = room;
+  const writer = openDb();
+  t.after(() => writer.close());
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  const alice = new Squad(writer, "alice");
+  alice.goalAdd("Initial goal");
+  const before = readdirSync(room).sort();
+  const dbPath = join(room, "squad.db");
+
+  // Interleave a commit with every snapshot attempt. Retrying on each WAL
+  // append cannot succeed, even if this filesystem can clone files instantly.
+  let copies = 0;
+  const copyFile = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (source, destination, flags) => {
+    copyFile(source, destination, flags);
+    if (source === dbPath) alice.goalAdd(`Goal during copy ${++copies}`);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = readRoom(room, (db) => {
+      const count = () => db.prepare("SELECT COUNT(*) AS n FROM goals").get().n;
+      const first = count();
+      alice.goalAdd("Goal during SELECT");
+      return [first, count()];
+    });
+    assert.deepEqual(result, [2, 2]);
+    assert.equal(copies, 1);
+    assert.deepEqual(readdirSync(room).sort(), before);
+    assert.equal(writer.prepare("SELECT COUNT(*) AS n FROM goals").get().n, 3);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("local and authorized cross-room queries expose the selected room's native SQLite metadata", () => {
+  const repo = makeGitRepo("metadata");
+  const caller = makeGitRepo("metadata-caller");
+  const room = join(repo, ".squad");
+  const file = join(room, "squad.db");
+  process.env.SQUAD_DIR = room;
+  const sql = "SELECT file, journal_mode FROM pragma_database_list, pragma_journal_mode('main') WHERE name = 'main'";
+  const checkMetadata = () => {
+    for (const result of [
+      cli(["query", sql, "--json"], { cwd: repo }),
+      cli(["query", "--room", repo, sql, "--json"], { cwd: caller, env: { SQUAD_PERSONA: "reviewer" } }),
+    ]) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).rows, [{ file, journal_mode: "wal" }]);
+    }
+  };
+  const writer = openDb();
+  try {
+    new Squad(writer, "alice").goalAdd("Uncheckpointed goal");
+    writeFileSync(join(room, "routing.json"), JSON.stringify({ allow_context_reads_from: [caller] }));
+    checkMetadata();
+  } finally {
+    writer.close();
+  }
+  assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
+  checkMetadata();
 });
 
 for (const readOnly of [false, true]) {

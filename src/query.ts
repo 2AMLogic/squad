@@ -1,5 +1,5 @@
 import { constants as sqliteConstants, type DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import { readRoom } from "./db.js";
+import { openRoomReadOnly, readRoom } from "./db.js";
 
 export const DEFAULT_QUERY_LIMIT = 100;
 export const MAX_QUERY_LIMIT = 1000;
@@ -529,6 +529,23 @@ export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}
 export function queryRoomAt(dir: string, sql: string, opts: QueryOptions = {}): QueryResult {
   const normalizedSql = validateReadOnlySelect(sql);
   const bounds = resolveBounds(opts);
+  // These pragmas describe the connection's backing file and journal. Run
+  // them on the selected room so SQLite can provide their native SQL semantics.
+  // A native read-only open can initialize SQLite's WAL sidecars.
+  const usesRoomMetadata = tokenizeSql(normalizedSql).some((token) =>
+    (token.kind === "word" || token.kind === "ident" || token.kind === "string") &&
+    /^pragma_(database_list|journal_mode)$/i.test(
+      token.kind === "word" ? token.value : token.value.slice(1, -1),
+    ),
+  );
+  if (usesRoomMetadata) {
+    const db = openRoomReadOnly(dir);
+    try {
+      return queryRoom(db, normalizedSql, bounds);
+    } finally {
+      db.close();
+    }
+  }
   return readRoom(dir, (db) => queryRoom(db, normalizedSql, bounds));
 }
 
