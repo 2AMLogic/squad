@@ -1,4 +1,4 @@
-import { constants as sqliteConstants, type DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { constants as sqliteConstants, type DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { openRoomReadOnly, readRoom } from "./db.js";
 
 export const DEFAULT_QUERY_LIMIT = 100;
@@ -435,10 +435,7 @@ function resolveBounds(opts: QueryOptions): { limit: number; offset: number; max
   return { limit, offset, maxBytes };
 }
 
-export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}): QueryResult {
-  const normalizedSql = validateReadOnlySelect(sql);
-  const { limit, offset, maxBytes } = resolveBounds(opts);
-
+function withPreparedSelect<T>(db: DatabaseSync, normalizedSql: string, read: (stmt: StatementSync) => T): T {
   const queryOnlyRow = db.prepare("PRAGMA query_only").get() as { query_only?: number | bigint } | undefined;
   if (Number(queryOnlyRow?.query_only ?? 0) !== 1) {
     throw new Error("squad query: connection must enable PRAGMA query_only = 1");
@@ -446,107 +443,124 @@ export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}
 
   const clearAuthorizer = installReadOnlyAuthorizer(db);
   try {
-    const stmt = db.prepare(normalizedSql);
-    stmt.setReadBigInts(true);
-
-    let columns: string[] | null = null;
-    if (typeof stmt.columns === "function") {
-      columns = stmt.columns().map((col) => col.name);
-      const duplicates = [...new Set(columns.filter((name, idx) => columns!.indexOf(name) !== idx))];
-      if (duplicates.length > 0) {
-        // node:sqlite returns each row as an object keyed by column name, so a
-        // repeated name would silently drop all but the last value.
-        throw new Error(
-          `squad query: duplicate result column name${duplicates.length > 1 ? "s" : ""} ` +
-            `${duplicates.map((name) => JSON.stringify(name)).join(", ")}; ` +
-            `give each projected column a distinct alias (for example SELECT a.id AS a_id, b.id AS b_id)`,
-        );
-      }
-    }
-
-    const rows: QueryRow[] = [];
-    let bytes = 2;
-    let skipped = 0;
-    let truncatedBy: QueryTruncationReason | null = null;
-
-    const iter = stmt.iterate();
-    try {
-      while (true) {
-        const next = iter.next();
-        if (next.done) break;
-        const raw = next.value;
-        if (columns === null) {
-          columns = Object.keys(raw);
-        }
-        if (skipped < offset) {
-          skipped++;
-          continue;
-        }
-        if (rows.length >= limit) {
-          truncatedBy = "rows";
-          break;
-        }
-
-        const row = normalizeRow(raw);
-        const rowBytes = Buffer.byteLength(JSON.stringify(row), "utf8");
-        const nextBytes = bytes + (rows.length > 0 ? 1 : 0) + rowBytes;
-        if (nextBytes > maxBytes) {
-          if (rows.length === 0) {
-            throw new Error(
-              `squad query: row at offset ${offset} serializes to ${rowBytes + 2} bytes, ` +
-                `exceeding the ${maxBytes}-byte limit (project fewer columns, use substr(), or raise --max-bytes up to ${MAX_QUERY_BYTES})`,
-            );
-          }
-          truncatedBy = "bytes";
-          break;
-        }
-
-        rows.push(row);
-        bytes = nextBytes;
-      }
-    } finally {
-      iter.return?.();
-    }
-
-    const truncated = truncatedBy !== null;
-    return {
-      columns: columns ?? [],
-      rows,
-      row_count: rows.length,
-      limit,
-      offset,
-      next_offset: truncated ? offset + rows.length : null,
-      truncated,
-      truncated_by: truncatedBy,
-      bytes,
-      max_bytes: maxBytes,
-    };
+    return read(db.prepare(normalizedSql));
   } finally {
     clearAuthorizer?.();
   }
 }
 
+function readQueryResult(stmt: StatementSync, { limit, offset, maxBytes }: Required<QueryOptions>): QueryResult {
+  stmt.setReadBigInts(true);
+
+  let columns: string[] | null = null;
+  if (typeof stmt.columns === "function") {
+    columns = stmt.columns().map((col) => col.name);
+    const duplicates = [...new Set(columns.filter((name, idx) => columns!.indexOf(name) !== idx))];
+    if (duplicates.length > 0) {
+      // node:sqlite returns each row as an object keyed by column name, so a
+      // repeated name would silently drop all but the last value.
+      throw new Error(
+        `squad query: duplicate result column name${duplicates.length > 1 ? "s" : ""} ` +
+          `${duplicates.map((name) => JSON.stringify(name)).join(", ")}; ` +
+          `give each projected column a distinct alias (for example SELECT a.id AS a_id, b.id AS b_id)`,
+      );
+    }
+  }
+
+  const rows: QueryRow[] = [];
+  let bytes = 2;
+  let skipped = 0;
+  let truncatedBy: QueryTruncationReason | null = null;
+
+  const iter = stmt.iterate();
+  try {
+    while (true) {
+      const next = iter.next();
+      if (next.done) break;
+      const raw = next.value;
+      if (columns === null) {
+        columns = Object.keys(raw);
+      }
+      if (skipped < offset) {
+        skipped++;
+        continue;
+      }
+      if (rows.length >= limit) {
+        truncatedBy = "rows";
+        break;
+      }
+
+      const row = normalizeRow(raw);
+      const rowBytes = Buffer.byteLength(JSON.stringify(row), "utf8");
+      const nextBytes = bytes + (rows.length > 0 ? 1 : 0) + rowBytes;
+      if (nextBytes > maxBytes) {
+        if (rows.length === 0) {
+          throw new Error(
+            `squad query: row at offset ${offset} serializes to ${rowBytes + 2} bytes, ` +
+              `exceeding the ${maxBytes}-byte limit (project fewer columns, use substr(), or raise --max-bytes up to ${MAX_QUERY_BYTES})`,
+          );
+        }
+        truncatedBy = "bytes";
+        break;
+      }
+
+      rows.push(row);
+      bytes = nextBytes;
+    }
+  } finally {
+    iter.return?.();
+  }
+
+  const truncated = truncatedBy !== null;
+  return {
+    columns: columns ?? [],
+    rows,
+    row_count: rows.length,
+    limit,
+    offset,
+    next_offset: truncated ? offset + rows.length : null,
+    truncated,
+    truncated_by: truncatedBy,
+    bytes,
+    max_bytes: maxBytes,
+  };
+}
+
+export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}): QueryResult {
+  const normalizedSql = validateReadOnlySelect(sql);
+  const bounds = resolveBounds(opts);
+  return withPreparedSelect(db, normalizedSql, (stmt) => readQueryResult(stmt, bounds));
+}
+
 export function queryRoomAt(dir: string, sql: string, opts: QueryOptions = {}): QueryResult {
   const normalizedSql = validateReadOnlySelect(sql);
   const bounds = resolveBounds(opts);
-  // These pragmas describe the connection's backing file and journal. Run
-  // them on the selected room so SQLite can provide their native SQL semantics.
-  // A native read-only open can initialize SQLite's WAL sidecars.
-  const usesRoomMetadata = tokenizeSql(normalizedSql).some((token) =>
+  // Explicit metadata queries already work without scratch storage, even for
+  // a large live WAL. Keep that path before taking a snapshot.
+  const metadataModule = /^pragma_(database_list|journal_mode)$/i;
+  const explicitMetadata = tokenizeSql(normalizedSql).some((token) =>
     (token.kind === "word" || token.kind === "ident" || token.kind === "string") &&
-    /^pragma_(database_list|journal_mode)$/i.test(
-      token.kind === "word" ? token.value : token.value.slice(1, -1),
-    ),
+    metadataModule.test(token.kind === "word" ? token.value : token.value.slice(1, -1)),
   );
-  if (usesRoomMetadata) {
-    const db = openRoomReadOnly(dir);
-    try {
-      return queryRoom(db, normalizedSql, bounds);
-    } finally {
-      db.close();
-    }
+  if (!explicitMetadata) {
+    const result = readRoom(dir, (db) => withPreparedSelect(db, normalizedSql, (stmt) => {
+      // SQLite registers table-valued PRAGMAs on this fresh connection as it
+      // prepares the SELECT, including those it resolves through nested views.
+      const modules = db.prepare("PRAGMA module_list").all();
+      if (modules.some(({ name }) => metadataModule.test(String(name)))) return null;
+      return readQueryResult(stmt, bounds);
+    }));
+    if (result !== null) return result;
   }
-  return readRoom(dir, (db) => queryRoom(db, normalizedSql, bounds));
+
+  // Only the native connection reports the selected room's path and journal
+  // mode. Opening it may initialize WAL sidecars.
+  const db = openRoomReadOnly(dir);
+  try {
+    return withPreparedSelect(db, normalizedSql, (stmt) => readQueryResult(stmt, bounds));
+  } finally {
+    db.close();
+  }
 }
 
 function formatCell(value: QueryValue): string {

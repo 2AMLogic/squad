@@ -482,6 +482,9 @@ for (const readOnly of [false, true]) {
     const writer = openDb();
     try {
       const alice = new Squad(writer, "alice");
+      // An unrelated metadata view must not switch the prompt's handoff
+      // query to a native connection that could create WAL sidecars.
+      writer.exec("CREATE VIEW room_info AS SELECT file FROM pragma_database_list");
       alice.goalAdd("Checkpointed goal");
       alice.send("Checkpointed handoff", "handoff");
     } finally {
@@ -622,25 +625,36 @@ test("local and authorized cross-room queries expose the selected room's native 
   const file = join(room, "squad.db");
   process.env.SQUAD_DIR = room;
   const sql = "SELECT file, journal_mode FROM pragma_database_list, pragma_journal_mode('main') WHERE name = 'main'";
-  const checkMetadata = () => {
-    for (const result of [
-      cli(["query", sql, "--json"], { cwd: repo }),
-      cli(["query", "--room", repo, sql, "--json"], { cwd: caller, env: { SQUAD_PERSONA: "reviewer" } }),
-    ]) {
-      assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout).rows, [{ file, journal_mode: "wal" }]);
+  const checkMetadata = (writerClosed) => {
+    for (const query of [sql, "SELECT * FROM room_info", "SELECT * FROM nested_room_info"]) {
+      for (const [args, options] of [
+        [["query", query, "--json"], { cwd: repo }],
+        [["query", "--room", repo, query, "--json"], { cwd: caller, env: { SQUAD_PERSONA: "reviewer" } }],
+      ]) {
+        if (writerClosed) {
+          // A native metadata query can initialize WAL sidecars. Start every
+          // closed-room case with a clean checkpoint, including cross-room reads.
+          openDb().close();
+          assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
+        }
+        const result = cli(args, options);
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout).rows, [{ file, journal_mode: "wal" }], query);
+      }
     }
   };
   const writer = openDb();
   try {
+    writer.exec("CREATE VIEW room_info AS " + sql);
+    writer.exec("CREATE VIEW nested_room_info AS SELECT * FROM room_info");
     new Squad(writer, "alice").goalAdd("Uncheckpointed goal");
     writeFileSync(join(room, "routing.json"), JSON.stringify({ allow_context_reads_from: [caller] }));
-    checkMetadata();
+    checkMetadata(false);
   } finally {
     writer.close();
   }
   assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
-  checkMetadata();
+  checkMetadata(true);
 });
 
 // Fail just the primary temp volume. For a copy failure the database has
