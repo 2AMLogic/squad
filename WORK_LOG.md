@@ -9,8 +9,18 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-14
+
+- **PR #440**: feat: add squad prompt CLI and update shared skills and parity tests
+- **PR #438**: feat: add opt-in read-only cross-room context reads
+- **Issue #415** (closed): Epic: Context Recall, Prune-Exempt Handoffs, Read-Only Room Queries, and Universal Onboarding
+- **Issue #439** (closed): [Epic #415] Phase 5: Add squad prompt CLI, shared skill and parity updates
+- **Issue #437** (closed): [Epic #415] Phase 4: Add opt-in --context-only read-only sibling room mounts
+
 ### 2026-12-13
 
+- **PR #434**: feat: add bounded read-only room SQL queries via squad query
+- **Issue #431** (closed): [Epic #415] Phase 3: Add bounded read-only room SQL queries
 - **PR #430**: fix(cli): anchor squad tail live cursor to printed history snapshot
 - **PR #432**: feat: add a safehouse Unix-socket target to the room relay
 - **PR #427**: feat: add prune-exempt handoff messages and join digest

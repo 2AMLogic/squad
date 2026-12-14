@@ -3,12 +3,14 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-13T16:00:11Z (snapshot; compare against live labels)_
+_Generated: 2026-12-14T16:16:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#414**: fix: reopen squad.db in stdio MCP server when replaced on disk *(held: champion merge-risk hold)*
+- **#436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup *(held: champion merge-risk hold)*
+- **#441**: chore(deps-dev): bump @types/node from 26.6.6 to 26.6.11 in the npm-minor-patch group *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -39,19 +41,21 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#413**: src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk
-- **#431**: [Epic #415] Phase 3: Add bounded read-only room SQL queries
+- **#433**: [Epic #416] Phase 3: Add inbound safehouse mailbox sync with remote_event_id dedup
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#434**: feat: add bounded read-only room SQL queries via squad query
+_None._
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#414**: fix: reopen squad.db in stdio MCP server when replaced on disk — closes #413 *(held: champion merge-risk hold)*
+- **#436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup — closes #433 *(held: champion merge-risk hold)*
+- **#441**: chore(deps-dev): bump @types/node from 26.6.6 to 26.6.11 in the npm-minor-patch group *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -63,26 +67,25 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#433**: [Epic #416] Phase 3: Add inbound safehouse mailbox sync with remote_event_id dedup *(architect)*
+_None._
 
 ## Epics
 
-- **#415**: Epic: Context Recall, Prune-Exempt Handoffs, Read-Only Room Queries, and Universal Onboarding
 - **#416**: Epic: Bounded Local Disk, safehouse Encrypted Remote Archive Bridge, and Content-Addressed Artifact Offload
 
 ## Backlog Balance
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 1 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 3 |
 | Curated | 3 |
-| Architect / Hermit proposals | 1 |
-| Active epics | 2 |
+| Architect / Hermit proposals | 0 |
+| Active epics | 1 |
 <!-- guide:plan-body:end -->
