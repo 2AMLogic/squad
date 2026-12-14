@@ -533,6 +533,49 @@ test("a reader keeps a committed snapshot while the WAL writer continues appendi
   }
 });
 
+test("an active room stays readable when the scratch filesystem cannot hold a copy", (t) => {
+  const room = join(scratch, "scratch-full");
+  process.env.SQUAD_DIR = room;
+  const writer = openDb();
+  t.after(() => writer.close());
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  new Squad(writer, "alice").goalAdd("Only goal");
+  const before = readdirSync(room).sort();
+  assert.ok(before.includes("squad.db-wal"), "the writer's WAL must be live");
+
+  const copyFile = fs.copyFileSync;
+  const mkdtemp = fs.mkdtempSync;
+  const noSpace = () => Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
+  const count = (db) => db.prepare("SELECT COUNT(*) AS n FROM goals").get().n;
+  try {
+    // The database copy itself runs out of space.
+    let copies = 0;
+    t.mock.method(fs, "copyFileSync", () => { copies++; throw noSpace(); });
+    syncBuiltinESMExports();
+    assert.equal(readRoom(room, count), 1);
+    assert.equal(copies, 1);
+    t.mock.restoreAll();
+
+    // Not even the scratch directory can be created.
+    t.mock.method(fs, "mkdtempSync", () => { throw noSpace(); });
+    syncBuiltinESMExports();
+    assert.equal(readRoom(room, count), 1);
+    t.mock.restoreAll();
+
+    // Other copy failures are still reported.
+    t.mock.method(fs, "copyFileSync", () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); });
+    syncBuiltinESMExports();
+    assert.throws(() => readRoom(room, count), /EACCES/);
+  } finally {
+    t.mock.restoreAll();
+    fs.copyFileSync = copyFile;
+    fs.mkdtempSync = mkdtemp;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(room).sort(), before);
+  assert.equal(count(writer), 1);
+});
+
 test("local and authorized cross-room queries expose the selected room's native SQLite metadata", () => {
   const repo = makeGitRepo("metadata");
   const caller = makeGitRepo("metadata-caller");

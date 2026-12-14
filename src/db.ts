@@ -1148,6 +1148,27 @@ function readWalHeader(file: string): Buffer {
   }
 }
 
+/** The private copy could not be written: the scratch filesystem is full, over quota, or file-size limited. */
+function isScratchExhausted(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOSPC" || code === "EDQUOT" || code === "EFBIG";
+}
+
+/**
+ * Read the live room through a native read-only connection. Used only when no
+ * private copy fits: the room already has its WAL or journal sidecars, so the
+ * connection does not create them, and SQLite's own locking keeps the read
+ * consistent with the active writer.
+ */
+function readLiveRoom<T>(file: string, read: (db: DatabaseSync) => T): T {
+  const db = openQueryConnection(file);
+  try {
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
 /** Run a synchronous, repeatable read without creating sidecars in the source room. */
 export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -1171,7 +1192,15 @@ export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
       // a generation and SQLite's checksums delimit the last complete commit
       // in the copy. An append need not invalidate the snapshot, but a reset
       // changes the header salts and a checkpoint can change the main file.
-      const scratch = mkdtempSync(join(tmpdir(), "squad-read-"));
+      // When the scratch filesystem cannot hold the copy, fall back to a live
+      // read rather than making an active room unreadable.
+      let scratch: string;
+      try {
+        scratch = mkdtempSync(join(tmpdir(), "squad-read-"));
+      } catch (error) {
+        if (isScratchExhausted(error)) return readLiveRoom(file, read);
+        throw error;
+      }
       try {
         const copy = join(scratch, "squad.db");
         try {
@@ -1189,6 +1218,7 @@ export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
           }
           if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
         } catch (error) {
+          if (isScratchExhausted(error)) return readLiveRoom(file, read);
           if (unchanged()) throw error;
           continue;
         }
