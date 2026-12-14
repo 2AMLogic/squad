@@ -420,6 +420,9 @@ export async function runMcpServer(): Promise<void> {
         "one slot in the returned history, not one per occurrence — check its occurrences field " +
         "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event.",
       inputSchema: {
+        expected_room: z.string().min(1).optional().describe(
+          "Canonical room directory from squad prompt. A mismatch refuses to join before opening presence.",
+        ),
         persona: z
           .string()
           .regex(PERSONA_PATTERN)
@@ -448,7 +451,13 @@ export async function runMcpServer(): Promise<void> {
           ),
       },
     },
-    async ({ persona: requested, model, handoff_limit }) => {
+    async ({ persona: requested, model, handoff_limit, expected_room }) => {
+      if (expected_room !== undefined && expected_room !== ownRoom) {
+        throw new Error(
+          `squad_join: this connection serves ${JSON.stringify(ownRoom)}. ` +
+          `Connect to ${JSON.stringify(expected_room)} before joining.`,
+        );
+      }
       const notes: string[] = [];
       if (requested && requested !== squad.persona) {
         const outcome = squad.requestPersona(requested, pinned ?? null);

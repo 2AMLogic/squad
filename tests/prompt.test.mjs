@@ -45,15 +45,34 @@ const HARNESS_MARKERS = [
   "OPENCODE_SESSION_ID",
 ];
 
-function cli(args, { cwd = scratch, env = {} } = {}) {
-  const merged = { ...process.env, ...env };
-  for (const key of Object.keys(merged)) {
-    if (key.startsWith("SQUAD_") || HARNESS_MARKERS.includes(key)) delete merged[key];
+function cliEnv(overrides) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("SQUAD_") || HARNESS_MARKERS.includes(key)) delete env[key];
   }
-  Object.assign(merged, env);
+  return { ...env, ...overrides };
+}
+
+function cli(args, { cwd = scratch, env = {} } = {}) {
   return spawnSync(process.execPath, [entry, ...args], {
     cwd,
-    env: merged,
+    env: cliEnv(env),
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+}
+
+function followPrompt(prompt, command, cwd, env = {}) {
+  const snippet = [...prompt.matchAll(/`([^`]+)`/g)]
+    .map((match) => match[1])
+    .find((value) => value.includes(command));
+  assert.ok(snippet, prompt);
+  const script =
+    'test_node=$1; test_entry=$2\nsquad() { "$test_node" "$test_entry" "$@"; }\n' +
+    `${snippet.replace("--as LABEL", "--as reviewer")} --json`;
+  return spawnSync("bash", ["-c", script, "prompt", process.execPath, entry], {
+    cwd,
+    env: cliEnv(env),
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -164,9 +183,9 @@ test("formatRoomPrompt produces one harness-agnostic line for read-write and con
     open_goals: 0,
     recent_handoffs: 0,
     total_handoffs: 0,
-  });
+  }, "/workspace/my repo");
   assert.ok(spacedRo.includes(spacedRoom));
-  assert.ok(spacedRo.includes(`--room ${JSON.stringify(spacedRoom)}`));
+  assert.ok(spacedRo.includes("--room '/workspace/my repo'"));
 });
 
 test("squad prompt works on an uninitialized repo without creating .squad or squad.db", () => {
@@ -219,7 +238,69 @@ test("squad prompt works on an uninitialized repo without creating .squad or squ
   assert.equal(roPayload.context_only, true);
   assert.equal(roPayload.room_exists, false);
   assert.equal(roPayload.prompt, roLine);
+  const consult = followPrompt(roLine, "squad query", repo);
+  assert.equal(consult.status, 1, consult.stderr);
+  assert.match(consult.stderr, /no squad room/);
   assert.equal(existsSync(expectedRoom), false);
+});
+
+test("following the CLI join from another checkout binds the join to the literal room path", () => {
+  const repo = makeGitRepo("join-target");
+  const other = makeGitRepo("join-origin");
+  const room = join(repo, "O'Brien's \x60room\x60 $HOME\u2028\n");
+  const result = cli(["prompt"], { cwd: repo, env: { SQUAD_DIR: room } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout.slice(0, -1), /[\n\r\u2028]/);
+  assert.ok(result.stdout.includes(JSON.stringify(room).replaceAll("\x60", "\\u0060").replaceAll("\u2028", "\\u2028")));
+
+  const joined = followPrompt(result.stdout, "squad join", other, {
+    SQUAD_DIR: join(other, ".squad"),
+    LC_ALL: "C",
+  });
+  assert.equal(joined.status, 0, joined.stderr);
+  const db = new DatabaseSync(join(room, "squad.db"), { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) AS count FROM sessions").get().count, 1);
+  } finally {
+    db.close();
+  }
+  assert.equal(existsSync(join(other, ".squad")), false);
+});
+
+test("following context-only commands reads a symlinked room locally and through its checkout", () => {
+  const repo = makeGitRepo("O'Brien's checkout");
+  const reader = makeGitRepo("context-reader");
+  const room = join(scratch, "external room\n");
+  symlinkSync(room, join(repo, ".squad"));
+  process.env.SQUAD_DIR = room;
+  const db = openDb();
+  try {
+    const sender = new Squad(db, "sender");
+    sender.join();
+    sender.send("Prior handoff", "handoff");
+    writeFileSync(join(room, "routing.json"), JSON.stringify({ allow_context_reads_from: [reader] }));
+    const before = roomState(room);
+
+    const result = cli(["prompt", "--context-only"], { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trimEnd().split("\n").length, 1);
+    assert.ok(result.stdout.includes(JSON.stringify(room)));
+    const local = followPrompt(result.stdout, "squad query \"", repo, { CODEX_THREAD_ID: "test" });
+    const external = followPrompt(result.stdout, "squad query --room", reader, { CODEX_THREAD_ID: "test" });
+    for (const read of [local, external]) {
+      assert.equal(read.status, 0, read.stderr);
+      assert.equal(JSON.parse(read.stdout).rows[0].body, "Prior handoff");
+    }
+    assert.match(external.stderr, /external room content/);
+    assert.equal(roomState(room), before);
+    assert.equal(existsSync(join(reader, ".squad")), false);
+
+    const unrelated = cli(["prompt", "--context-only"], { cwd: reader, env: { SQUAD_DIR: room } });
+    assert.equal(unrelated.status, 0, unrelated.stderr);
+    assert.doesNotMatch(unrelated.stdout, /squad query --room/);
+  } finally {
+    db.close();
+  }
 });
 
 test("squad prompt counts open goals and recent handoffs accurately across retention and caps", () => {
