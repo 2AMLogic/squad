@@ -1,6 +1,7 @@
 /**
  * The code every `squad agent <runtime>` adapter shares (#261): the one
- * flag/env parser and the supervised child-process launcher (#391).
+ * flag/env parser, the supervised child-process launcher (#391), the
+ * `--help` resume-flag probe and the best-effort wake-handle recorder (#443).
  *
  * An adapter supplies only what differs — default persona, the bin env var,
  * the bin flag name and its usage string — via `AgentArgSpec`. Lives apart
@@ -8,9 +9,10 @@
  * (`agent.ts` imports every adapter).
  */
 import { spawn } from "node:child_process";
-import { envMinutes } from "./db.js";
+import { envMinutes, openDb } from "./db.js";
 import type { AgentOptions } from "./agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "./reentry.js";
+import { upsertWakeHandle, type WakeRuntime } from "./wake-handles.js";
 
 export interface AgentArgSpec {
   /** Default persona (and bin name unless `defaultBin` is set) when nothing overrides it, e.g. `codex`. */
@@ -121,4 +123,44 @@ export function spawnSupervised(
     });
     child.on("close", (code) => resolve(code));
   });
+}
+
+/**
+ * Probe `<bin> --help` for a resume flag rather than assuming the installed
+ * CLI has it: true only when the probe exits 0 and the help text lists
+ * `flag` as a whole word. A spawn failure reads as unsupported.
+ */
+export function probeHelpFlag(bin: string, flag: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let out = "";
+    const child = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    child.on("error", () => resolve(false));
+    child.on("close", (code) => resolve(code === 0 && new RegExp(`${flag}\\b`).test(out)));
+  });
+}
+
+/**
+ * Record a run's real session reference as the persona's wake handle
+ * (#173). Best-effort: an absent ref records nothing, and an unreachable
+ * room is swallowed -- never a supervisor failure.
+ */
+export function recordWakeHandleBestEffort(
+  persona: string,
+  runtime: WakeRuntime,
+  sessionRef: string | null,
+): void {
+  if (!sessionRef) return;
+  try {
+    const db = openDb();
+    try {
+      upsertWakeHandle(db, { persona, runtime, sessionRef, cwd: process.cwd() });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // best-effort
+  }
 }

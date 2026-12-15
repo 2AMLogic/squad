@@ -11,12 +11,9 @@
  * the pure parts (`parseClaudeResult`, `buildClaudeArgs`, `parseClaudeArgs`)
  * are exported and unit tested.
  */
-import { spawn } from "node:child_process";
-import { openDb } from "./db.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { FALLBACK_JOIN_PROMPT, resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
-import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
-import { upsertWakeHandle } from "./wake-handles.js";
+import { parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "./agent-args.js";
 
 export const CLAUDE_REENTRY_USAGE =
   "usage: squad agent claude [--persona <name>] [--claude <bin>] [--prompt <text>]\n" +
@@ -128,35 +125,6 @@ function runClaudeProcess(
   });
 }
 
-/** Probe `claude --help` for `--resume` rather than assuming the installed CLI has it. */
-export function probeClaudeResumeSupport(bin: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    let out = "";
-    const child = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "ignore"] });
-    child.stdout.on("data", (chunk: Buffer) => {
-      out += chunk.toString("utf8");
-    });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0 && /--resume\b/.test(out)));
-  });
-}
-
-/** Record the run's real `session_id` as the persona's wake handle (#173). Best-effort. */
-export function recordClaudeWakeHandle(persona: string): void {
-  const sessionRef = lastResult.sessionId;
-  if (!sessionRef) return;
-  try {
-    const db = openDb();
-    try {
-      upsertWakeHandle(db, { persona, runtime: "claude", sessionRef, cwd: process.cwd() });
-    } finally {
-      db.close();
-    }
-  } catch {
-    // best-effort
-  }
-}
-
 export const claudeAdapter: AgentAdapter = {
   runtime: "claude",
   usage: CLAUDE_REENTRY_USAGE,
@@ -166,8 +134,8 @@ export const claudeAdapter: AgentAdapter = {
   launch: (prompt, extraArgs) => buildClaudeArgs({ mode: "fresh", prompt, extraArgs }),
   resume: (prompt, extraArgs) =>
     buildClaudeArgs({ mode: "resume", prompt, sessionId: resumeSessionId, extraArgs }),
-  supportsResume: probeClaudeResumeSupport,
+  supportsResume: (bin) => probeHelpFlag(bin, "--resume"),
   run: runClaudeProcess,
   detectTurnEnd: async () => lastResult.outcome,
-  recordWakeHandle: (persona) => recordClaudeWakeHandle(persona),
+  recordWakeHandle: (persona) => recordWakeHandleBestEffort(persona, "claude", lastResult.sessionId),
 };

@@ -8,12 +8,9 @@
  * `status`) for deterministic `--conversation <id>` resumption and verified
  * wake-handle registration.
  */
-import { spawn } from "node:child_process";
-import { openDb } from "./db.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
-import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
-import { upsertWakeHandle } from "./wake-handles.js";
+import { parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "./agent-args.js";
 
 export const ANTIGRAVITY_AGENT_USAGE =
   "usage: squad agent antigravity [--persona <name>] [--agy <bin>] [--prompt <text>]\n" +
@@ -132,35 +129,6 @@ function runAntigravityProcess(
   });
 }
 
-/** Probe `<bin> --help` for `--conversation` rather than assuming the installed CLI has it. */
-export function probeAntigravityResumeSupport(bin: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    let out = "";
-    const child = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "ignore"] });
-    child.stdout.on("data", (chunk: Buffer) => {
-      out += chunk.toString("utf8");
-    });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0 && /--conversation\b/.test(out)));
-  });
-}
-
-/** Record the run's verified `conversation_id` as the persona's wake handle (#398). Best-effort. */
-export function recordAntigravityWakeHandle(persona: string): void {
-  const sessionRef = lastResult.conversationId;
-  if (!sessionRef) return;
-  try {
-    const db = openDb();
-    try {
-      upsertWakeHandle(db, { persona, runtime: "antigravity", sessionRef, cwd: process.cwd() });
-    } finally {
-      db.close();
-    }
-  } catch {
-    // best-effort
-  }
-}
-
 export const antigravityAdapter: AgentAdapter = {
   runtime: "antigravity",
   usage: ANTIGRAVITY_AGENT_USAGE,
@@ -170,8 +138,8 @@ export const antigravityAdapter: AgentAdapter = {
   launch: (prompt, extraArgs) => buildAntigravityArgs({ mode: "fresh", prompt, extraArgs }),
   resume: (prompt, extraArgs) =>
     buildAntigravityArgs({ mode: "resume", prompt, conversationId: resumeConversationId, extraArgs }),
-  supportsResume: probeAntigravityResumeSupport,
+  supportsResume: (bin) => probeHelpFlag(bin, "--conversation"),
   run: runAntigravityProcess,
   detectTurnEnd: async () => lastResult.outcome,
-  recordWakeHandle: (persona) => recordAntigravityWakeHandle(persona),
+  recordWakeHandle: (persona) => recordWakeHandleBestEffort(persona, "antigravity", lastResult.conversationId),
 };
