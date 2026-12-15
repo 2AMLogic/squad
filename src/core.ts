@@ -635,17 +635,21 @@ export class Squad {
   private _persona: string;
   private automaticIdentity: AgentIdentity | null;
 
-  rebindDb(db: DatabaseSync): void {
+  /** Continue the same MCP session in a replacement room. Calls in flight
+   * keep the original Squad and its database until they finish. */
+  withDb(db: DatabaseSync): Squad {
+    const next = Object.assign(Object.create(Squad.prototype) as Squad, this);
     if (this.automaticIdentity) {
       const reserved = reserveAutomaticPersona(db, this.automaticIdentity, {
         prefer: this._persona,
       });
-      this._persona = reserved.persona;
-      this.labelOpen =
+      next._persona = reserved.persona;
+      next.labelOpen =
         this.labelOpen && reserved.minted && !this.automaticIdentity.model?.trim();
     }
-    this.db = db;
-    this._roomDir = undefined;
+    next.db = db;
+    next._roomDir = undefined;
+    return next;
   }
 
   /**
@@ -910,24 +914,12 @@ export class Squad {
       publications,
     };
   }
-  /**
-   * Read-only view of this room's current database. A long async operation
-   * (bank, outline publish) keeps reading the room it started in even if the
-   * MCP server rebinds this Squad to a replacement room meanwhile (#413).
-   * Writes that update this agent's identity stay on `this`.
-   */
-  private pinnedRead(): Squad {
-    const view = Object.create(this) as { db: DatabaseSync };
-    view.db = this.db;
-    return view as unknown as Squad;
-  }
   async outlinePublish(options: OutlinePublishOptions) {
-    const room = this.pinnedRead();
     return publishOutline(
       this.db,
       this.persona,
-      () => room.outlineRender(),
-      () => room.integrationGet(),
+      () => this.outlineRender(),
+      () => this.integrationGet(),
       () => this.touch(),
       options,
     );
@@ -939,8 +931,7 @@ export class Squad {
     return result;
   }
   async bank(id: string, options: BankOptions = {}) {
-    const room = this.pinnedRead();
-    return executeIntegration(new IntegrationLedger(this.db, this.persona), id, () => room.integrationGet(), () => this.touch(), options);
+    return executeIntegration(new IntegrationLedger(this.db, this.persona), id, () => this.integrationGet(), () => this.touch(), options);
   }
   integrationSummary() {
     const counts = { pending: 0, failed: 0, verified: 0 };
@@ -1511,14 +1502,15 @@ export class Squad {
    */
   async checkWait(
     waitSeconds: number,
-    opts: { peek?: boolean; onPoll?: () => void } = {},
+    opts: { peek?: boolean; onPoll?: () => Squad | void } = {},
   ): Promise<Message[]> {
     const deadline = Date.now() + waitSeconds * 1000;
+    let room: Squad = this;
     for (;;) {
-      const messages = this.check(opts);
+      const messages = room.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
       await new Promise((r) => setTimeout(r, 700));
-      opts.onPoll?.();
+      room = opts.onPoll?.() ?? room;
     }
   }
 

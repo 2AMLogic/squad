@@ -1137,7 +1137,7 @@ function retryRoomOpen<T>(open: () => T): T {
 
 function assertRoomFile(path: string, file: BigIntStats): BigIntStats {
   const current = databaseFileStat(path);
-  if (current === null || !sameFile(file, current)) {
+  if (current === null || !sameFile(file, current) || file.birthtimeNs !== current.birthtimeNs) {
     throw new RoomChangedDuringOpen("squad.db changed while it was being opened");
   }
   return current;
@@ -1181,7 +1181,6 @@ function openRoomDatabase(
     // Serialize ownership changes outside the room DB: taking a lock on
     // squad.db itself can already make SQLite replay the wrong WAL.
     state = new DatabaseSync(statePath);
-    const stateFile = statSync(statePath, { bigint: true });
     state.exec(`
       PRAGMA busy_timeout = 5000;
       BEGIN EXCLUSIVE;
@@ -1189,21 +1188,34 @@ function openRoomDatabase(
         id INTEGER PRIMARY KEY CHECK (id = 1),
         state_inode TEXT NOT NULL,
         db_inode TEXT NOT NULL,
+        db_birthtime TEXT,
         db_origin TEXT,
         wal_file TEXT,
         shm_file TEXT,
         wal_header TEXT
       );
     `);
+    const stateFile = statSync(statePath, { bigint: true });
     const stateInode = `${stateFile.dev}:${stateFile.ino}`;
     const dbInode = `${file.dev}:${file.ino}`;
-    if (!state.prepare("SELECT 1 FROM pragma_table_info('room_file') WHERE name = 'db_origin'").get()) {
-      state.exec("ALTER TABLE room_file ADD COLUMN db_origin TEXT");
+    const dbBirthtime = file.birthtimeNs === 0n ? null : file.birthtimeNs.toString();
+    const columns = state.prepare("PRAGMA table_info(room_file)").all();
+    for (const column of ["db_birthtime", "db_origin"]) {
+      if (!columns.some(({ name }) => name === column)) {
+        state.exec(`ALTER TABLE room_file ADD COLUMN ${column} TEXT`);
+      }
     }
     const recorded = state.prepare("SELECT * FROM room_file WHERE id = 1").get();
     // A copied state file has no authority over this room's WAL. When
     // replacing a database, discard only sidecars recorded for the old file.
-    const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
+    const tracked = recorded?.state_inode === stateInode ? recorded : undefined;
+    // For a record without birth time, a newer main file or a different
+    // checkpointed origin can still establish that it was replaced.
+    const replaced = tracked !== undefined && (tracked.db_inode !== dbInode ||
+      (tracked.db_birthtime !== null && dbBirthtime !== null
+        ? tracked.db_birthtime !== dbBirthtime
+        : file.birthtimeNs > stateFile.mtimeNs ||
+          (file.size > 0n && hasDifferentDatabaseOrigin(resolvedPath, tracked.db_origin))));
     const previousSidecars = [recorded?.wal_file, recorded?.shm_file];
     for (const [index, sidecar] of sidecarPaths.entries()) {
       const current = assertCurrent();
@@ -1214,31 +1226,19 @@ function openRoomDatabase(
       // mode. Its sidecars are stale even if SQLite restarted the old WAL
       // in place after we recorded its header.
       if (current.size > 0n) {
-        // A different WAL file at a replaced populated database is not proof
-        // of ownership: a restored copy and a log recreated by an older writer
-        // between opens look alike, and replaying the latter over the
-        // replacement overwrites its pages. Refuse before changing anything;
-        // removing squad.db-state vouches for the sidecars.
-        if (!sameSidecar) {
-          if (replaced && index === 0 && sidecarFile !== null && sidecarFile.size !== 0n) {
-            throw new Error(
-              `${sidecar} may belong to the restored database or to an earlier writer of the replaced one; ` +
-                `if it belongs to the restored database, remove ${statePath} to adopt it, ` +
-                "otherwise remove the stale WAL and shared-memory sidecars before reopening",
-            );
-          }
-          continue;
-        }
-        // A truncated WAL has no frames to preserve. A nonempty WAL may
-        // belong to the replacement, so verify ownership before unlinking.
-        if (index === 0 && sidecarFile?.size !== 0n &&
-            (!recorded.wal_header || walHeader(sidecar) !== recorded.wal_header ||
-             !hasDifferentDatabaseOrigin(resolvedPath, recorded.db_origin))) {
+        // Only discard a nonempty WAL when it still matches the record and
+        // the main file has a different origin. A new WAL may have been
+        // restored with the replacement or recreated by an earlier writer.
+        if (replaced && index === 0 && sidecarFile !== null && sidecarFile.size !== 0n &&
+            (!sameSidecar || !tracked.wal_header || walHeader(sidecar) !== tracked.wal_header ||
+             !hasDifferentDatabaseOrigin(resolvedPath, tracked.db_origin))) {
           throw new Error(
             `${sidecar} may belong to the restored database; ` +
-              "restore the database and its sidecars together as new files before reopening",
+              `if it belongs to the restored database, restore the verified matching set as new files and remove ${statePath} to adopt it; ` +
+              "otherwise remove the stale WAL and shared-memory sidecars before reopening",
           );
         }
+        if (!sameSidecar) continue;
       }
       assertCurrent();
       try {
@@ -1258,12 +1258,13 @@ function openRoomDatabase(
     const origin = db.prepare("SELECT id FROM database_origin").get()?.id ?? null;
     if (
       recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode ||
+      recorded.db_birthtime !== dbBirthtime ||
       recorded.wal_file !== wal || recorded.shm_file !== shm || recorded.wal_header !== header ||
       recorded.db_origin !== origin
     ) {
       state.prepare(
-        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, db_origin, wal_file, shm_file, wal_header) VALUES (1, ?, ?, ?, ?, ?, ?)",
-      ).run(stateInode, dbInode, origin, wal, shm, header);
+        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, db_birthtime, db_origin, wal_file, shm_file, wal_header) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(stateInode, dbInode, dbBirthtime, origin, wal, shm, header);
     }
     state.exec("COMMIT");
     return { db, sidecars, resolvedPath };

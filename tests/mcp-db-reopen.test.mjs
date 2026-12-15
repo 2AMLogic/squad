@@ -11,7 +11,8 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { closeDbHandle, dbHandleIsCurrent, openDbHandle } from "../dist/db.js";
+import { closeDbHandle, dbHandleIsCurrent, openDbHandle, openExistingRoom } from "../dist/db.js";
+import { Squad } from "../dist/core.js";
 
 const entry = resolve("dist/index.js");
 const exec = promisify(execFile);
@@ -626,6 +627,7 @@ test("replacing only squad.db with an exact copy preserves its committed WAL", a
     });
     assert.equal(result.status, 1, result.stderr || result.stdout);
     assert.match(result.stderr, /may belong to the restored database/);
+    assert.match(result.stderr, /remove .*squad\.db-state to adopt it/);
     assert.deepEqual(files.map((path) => fs.readFileSync(path)), before);
 
     // Reinstall the known matching files under fresh inodes and vouch for
@@ -705,6 +707,18 @@ test("opening older and copied rooms preserves committed messages in their own W
         { sender: "cli", body: "after-open" },
       ]);
     }
+
+    const state = new DatabaseSync(join(room, "squad.db-state"));
+    try {
+      state.exec("ALTER TABLE room_file DROP COLUMN db_birthtime");
+    } finally {
+      state.close();
+    }
+    runCli(room, ["send", "after-state-upgrade"], { SQUAD_PERSONA: "cli" });
+    assert.deepEqual(readChatMessages(join(room, "squad.db")), [
+      { sender: "mcp", body: "in-wal" },
+      { sender: "cli", body: "after-state-upgrade" },
+    ]);
   } finally {
     await session?.client.close().catch(() => {});
     rmSync(base, { recursive: true, force: true });
@@ -840,35 +854,94 @@ for (const firstOpener of ["CLI", "MCP"]) {
   });
 }
 
-test("a second tool call during a moved room handoff lets an in-flight squad_bank finish in its own room", async () => {
-  const base = mkdtempSync(join(tmpdir(), "squad-inflight-bank-"));
-  const room = join(base, ".squad");
-  const moved = join(base, "moved");
+for (const firstOpener of ["CLI", "MCP"]) {
+  test(`${firstOpener} preserves a restored database when its inode number is reused`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-reused-db-inode-"));
+    const room = join(base, ".squad");
+    const backup = join(base, "backup");
+    const dbFile = join(room, "squad.db");
+    let session;
+    try {
+      runCli(room, ["send", "original"], { SQUAD_PERSONA: "old" });
+      runCli(backup, ["send", "from-backup"], { SQUAD_PERSONA: "backup" });
+      const writer = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        import { openDb } from ${JSON.stringify(new URL("../dist/db.js", import.meta.url).href)};
+        const db = openDb();
+        db.exec("PRAGMA wal_autocheckpoint = 0");
+        db.prepare("UPDATE messages SET body = 'wal-only' WHERE kind = 'chat'").run();
+        openDb();
+        process.kill(process.pid, "SIGKILL");
+      `], { env: cliEnv(room, {}) });
+      assert.equal(writer.signal, "SIGKILL", writer.stderr.toString());
+      assert.ok(statSync(`${dbFile}-wal`).size > 0);
+
+      const oldInode = dbInode(dbFile);
+      const oldBirthtime = statSync(dbFile, { bigint: true }).birthtimeNs;
+      renameSync(join(backup, "squad.db"), dbFile);
+      const newInode = dbInode(dbFile);
+      assert.notEqual(oldInode, newInode);
+      assert.notEqual(statSync(dbFile, { bigint: true }).birthtimeNs, oldBirthtime);
+      // Model inode reuse deterministically, including on filesystems that
+      // never reuse the inode during a test. Keep the recorded birth time.
+      const state = new DatabaseSync(`${dbFile}-state`);
+      try {
+        const { db_inode: recorded } = state.prepare("SELECT db_inode FROM room_file").get();
+        assert.equal(recorded, oldInode);
+        state.prepare("UPDATE room_file SET db_inode = ?").run(newInode);
+      } finally {
+        state.close();
+      }
+      assert.deepEqual(readChatMessages(pathToFileURL(dbFile).href + "?immutable=1", true).map((m) => m.body), ["from-backup"]);
+
+      if (firstOpener === "CLI") {
+        runCli(room, ["send", "after"], { SQUAD_PERSONA: "cli" });
+      } else {
+        session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+        await callTool(session.client, "squad_send", { body: "after" });
+        await session.client.close();
+        session = undefined;
+      }
+      assert.deepEqual(readChatMessages(dbFile, true).map((m) => m.body), ["from-backup", "after"]);
+    } finally {
+      await session?.client.close().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+function integrationFixture(base) {
   const repo = join(base, "repo");
   const bare = join(base, "integration.git");
-  const started = join(base, "build-started");
-  const release = join(base, "build-release");
   const git = (...args) => {
     const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
+  mkdirSync(repo);
+  assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+  assert.equal(spawnSync("git", ["init", "--bare", "-q", bare]).status, 0);
+  git("config", "user.name", "test");
+  git("config", "user.email", "test@example.org");
+  git("remote", "add", "origin", bare);
+  fs.writeFileSync(join(repo, "bank-base"), "baseline");
+  git("add", "bank-base");
+  git("commit", "-qm", "baseline");
+  git("push", "origin", "HEAD:research/integration");
+  fs.writeFileSync(join(repo, "bank-artifact"), "committed artifact");
+  git("add", "bank-artifact");
+  git("commit", "-qm", "artifact");
+  return { repo, commit: git("rev-parse", "HEAD") };
+}
+
+test("a second tool call during a moved room handoff lets an in-flight squad_bank finish in its own room", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-inflight-bank-"));
+  const room = join(base, ".squad");
+  const moved = join(base, "moved");
+  const started = join(base, "build-started");
+  const release = join(base, "build-release");
   let session;
   try {
-    mkdirSync(repo);
-    assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
-    assert.equal(spawnSync("git", ["init", "--bare", "-q", bare]).status, 0);
-    git("config", "user.name", "test");
-    git("config", "user.email", "test@example.org");
-    git("remote", "add", "origin", bare);
-    fs.writeFileSync(join(repo, "bank-base"), "baseline");
-    git("add", "bank-base");
-    git("commit", "-qm", "baseline");
-    git("push", "origin", "HEAD:research/integration");
-    fs.writeFileSync(join(repo, "bank-artifact"), "committed artifact");
-    git("add", "bank-artifact");
-    git("commit", "-qm", "artifact");
-    const commit = git("rev-parse", "HEAD");
+    const { repo, commit } = integrationFixture(base);
 
     session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
     await callTool(session.client, "squad_integration_set", {
@@ -905,6 +978,87 @@ test("a second tool call during a moved room handoff lets an in-flight squad_ban
     assert.deepEqual(readChatMessages(join(room, "squad.db")).map((m) => m.body), ["new-room", "via-mcp"]);
     await session.client.close();
     session = undefined;
+  } finally {
+    fs.writeFileSync(release, "");
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a second tool call during a moved room handoff lets squad_node_review resolve in its own room", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-inflight-review-"));
+  const room = join(base, ".squad");
+  const moved = join(base, "moved");
+  const pause = join(base, "pause-review");
+  const started = join(base, "review-started");
+  const release = join(base, "review-release");
+  let session;
+  try {
+    const { repo, commit } = integrationFixture(base);
+    runCli(room, ["send", "old-room"], { SQUAD_PERSONA: "author" });
+    const db = openExistingRoom(room);
+    let attempt;
+    let request;
+    try {
+      const author = new Squad(db, "author");
+      author.integrationSet({
+        repository: repo,
+        remote: "origin",
+        branch: "research/integration",
+        build_command: `if [ -e '${pause}' ]; then touch '${started}'; while [ ! -e '${release}' ]; do sleep 0.1; done; fi; test -f bank-artifact`,
+        steward: "reviewer",
+      }, 0);
+      const node = author.nodeCreate({
+        title: "Research claim",
+        question: "What does the artifact establish?",
+        artifacts: [{ path: "bank-artifact", commit }],
+      });
+      const submission = author.nodeSubmit(node.id, node.revision, "bank-for-review", 1);
+      attempt = await author.bank(submission.id);
+      assert.equal(attempt.status, "verified");
+      request = author.nodeClaim(node.id, node.revision).review;
+    } finally {
+      db.close();
+    }
+
+    fs.writeFileSync(pause, "");
+    session = await connectMcp(room, { SQUAD_PERSONA: "reviewer" });
+    await callTool(session.client, "squad_review_claim", { id: request.id });
+    const review = session.client.callTool({
+      name: "squad_node_review",
+      arguments: {
+        request_id: request.id,
+        request_key: "inflight-review",
+        attempt_id: attempt.id,
+        verdict: "approve",
+        rationale: "Independently reproduced the configured build.",
+      },
+    });
+    review.catch(() => {});
+    await waitFor(() => existsSync(started), 15000);
+
+    renameSync(room, moved);
+    await callTool(session.client, "squad_send", { body: "via-mcp" });
+    fs.writeFileSync(release, "");
+    const result = await review;
+    assert.ok(!result.isError, JSON.stringify(result));
+    const receipt = JSON.parse(result.content[0].text);
+    assert.equal(receipt.status, "approved");
+
+    const old = new DatabaseSync(join(moved, "squad.db"), { readOnly: true });
+    const replacement = new DatabaseSync(join(room, "squad.db"), { readOnly: true });
+    try {
+      const stored = old.prepare("SELECT receipt_json, lease_expires FROM node_reviews WHERE id = ?").get(receipt.id);
+      assert.equal(JSON.parse(stored.receipt_json).status, "approved");
+      assert.equal(stored.lease_expires, 0);
+      assert.equal(old.prepare("SELECT status FROM review_requests WHERE id = ?").get(request.id).status, "resolved");
+      assert.equal(replacement.prepare("SELECT count(*) AS n FROM node_reviews").get().n, 0);
+      assert.equal(replacement.prepare("SELECT count(*) AS n FROM review_requests").get().n, 0);
+    } finally {
+      replacement.close();
+      old.close();
+    }
+    assert.deepEqual(readChatMessages(join(room, "squad.db")).map((m) => m.body), ["via-mcp"]);
   } finally {
     fs.writeFileSync(release, "");
     await session?.client.close().catch(() => {});

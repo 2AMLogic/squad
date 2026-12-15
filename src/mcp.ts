@@ -90,7 +90,7 @@ const ROOM_ARG = z
 export async function runMcpServer(): Promise<void> {
   const pinned = process.env.SQUAD_PERSONA || undefined;
   let handle: DbHandle | null = openDbHandle();
-  const squad = new Squad(handle.db, pinned, identityFromEnv());
+  let squad = new Squad(handle.db, pinned, identityFromEnv());
   // Opportunistic relay (#113): after each message insert, schedule a
   // fire-and-forget pass to any SQUAD_RELAY_ENDPOINT. A no-op when unset, and
   // never able to block or fail the tool call that inserted the message.
@@ -153,7 +153,9 @@ export async function runMcpServer(): Promise<void> {
     }
     if (stale !== null && others > 0) retired.add(stale);
     try {
-      handle = reopenDbHandle(others > 0 ? null : stale, (nextDb) => squad.rebindDb(nextDb));
+      handle = reopenDbHandle(others > 0 ? null : stale, (nextDb) => {
+        squad = squad.withDb(nextDb);
+      });
     } catch (error) {
       if (stale !== null && others > 0) {
         retired.delete(stale);
@@ -161,17 +163,13 @@ export async function runMcpServer(): Promise<void> {
       }
       throw error;
     }
-    if (self?.handle === stale) {
-      release(self);
-      acquire(self);
-    }
     squad.onMessageInserted = opportunisticRelay(handle.db);
     try {
       squad.registerHolder();
     } catch {}
   };
 
-  // Resolve the caller after the tool wrapper has rebound Squad to the active room.
+  // Resolve the caller after the tool wrapper has selected the active room.
   const ownRoom = () => squad.roomDir ?? canonicalRoomDir(squadDir());
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
@@ -696,7 +694,15 @@ export async function runMcpServer(): Promise<void> {
     async ({ wait_seconds, peek }) => {
       const messages = await squad.checkWait(wait_seconds ?? 0, {
         peek,
-        onPoll: reopenIfReplaced,
+        onPoll: () => {
+          reopenIfReplaced();
+          const hold = callHold.getStore();
+          if (hold && hold.handle !== handle) {
+            release(hold);
+            acquire(hold);
+          }
+          return squad;
+        },
       });
       return json({ messages, ...squad.checkSummary() });
     },
