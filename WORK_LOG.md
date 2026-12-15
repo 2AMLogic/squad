@@ -9,6 +9,14 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-15
+
+- **PR #414**: fix: reopen squad.db in stdio MCP server when replaced on disk
+- **PR #445**: refactor: share the help-flag probe and wake-handle recorder across agent adapters
+- **PR #441**: chore(deps-dev): bump @types/node from 26.6.6 to 26.6.11 in the npm-minor-patch group
+- **Issue #413** (closed): src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk
+- **Issue #443** (closed): Dedupe resume-support probe and wake-handle recorder across claude/antigravity adapters
+
 ### 2026-12-14
 
 - **PR #440**: feat: add squad prompt CLI and update shared skills and parity tests
