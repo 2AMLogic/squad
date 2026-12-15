@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,9 @@ delete process.env.SQUAD_RETENTION_DAYS;
 const { openDb, ROOM_TABLES } = await import("../dist/db.js");
 const { Squad, receiveCrossRoomRequest } = await import("../dist/core.js");
 const { runWait } = await import("../dist/wait.js");
-const { parseDuration, formatDuration, retentionDays } = await import("../dist/retention.js");
+const { parseDuration, formatDuration, retentionDays, formatPruneReport } =
+  await import("../dist/retention.js");
+const { compactNodeRevisions } = await import("../dist/nodes.js");
 const { parsePruneArgs } = await import("../dist/cli.js");
 
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -83,10 +85,11 @@ test("parseDuration accepts s/m/h/d/w, defaults to days, rejects junk", () => {
 });
 
 test("parsePruneArgs: flags, default window, usage errors", () => {
-  assert.deepEqual(parsePruneArgs([]), { olderThanMs: 3 * DAY, dryRun: false, json: false });
+  assert.deepEqual(parsePruneArgs([]), { olderThanMs: 3 * DAY, dryRun: false, includeHandoffs: false, json: false });
   assert.deepEqual(parsePruneArgs(["--dry-run", "--older-than", "7d", "--json"]), {
     olderThanMs: 7 * DAY,
     dryRun: true,
+    includeHandoffs: false,
     json: true,
   });
   assert.equal(parsePruneArgs(["--older-than=12h"]).olderThanMs, 12 * 3_600_000);
@@ -325,6 +328,180 @@ test("prune keeps old messages a pending reply delivery or a relay still needs",
   );
 });
 
+// Disk space (#419). SQLite keeps the pages of deleted rows on its free list,
+// so the deletions alone leave the room as large as before; the VACUUM after
+// them is what hands the space back. Sizes come straight from the filesystem.
+
+/** What the room takes on disk, `squad.db` + `-wal`, read without SQLite. */
+function roomBytes(db) {
+  const { file } = db.prepare("PRAGMA database_list").get();
+  return ["", "-wal"].reduce(
+    (bytes, suffix) => bytes + (existsSync(file + suffix) ? statSync(file + suffix).size : 0),
+    0,
+  );
+}
+
+/** Every statement a connection is handed afterwards, through exec() or prepare(). */
+function loggedStatements(db) {
+  const sql = [];
+  for (const method of ["exec", "prepare"]) {
+    const original = db[method].bind(db);
+    db[method] = (source) => {
+      sql.push(String(source));
+      return original(source);
+    };
+  }
+  return sql;
+}
+
+const reclamation = (sql) => sql.filter((s) => /^(VACUUM|PRAGMA wal_checkpoint)/.test(s));
+
+/** A room holding `count` aged 3 KB messages around one fresh one. */
+function bulkyRoom(count = 600) {
+  const db = freshRoom();
+  const bob = new Squad(db, "bob");
+  // Rows go in through one transaction: each send() commits on its own.
+  const insert = db.prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('bob', 'chat', ?, ?)");
+  db.exec("BEGIN");
+  for (let i = 0; i < count; i++) insert.run(`${i} ${"x".repeat(3000)}`, ago(10));
+  db.exec("COMMIT");
+  bob.send("a fresh message");
+  return { db, bob };
+}
+
+const freedLine = /disk: [\d.]+ [KM]B before, [\d.]+ [KM]B after \(squad\.db \+ -wal\): [\d.]+ [KM]B freed/;
+
+test("the prune summary reports measured disk changes even when another connection changes the size", () => {
+  const db = freshRoom();
+  const base = new Squad(db, "alice").prune({ olderThanMs: 3 * DAY });
+  db.close();
+
+  for (const [overrides, afterKB, expected] of [
+    [{ dry_run: true, messages: 1 }, 276, "grew by 20 KB (dry run)"],
+    [{}, 276, "grew by 20 KB (nothing deleted)"],
+    [{ messages: 1 }, 276, "grew by 20 KB"],
+    [{ dry_run: true }, 240, "shrank by 16 KB (dry run)"],
+    [{}, 240, "shrank by 16 KB (nothing deleted)"],
+    [{ messages: 1, vacuum_deferred: "room busy" }, 276, "grew by 20 KB; vacuum deferred: room busy"],
+  ]) {
+    const report = {
+      ...base,
+      ...overrides,
+      bytes_before: 256 * 1024,
+      bytes_after: afterKB * 1024,
+      bytes_freed: (256 - afterKB) * 1024,
+    };
+    const line = formatPruneReport(report).trimEnd().split("\n").at(-1);
+    assert.equal(line, `disk: 256 KB before, ${afterKB} KB after (squad.db + -wal): ${expected}`);
+  }
+});
+
+test("a prune that deletes rows returns their pages to the filesystem and reports the bytes", () => {
+  const { db, bob } = bulkyRoom();
+  const before = roomBytes(db);
+  assert.ok(before > 1_000_000, `the room is large enough to shrink (${before} bytes)`);
+
+  const report = bob.prune({ olderThanMs: 3 * DAY });
+  const after = roomBytes(db);
+  assert.ok(after < before / 2, `squad.db + -wal shrink on disk: ${before} -> ${after}`);
+  assert.equal(report.bytes_before, before);
+  assert.equal(report.bytes_after, after);
+  assert.equal(report.bytes_freed, before - after);
+  assert.equal(report.vacuum_deferred, null);
+  assert.match(formatPruneReport(report), freedLine);
+  assert.deepEqual(
+    db.prepare("SELECT body FROM messages").all().map((m) => m.body),
+    ["a fresh message"],
+  );
+});
+
+test("a prune that deletes nothing, and a dry run, never VACUUM", () => {
+  // Nothing has aged out: the file is left alone.
+  const quiet = freshRoom();
+  new Squad(quiet, "bob").send("still live");
+  const idleSql = loggedStatements(quiet);
+  const idle = new Squad(quiet, "alice").prune({ olderThanMs: 3 * DAY });
+  assert.equal(idle.messages, 0);
+  assert.equal(idle.bytes_freed, 0);
+  assert.equal(idle.bytes_before, idle.bytes_after);
+  assert.equal(idle.vacuum_deferred, null);
+  assert.match(formatPruneReport(idle), /disk: [\d.]+ [KM]B \(squad\.db \+ -wal\), unchanged \(nothing deleted\)/);
+  assert.deepEqual(reclamation(idleSql), []);
+
+  // A dry run writes nothing, so it reclaims nothing either; the real run that
+  // follows is the one that does, once.
+  const { db, alice } = seededRoom();
+  const sql = loggedStatements(db);
+  const dry = alice.prune({ olderThanMs: 3 * DAY, dryRun: true });
+  assert.ok(dry.messages > 0);
+  assert.match(formatPruneReport(dry), /disk: [\d.]+ [KM]B \(squad\.db \+ -wal\), unchanged \(dry run\)/);
+  assert.deepEqual(reclamation(sql), []);
+  const real = alice.prune({ olderThanMs: 3 * DAY });
+  assert.equal(real.messages, dry.messages);
+  assert.deepEqual(reclamation(sql), ["VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)"]);
+});
+
+test("a busy VACUUM defers to a note and never fails the prune", () => {
+  const { db, bob } = bulkyRoom();
+  const other = new DatabaseSync(db.prepare("PRAGMA database_list").get().file);
+  // A peer takes the room the moment the deletions commit, before the VACUUM.
+  const exec = db.exec.bind(db);
+  db.exec = (sql) => {
+    exec(sql);
+    if (sql === "RELEASE squad_prune") other.exec("BEGIN IMMEDIATE");
+  };
+  db.exec("PRAGMA busy_timeout = 20");
+  const before = roomBytes(db);
+
+  const report = bob.prune({ olderThanMs: 3 * DAY });
+  assert.ok(report.messages >= 600, `the prune itself succeeded (${report.messages} messages)`);
+  assert.deepEqual(
+    db.prepare("SELECT body FROM messages").all().map((m) => m.body),
+    ["a fresh message"],
+  );
+  assert.equal(report.bytes_before, before);
+  assert.ok(report.bytes_after >= before, "no space was returned");
+  assert.equal(report.bytes_freed, report.bytes_before - report.bytes_after);
+  assert.match(report.vacuum_deferred, /database is locked/);
+  assert.match(report.vacuum_deferred, /squad node compact/);
+  const text = formatPruneReport(report);
+  assert.ok(text.includes(`vacuum deferred: ${report.vacuum_deferred}`), text);
+  assert.doesNotMatch(text, freedLine);
+
+  // The note's remedy: once the room is quiet, the space comes back.
+  other.exec("ROLLBACK");
+  other.close();
+  compactNodeRevisions(db);
+  assert.ok(roomBytes(db) < before / 2, `${before} -> ${roomBytes(db)}`);
+});
+
+test("a reader holding a snapshot defers the space return without failing the prune", () => {
+  const { db, bob } = bulkyRoom();
+  // A peer in the middle of a read transaction: it keeps the write-ahead log in place.
+  const other = new DatabaseSync(db.prepare("PRAGMA database_list").get().file);
+  other.exec("BEGIN");
+  other.prepare("SELECT COUNT(*) AS n FROM messages").get();
+  db.exec("PRAGMA busy_timeout = 20");
+  const before = roomBytes(db);
+
+  const report = bob.prune({ olderThanMs: 3 * DAY });
+  assert.ok(report.messages >= 600);
+  assert.equal(report.bytes_freed, report.bytes_before - report.bytes_after);
+  assert.match(report.vacuum_deferred, /write-ahead log/);
+  assert.match(report.vacuum_deferred, /squad node compact/);
+  assert.ok(roomBytes(db) >= before, "the old file is still there while the reader holds the log");
+
+  // The note's promise: the next checkpoint returns the space.
+  other.exec("COMMIT");
+  other.close();
+  assert.deepEqual(
+    db.prepare("SELECT body FROM messages").all().map((m) => m.body),
+    ["a fresh message"],
+  );
+  assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
+  assert.ok(roomBytes(db) < before / 2, `${before} -> ${roomBytes(db)}`);
+});
+
 const entry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 
 test("squad prune CLI: --dry-run prints counts, then prunes; --help touches nothing", () => {
@@ -348,6 +525,7 @@ test("squad prune CLI: --dry-run prints counts, then prunes; --help touches noth
     assert.equal(dry.status, 0, dry.stderr);
     assert.match(dry.stdout, /dry run: would prune rows older than/);
     assert.match(dry.stdout, /messages: +1/);
+    assert.match(dry.stdout, /disk: .*\(squad\.db \+ -wal\), unchanged \(dry run\)/);
     assert.match(run("read").stdout, /hello/);
 
     const real = run("prune", "--json");
@@ -355,7 +533,13 @@ test("squad prune CLI: --dry-run prints counts, then prunes; --help touches noth
     const report = JSON.parse(real.stdout);
     assert.equal(report.dry_run, false);
     assert.equal(report.messages, 1);
+    assert.equal(report.vacuum_deferred, null);
+    for (const key of ["bytes_before", "bytes_after", "bytes_freed"])
+      assert.ok(Number.isInteger(report[key]), `${key} is a byte count`);
+    assert.equal(report.bytes_freed, report.bytes_before - report.bytes_after);
     assert.doesNotMatch(run("read").stdout, /hello/);
+
+    assert.match(run("prune").stdout, /disk: .*\(squad\.db \+ -wal\), unchanged \(nothing deleted\)/);
 
     const bad = run("prune", "--older-than", "soon");
     assert.notEqual(bad.status, 0);

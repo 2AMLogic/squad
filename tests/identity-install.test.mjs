@@ -65,6 +65,8 @@ test("agent CLI import does not pre-populate an empty destination", () => {
     "CLAUDE_CODE_ENTRYPOINT",
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
   ]) {
     delete env[key];
   }

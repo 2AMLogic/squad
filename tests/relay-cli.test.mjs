@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createServer as createUnixServer } from "node:net";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +13,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 import { openDb } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
+import { pruneRoom } from "../dist/retention.js";
 import { opportunisticRelay, relayConfigFromEnv, relayOnce, relayStatus } from "../dist/relay.js";
 import { parseRelayArgs, RELAY_USAGE, HELP } from "../dist/cli.js";
 
@@ -19,17 +22,27 @@ import { parseRelayArgs, RELAY_USAGE, HELP } from "../dist/cli.js";
 // runs after each message insert. As in tests/relay.test.mjs, the only
 // collector ever contacted is a mock bound to 127.0.0.1 in this process, so
 // CLI subprocesses are spawned asynchronously (spawnSync would block the very
-// event loop the mock answers on).
+// event loop the mock answers on). The safehouse target (#428) is covered the
+// same way against a mock daemon on a Unix socket in a temporary directory.
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(repoRoot, "dist", "index.js");
 // Node 22 prints an ExperimentalWarning for node:sqlite to stderr (engines is
 // >=22.16.0); silence it so stderr assertions see only squad's own output.
 const NODE_FLAGS = ["--no-warnings=ExperimentalWarning"];
-const RELAY_VARS = ["SQUAD_RELAY_ENDPOINT", "SQUAD_RELAY_HEADERS", "SQUAD_RELAY_ROOM_NAME", "SQUAD_RELAY_KINDS"];
+const RELAY_VARS = [
+  "SQUAD_RELAY_ENDPOINT",
+  "SQUAD_RELAY_HEADERS",
+  "SQUAD_RELAY_ROOM_NAME",
+  "SQUAD_RELAY_KINDS",
+  "SQUAD_RELAY_SAFEHOUSE_SOCKET",
+  "SQUAD_RELAY_SAFEHOUSE_ROOM",
+  "SQUAD_RELAY_SAFEHOUSE_PERSONA",
+];
+const SAFEHOUSE_ROOM = "#fleet:example.org";
 
 /** A mock OTLP/HTTP+JSON logs receiver (same shape as relay.test.mjs's). */
-async function mockOtlp(t) {
+async function mockOtlp(t, onRequest) {
   const requests = [];
   const state = { status: 200, gate: null };
   const server = createServer((req, res) => {
@@ -38,6 +51,7 @@ async function mockOtlp(t) {
     req.on("data", (c) => (raw += c));
     req.on("end", async () => {
       requests.push(raw);
+      onRequest?.(requests.length);
       if (state.gate) await state.gate;
       res.writeHead(state.status, { "content-type": "application/json" });
       res.end("");
@@ -141,12 +155,13 @@ test("squad relay argument parsing", () => {
     assert.throws(() => parseRelayArgs(bad), { message: RELAY_USAGE }, bad.join(" "));
 });
 
-test("help documents the relay command and all four relay env vars", () => {
+test("help documents the relay command, every relay env var, and the safehouse config file", () => {
   assert.match(HELP, /squad relay \[--once\]/);
   assert.match(HELP, /squad relay --follow/);
   assert.match(HELP, /squad relay status/);
   for (const v of RELAY_VARS) assert.ok(HELP.includes(v), `${v} is in squad help`);
   assert.match(HELP, /sends message bodies off this machine/);
+  assert.match(HELP, /\.squad\/safehouse\.json/);
 });
 
 // --- status ----------------------------------------------------------------
@@ -470,4 +485,301 @@ test("a hung collector does not delay a live MCP server's tool calls", async (t)
   const res = await call("squad_send", { body: "second" });
   assert.ok(!res.isError);
   assert.ok(Date.now() - started < 2000, "tool call returned while the relay POST is still hung");
+});
+
+// --- safehouse target (#428) -----------------------------------------------------------
+
+/** Escape a literal for use inside a RegExp. */
+const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A mock safehoused on a Unix socket (same protocol as relay-safehouse.test.mjs's). */
+async function mockSafehoused(t) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-cli-sh-"));
+  const socketPath = join(dir, "safehoused.sock");
+  const state = { send: "ack", error: "sending to room: M_UNKNOWN" };
+  const requests = [];
+  const connections = [];
+  const server = createUnixServer((sock) => {
+    connections.push(sock);
+    let buffer = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk) => {
+      buffer += chunk;
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line);
+        requests.push(req);
+        const reply = (body) => sock.write(`${JSON.stringify({ id: req.id, ...body })}\n`);
+        if (req.op === "hello") {
+          reply({ ok: true, user_id: "@safehoused:example.org" });
+          continue;
+        }
+        if (req.op === "members") {
+          reply({ ok: true, room_id: "!fleet:example.org", members: [] });
+          continue;
+        }
+        if (req.op === "list_rooms") {
+          reply({ ok: true, rooms: [{ room_id: "!fleet:example.org", encrypted: true }] });
+          continue;
+        }
+        if (state.send === "reject") reply({ ok: false, error: state.error });
+        else
+          reply({
+            ok: true,
+            event_id: `$event_${requests.length}`,
+            room_id: "!fleet:example.org",
+            type: req.type,
+          });
+      }
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => server.listen(socketPath, r));
+  t.after(async () => {
+    for (const c of connections) c.destroy();
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    socketPath,
+    state,
+    requests,
+    bodies: () => requests.filter((r) => r.op === "send").map((r) => r.body),
+  };
+}
+
+/** A socket path nothing listens on: the directory exists, the socket file does not. */
+function missingSafehouseSocket(t) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-cli-sh-missing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, "safehoused.sock");
+}
+
+const safehouseEnv = (socketPath) => ({
+  SQUAD_RELAY_SAFEHOUSE_SOCKET: socketPath,
+  SQUAD_RELAY_SAFEHOUSE_ROOM: SAFEHOUSE_ROOM,
+});
+
+test("the not-configured messages name the safehouse variables too", async (t) => {
+  const dir = freshRoom(t);
+  const status = await runCli(["relay", "status"], { SQUAD_DIR: dir });
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  assert.equal(status.stderr, "");
+  assert.match(
+    status.stdout,
+    /relay: not configured \(set SQUAD_RELAY_ENDPOINT, or SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM, to enable; see 'squad help'\)/,
+  );
+  const once = await runCli(["relay", "--once"], { SQUAD_DIR: dir });
+  assert.equal(once.status, 1);
+  assert.match(
+    once.stderr,
+    /relay: not configured -- set SQUAD_RELAY_ENDPOINT, or SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM/,
+  );
+});
+
+test("squad relay --once ships to the safehouse target, then status reports no lag", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  seed(dir, ["first", "second", "third"]);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+
+  const before = await runCli(["relay", "status"], env);
+  assert.equal(before.status, 0, before.stdout + before.stderr);
+  assert.match(before.stdout, /relay: configured/);
+  assert.match(before.stdout, new RegExp(`  socket: +${escaped(daemon.socketPath)}`));
+  assert.match(before.stdout, new RegExp(`  room: +${escaped(SAFEHOUSE_ROOM)}`));
+  assert.match(before.stdout, /  persona: +squad/);
+  assert.match(before.stdout, new RegExp(`  target: +safehouse:${escaped(daemon.socketPath)} room=${escaped(SAFEHOUSE_ROOM)}`));
+  assert.match(before.stdout, /lag: +3 unshipped message\(s\)/);
+  assert.match(before.stdout, /cursor: +message #0 \(never advanced\)/);
+  assert.doesNotMatch(before.stdout, /transport:/, "a lone target prints no transport line");
+
+  const once = await runCli(["relay", "--once"], env);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  assert.match(once.stdout, /shipped 3 message\(s\) to safehouse:/);
+  assert.deepEqual(
+    daemon.requests.map((r) => r.op),
+    ["hello", "members", "list_rooms", "send", "send", "send"],
+    "full history from message id 0, hello first",
+  );
+  assert.match(daemon.bodies()[0], /^claude: first\n\n\[squad\.message_id=[^\]]+\/1\]$/);
+
+  const after = await runCli(["relay", "status"], env);
+  assert.match(after.stdout, /lag: +0 unshipped message\(s\)/);
+  assert.match(after.stdout, /cursor: +message #3 \(last advanced /);
+  assert.match(after.stdout, /last error: none/);
+});
+
+test("a missing safehouse daemon fails squad relay --once, and status keeps the reason and the lag", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, ["hello"]);
+  const socket = missingSafehouseSocket(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(socket) };
+
+  const failed = await runCli(["relay", "--once"], env);
+  assert.equal(failed.status, 1, "a failed pass exits non-zero");
+  assert.match(failed.stdout, /unreachable: no safehouse daemon is listening there/);
+  assert.ok(failed.stdout.includes(socket), "the socket that was tried is named");
+  assert.match(failed.stdout, /cursor at #0/);
+
+  const status = await runCli(["relay", "status"], env);
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  assert.match(status.stdout, /last error: relay: safehouse .* unreachable: no safehouse daemon is listening there.*\(at \d{4}-/);
+  assert.match(status.stdout, /lag: +1 unshipped/);
+});
+
+test("a malformed .squad/safehouse.json is reported with the file to fix", async (t) => {
+  const dir = freshRoom(t);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "safehouse.json"), "{not json");
+  const res = await runCli(["relay", "--once"], { SQUAD_DIR: dir });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /invalid safehouse config at .*safehouse\.json: not valid JSON/);
+});
+
+test("squad relay --follow ships the backlog and live messages to safehouse until SIGTERM", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  seed(dir, ["backlog"]);
+  const child = spawn(process.execPath, [...NODE_FLAGS, entry, "relay", "--follow", "--interval", "0.1"], {
+    cwd: repoRoot,
+    env: envWith({ SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) }),
+  });
+  let stdout = "";
+  child.stdout.on("data", (c) => (stdout += c));
+  child.stderr.on("data", (c) => (stdout += c));
+  const exited = new Promise((r) => child.on("close", (status, sig) => r({ status, sig })));
+  t.after(() => child.kill("SIGKILL"));
+
+  await waitFor(() => daemon.bodies().some((b) => b.startsWith("claude: backlog\n")), "the backlog to ship");
+  seed(dir, ["live one"]);
+  await waitFor(() => daemon.bodies().some((b) => b.startsWith("claude: live one\n")), "a new message to ship");
+
+  child.kill("SIGTERM");
+  const { status, sig } = await exited;
+  assert.equal(sig, null, `exits on its own rather than dying to SIGTERM: ${stdout}`);
+  assert.equal(status, 0, stdout);
+  assert.match(stdout, /relay: stopped \(cursor at #2\)/);
+  assert.equal(daemon.bodies().length, 2);
+});
+
+for (const entryPoint of ["CLI", "MCP"]) {
+  test(`${entryPoint} protects both destinations during the first two-target backfill`, async (t) => {
+    const dir = freshRoom(t);
+    const daemon = await mockSafehoused(t);
+    const bodies = Array.from({ length: 101 }, (_, i) => `message ${i + 1}`);
+    seed(dir, bodies);
+    const db = new DatabaseSync(join(dir, "squad.db"));
+    t.after(() => db.close());
+    const day = 86_400_000;
+    db.prepare("UPDATE messages SET ts=?").run(new Date(Date.now() - 10 * day).toISOString());
+    let pruned, cursors;
+    const receiver = await mockOtlp(t, (count) => {
+      if (count === 2) {
+        cursors = db.prepare("SELECT last_message_id FROM relay_cursors ORDER BY target").all();
+        pruned = pruneRoom(db, { olderThanMs: 3 * day });
+      }
+    });
+    const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: receiver.endpoint, ...safehouseEnv(daemon.socketPath) };
+    if (entryPoint === "CLI") {
+      const once = await runCli(["relay", "--once"], env);
+      assert.equal(once.status, 0, once.stdout + once.stderr);
+    } else {
+      const call = await mcpClient(t, dir, env);
+      const sent = await call("squad_send", { body: "trigger backfill" });
+      assert.ok(!sent.isError, JSON.stringify(sent));
+      await waitFor(() => daemon.bodies().some((b) => b.startsWith("claude: trigger backfill\n")), "MCP backfill");
+    }
+    assert.deepEqual(cursors.map((row) => row.last_message_id), [100, 0]);
+    assert.equal(pruned.messages, 0);
+    assert.deepEqual(daemon.bodies().slice(0, 101).map((b) => b.split("\n")[0]), bodies.map((b) => `claude: ${b}`));
+  });
+}
+
+test("squad relay --once drains both targets, and status groups them by transport", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  const receiver = await mockOtlp(t);
+  seed(dir, ["one"]);
+  const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: receiver.endpoint, ...safehouseEnv(daemon.socketPath) };
+
+  const once = await runCli(["relay", "--once"], env);
+  assert.equal(once.status, 0, once.stdout + once.stderr);
+  assert.match(once.stdout, /shipped 1 message\(s\) to http:\/\/127\.0\.0\.1:\d+\/v1\/logs /);
+  assert.match(once.stdout, /shipped 1 message\(s\) to safehouse:/);
+  assert.deepEqual(receiver.bodies(), ["one"]);
+  assert.equal(daemon.bodies().length, 1);
+
+  const status = await runCli(["relay", "status"], env);
+  assert.equal(status.status, 0, status.stdout + status.stderr);
+  const lines = status.stdout.split("\n");
+  const otlpAt = lines.indexOf("  transport:  otlp");
+  const safehouseAt = lines.indexOf("  transport:  safehouse");
+  assert.ok(otlpAt > 0 && safehouseAt > otlpAt, status.stdout);
+  assert.ok(
+    lines.slice(otlpAt, safehouseAt).some((l) => l.startsWith("  target:     http://")),
+    "the otlp block names its endpoint",
+  );
+  assert.ok(
+    lines.slice(safehouseAt).some((l) => l.startsWith("  target:     safehouse:")),
+    "the safehouse block names its socket and room",
+  );
+});
+
+test("a broken safehouse config does not stop the OTLP target", async (t) => {
+  const dir = freshRoom(t);
+  const receiver = await mockOtlp(t);
+  const saved = process.env.SQUAD_DIR;
+  process.env.SQUAD_DIR = dir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = saved;
+  });
+  const db = openDb();
+  t.after(() => db.close());
+  const squad = new Squad(db, "claude");
+  const passes = [];
+  const originalError = console.error;
+  const warnings = [];
+  console.error = (...args) => warnings.push(args.join(" "));
+  try {
+    squad.onMessageInserted = opportunisticRelay(db, {
+      env: {
+        SQUAD_RELAY_ENDPOINT: receiver.endpoint,
+        SQUAD_RELAY_SAFEHOUSE_SOCKET: "relative.sock",
+        SQUAD_RELAY_SAFEHOUSE_ROOM: SAFEHOUSE_ROOM,
+      },
+      onPass: (r) => passes.push(r),
+    });
+    squad.send("still reaches the collector");
+    await waitFor(() => receiver.bodies().length === 1, "the OTLP pass");
+    await waitFor(() => warnings.length === 1, "the one-time warning");
+    assert.match(warnings[0], /absolute path/);
+    assert.match(warnings[0], /safehouse relay disabled/);
+    assert.deepEqual(
+      passes.map((r) => r.status),
+      ["ok"],
+      "only the target whose config is usable runs",
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("a live MCP server relays squad_send to safehouse, and a missing daemon does not fail the tool call", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const call = await mcpClient(t, freshRoom(t), safehouseEnv(daemon.socketPath));
+  const sent = await call("squad_send", { body: "over the socket" });
+  assert.ok(!sent.isError, JSON.stringify(sent));
+  await waitFor(
+    () => daemon.bodies().some((b) => b.startsWith("claude: over the socket\n")),
+    "the opportunistic pass",
+  );
+
+  const deadCall = await mcpClient(t, freshRoom(t), safehouseEnv(missingSafehouseSocket(t)));
+  const res = await deadCall("squad_send", { body: "nobody listening" });
+  assert.ok(!res.isError, JSON.stringify(res));
+  assert.match(res.content[0].text, /nobody listening/);
 });

@@ -460,10 +460,17 @@ test("a receipt-less v0.1.0 install is adopted without conflict, keeping the per
       join(f.repo, runtime, "skills/squad/references/conventions.md"),
       "utf8",
     );
+    const roomRule = conventions.split("\n").find((line) => line.startsWith("- **In a room session,"));
+    assert.ok(roomRule, `${runtime} must include the attended-room rule`);
     assert.match(
-      conventions,
-      /^- \*\*In a room session,.*`squad_join`.*returned `db` path.*CLI-only workers.*`squad send`.*in that same room/m,
-      `${runtime} must scope both room instructions to a room session`,
+      roomRule,
+      /MCP workers.*canonical room directory as `expected_room` to `squad_join`.*before opening presence/,
+      `${runtime} must require the MCP room check before opening presence`,
+    );
+    assert.match(
+      roomRule,
+      /CLI-only workers use the same `SQUAD_DIR` for joining and announcing themselves with `squad send`/,
+      `${runtime} must bind CLI joins and announcements to the same room`,
     );
     assert.ok(
       conventions.includes(attendance),

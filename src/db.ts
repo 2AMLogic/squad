@@ -1,9 +1,14 @@
 import { adoptNodes } from "./nodes.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
-import { homedir } from "node:os";
+import {
+  closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync,
+  unlinkSync, writeFileSync, type BigIntStats,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * Bumped whenever a table is added to (or removed from) ROOM_TABLES
@@ -435,6 +440,12 @@ CREATE TABLE IF NOT EXISTS relay_cursors (
   last_error TEXT,
   last_error_at TEXT
 );
+-- Local source identity shared by all Safehouse destinations. Like relay_cursors,
+-- this belongs to this database and is independent of imported room content.
+CREATE TABLE IF NOT EXISTS relay_source (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  source_id TEXT NOT NULL
+);
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.
@@ -470,6 +481,85 @@ CREATE TABLE IF NOT EXISTS wait_state (
   started_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+`;
+
+/**
+ * Science Card columns that make up the text `science_cards_fts` indexes,
+ * one per line: the title, the question and the card's narrative fields. The
+ * structured lists (attempts, attacks, insights, ...) are left out: they are
+ * records of work, not prose to search.
+ */
+const CARD_SEARCH_COLUMNS = [
+  "title",
+  "question",
+  "proposed_mechanism",
+  "math_model",
+  "standard_prediction",
+  "discriminating_prediction",
+  "decisive_falsifier",
+  "cheapest_test",
+  "prior_art_status",
+];
+
+/**
+ * SQL for the indexed text of a Science Card; `row` prefixes each column the
+ * way its statement names it (`new.` in a trigger, `c.` in a backfill).
+ */
+export function cardSearchTextSql(row: string): string {
+  return CARD_SEARCH_COLUMNS.map((c) => `COALESCE(${row}${c}, '')`).join(" || char(10) || ");
+}
+
+/**
+ * Full-text search index (#417) over room history: two FTS5 tables, kept in
+ * step with the tables they are derived from and never written by hand.
+ *
+ *  - `messages_fts` is an external-content table: it stores postings only and
+ *    reads each body from `messages` by rowid, so the room's text is not
+ *    stored twice (an index over a measured 85,000 messages / 116 MB added
+ *    about a quarter of the room's size).
+ *  - `science_cards_fts` indexes the composed text of {@link cardSearchTextSql}
+ *    in one column, so a snippet can span title, question and narrative.
+ *
+ * Triggers maintain both, not application code: `Squad.send()`, `pruneRoom()`,
+ * `Squad.clear()` and `Squad.importRoom()` each write `messages` through plain
+ * SQL, and so does anything else that ever does (an older squad build sharing
+ * the room, a `sqlite3` session); none of them has to know the index is
+ * there. Rows written while the triggers did not exist yet are picked up by
+ * the backfill in src/search.ts, which the first search runs.
+ *
+ * Both tables stay outside ROOM_TABLES and SCHEMA_VERSION: they are derived
+ * from room content, so a clear empties them through the triggers and an
+ * import fills them as its rows land. An export file carries a copy (the
+ * backup copies every page), but importRoom() reads only ROOM_TABLES from it,
+ * so an export written with or without the index imports exactly the same.
+ *
+ * No comments inside the statements: SQLite stores DDL text verbatim, and
+ * the FTS5 module re-parses the CREATE VIRTUAL TABLE text on every open.
+ */
+const SEARCH_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages WHEN EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = old.id) BEGIN
+  INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.id, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
+  INSERT INTO messages_fts (messages_fts, rowid, body)
+    SELECT 'delete', old.id, old.body WHERE EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = old.id);
+  INSERT INTO messages_fts (rowid, body) VALUES (new.id, new.body);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS science_cards_fts USING fts5(body);
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_ai AFTER INSERT ON science_cards BEGIN
+  INSERT INTO science_cards_fts (rowid, body) VALUES (new.id, ${cardSearchTextSql("new.")});
+END;
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_ad AFTER DELETE ON science_cards BEGIN
+  DELETE FROM science_cards_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS science_cards_fts_au AFTER UPDATE OF ${CARD_SEARCH_COLUMNS.join(", ")} ON science_cards BEGIN
+  DELETE FROM science_cards_fts WHERE rowid = old.id;
+  INSERT INTO science_cards_fts (rowid, body) VALUES (new.id, ${cardSearchTextSql("new.")});
+END;
 `;
 
 /** True when `<dir>/.git` is a pointer file, i.e. dir is a linked worktree. */
@@ -1153,8 +1243,15 @@ function openRoomDatabase(
  * SCHEMA_VERSION, regardless of what it was stamped as before. The pragma
  * exists for export/import compatibility checks (Squad.importRoom(),
  * src/core.ts), not to gate opening a db directly.
+ *
+ * The search index (SEARCH_SCHEMA) is created last, against the finished
+ * schema: opening a room only makes its objects exist. Filling it is left to
+ * the first search (src/search.ts), so no open pays for a large room's
+ * backfill -- the MCP server has five seconds to come up.
  */
 function migrateDb(db: DatabaseSync): void {
+  // busy_timeout first: even switching journal_mode takes the write lock, so
+  // two processes opening a fresh room at once must wait for each other.
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA journal_mode = WAL");
   db.exec(SCHEMA);
@@ -1163,6 +1260,7 @@ function migrateDb(db: DatabaseSync): void {
   ensureRelayErrorColumns(db);
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
+  db.exec(SEARCH_SCHEMA);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -1182,18 +1280,43 @@ export function canonicalRoomDir(dir: string): string {
   }
 }
 
+/** SQLite places journals beside the resolved database file, including through a file symlink. */
+export function canonicalRoomDbPath(dir: string): string {
+  return canonicalRoomDir(join(dir, "squad.db"));
+}
+
 /**
- * The canonical room a path refers to, using the same resolution as
- * `squad send --room` (#123): the repo root containing `path` (a linked
- * worktree resolves to its primary clone, a `.squad` dir to its repo), then
- * that root's `.squad`. Returns null when `path` is not inside any repo.
- * Symlinks are resolved first, so an alias cannot name a different room.
+ * Locate the owning repo and canonical room for a repo, a directory inside
+ * it, or its explicit `.squad` path. A checkout can share another checkout's
+ * room, and the owner can store that room outside its repo. Relative policy
+ * entries belong to the checkout whose `.squad` provides the room.
  */
+export function roomLocationForPath(path: string): { repoRoot: string; dir: string } | null {
+  const abs = resolve(path);
+  const start = basename(abs) === ".squad" ? dirname(abs) : abs;
+  const repoRoot = findRepoRoot(canonicalRoomDir(start));
+  if (!repoRoot) return null;
+  let roomPath = join(repoRoot, ".squad");
+  const dir = canonicalRoomDir(roomPath);
+  if (basename(dir) === ".squad") return { repoRoot: dirname(dir), dir };
+
+  // For custom storage, retain the last checkout's .squad on the way there.
+  let owner = repoRoot;
+  const visited = new Set<string>();
+  while (roomPath !== dir) {
+    if (visited.has(roomPath)) throw new Error(`cyclic room symlink at ${roomPath}`);
+    visited.add(roomPath);
+    const target = readlinkSync(roomPath);
+    const targetPath = isAbsolute(target) ? target : `${dirname(roomPath)}${sep}${target}`;
+    // Resolve the parent first, so a final .squad symlink stays visible.
+    roomPath = join(realpathSync(dirname(targetPath)), basename(targetPath));
+    if (basename(roomPath) === ".squad") owner = dirname(roomPath);
+  }
+  return { repoRoot: owner, dir };
+}
+
 export function roomDirForPath(path: string): string | null {
-  const abs = canonicalRoomDir(path);
-  const root = findRepoRoot(abs);
-  if (!root) return null;
-  return canonicalRoomDir(join(root, ".squad"));
+  return roomLocationForPath(path)?.dir ?? null;
 }
 
 /**
@@ -1234,11 +1357,169 @@ export function openDbReadOnly(): DatabaseSync {
   try {
     const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
     if (version.user_version !== SCHEMA_VERSION)
-      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying doctor --room.`);
+      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
     db.exec("PRAGMA busy_timeout = 5000");
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+export function openRoomReadOnly(dir: string = squadDir()): DatabaseSync {
+  const file = join(dir, "squad.db");
+  if (!existsSync(file))
+    throw new Error(`no squad room at ${dir}; no room was created`);
+  return openQueryConnection(file);
+}
+
+function openQueryConnection(file: string): DatabaseSync {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("PRAGMA query_only = 1");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function readStamp(file: string): BigIntStats | undefined {
+  return statSync(file, { bigint: true, throwIfNoEntry: false });
+}
+
+function sameReadStamp(before: BigIntStats | undefined, after: BigIntStats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return after.dev === before.dev && after.ino === before.ino &&
+    after.ctimeNs === before.ctimeNs && after.mtimeNs === before.mtimeNs && after.size === before.size;
+}
+
+function readWalHeader(file: string): Buffer {
+  const fd = openSync(file, "r");
+  try {
+    const header = Buffer.alloc(32);
+    return header.subarray(0, readSync(fd, header, 0, header.length, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** mkdtemp errors describe the destination. A copy error can also come from the source. */
+function scratchUnavailable(error: unknown, creatingDirectory: boolean): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOSPC" || code === "EDQUOT" || code === "EFBIG" || code === "EROFS" ||
+    (creatingDirectory && (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR"));
+}
+
+/**
+ * Keep SQLite on a private snapshot even when the configured temp volume is
+ * unavailable. Each candidate gets its own mode-0700 directory. Remove
+ * partial copies before moving to another filesystem.
+ */
+function copyRoomFiles(room: string, file: string, wal: boolean, rollback: boolean): string {
+  const roots = new Set([
+    resolve(tmpdir()),
+    process.env.XDG_RUNTIME_DIR,
+    process.platform === "linux" ? "/dev/shm" : undefined,
+    process.env.XDG_CACHE_HOME,
+    homedir(),
+  ]);
+  const sourceDirs = [canonicalRoomDir(room), dirname(file)];
+  let firstError: unknown;
+  for (const root of roots) {
+    if (!root || !isAbsolute(root)) continue;
+    let scratch: string | undefined;
+    try {
+      const parent = realpathSync(root);
+      if (sourceDirs.some((dir) => parent === dir || parent.startsWith(join(dir, sep)))) continue;
+      scratch = mkdtempSync(join(parent, "squad-read-"));
+      const copy = join(scratch, "squad.db");
+      copyFileSync(file, copy, constants.COPYFILE_FICLONE);
+      if (wal) copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_FICLONE);
+      if (rollback) copyFileSync(file + "-journal", copy + "-journal", constants.COPYFILE_FICLONE);
+      return scratch;
+    } catch (error) {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+      if (!scratchUnavailable(error, scratch === undefined)) throw error;
+      firstError ??= error;
+    }
+  }
+  throw firstError ?? new Error("no scratch directory available outside the source room");
+}
+
+/** Run a synchronous, repeatable read without creating sidecars in the source room. */
+export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const file = canonicalRoomDbPath(dir);
+    const walPath = file + "-wal";
+    const before = readStamp(file);
+    if (!before) throw new Error(`no squad room at ${dir}; no room was created`);
+    const wal = readStamp(walPath);
+    const rollback = readStamp(file + "-journal");
+    const databaseUnchanged = () =>
+      canonicalRoomDbPath(dir) === file &&
+      sameReadStamp(before, readStamp(file)) &&
+      sameReadStamp(rollback, readStamp(file + "-journal"));
+    const unchanged = () =>
+      databaseUnchanged() && sameReadStamp(wal, readStamp(walPath));
+
+    if (wal || rollback) {
+      // SQLite can recreate sidecars when the last writer checkpoints and exits
+      // just before a live reader's first SELECT. Copy the matching database and
+      // journal so SQLite can handle them privately. WAL frames append within
+      // a generation and SQLite's checksums delimit the last complete commit
+      // in the copy. An append need not invalidate the snapshot, but a reset
+      // changes the header salts and a checkpoint can change the main file.
+      let scratch: string;
+      let header: Buffer | undefined;
+      try {
+        header = wal && readWalHeader(walPath);
+        scratch = copyRoomFiles(dir, file, !!wal, !!rollback);
+      } catch (error) {
+        if (unchanged()) throw error;
+        continue;
+      }
+      try {
+        const copy = join(scratch, "squad.db");
+        try {
+          if (wal && header) {
+            const copiedHeader = readWalHeader(copy + "-wal");
+            const sourceHeader = readWalHeader(walPath);
+            const current = readStamp(walPath);
+            if (!current || current.ino !== wal.ino || current.dev !== wal.dev ||
+                !header.equals(copiedHeader) || !header.equals(sourceHeader)) continue;
+          } else if (readStamp(walPath)) {
+            continue;
+          }
+        } catch (error) {
+          if (unchanged()) throw error;
+          continue;
+        }
+        if (!databaseUnchanged()) continue;
+
+        const db = openRoomReadOnly(scratch);
+        try {
+          return read(db);
+        } finally {
+          db.close();
+        }
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+
+    // A journal-free read can skip the copy. Validate after reading because
+    // SQLite's immutable mode skips locking and ignores live journals.
+    const db = openQueryConnection(pathToFileURL(file).href + "?immutable=1");
+    try {
+      const result = read(db);
+      if (unchanged()) return result;
+    } catch (error) {
+      if (unchanged()) throw error;
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error(`room at ${dir} changed repeatedly during a read-only operation; retry`);
 }

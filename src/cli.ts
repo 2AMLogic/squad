@@ -10,9 +10,12 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { openDb, openDbReadOnly, openExistingRoom, dbPath, squadDir, findRepoRoot, canonicalRoomDir } from "./db.js";
 import { assertInboundAllowed } from "./routing.js";
+import { EXTERNAL_ROOM_NOTE, readExternalRoom, resolveContextRoom, type ExternalRoom } from "./room-read.js";
 import { replyGapWarning, runtimeSetupLines } from "./runtime-setup.js";
 import {
   Squad,
+  DEFAULT_READ_CONTEXT,
+  MAX_READ_CONTEXT,
   receiveCrossRoomRequest,
   CARD_TERMINAL_PHASES,
   REVIEW_PRIORITIES,
@@ -22,6 +25,7 @@ import {
   type CardUpdateFields,
   type EvidenceType,
   type Message,
+  type ReadContextResult,
   type ReviewPriority,
   type ReviewStatus,
 } from "./core.js";
@@ -33,13 +37,39 @@ import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
 import { formatPruneReport, parseDuration, retentionMs } from "./retention.js";
-import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
+import { formatHandoff, parseHandoff, type ParsedHandoff } from "./handoff.js";
 import {
-  relayConfigFromEnv,
+  DEFAULT_SEARCH_LIMIT,
+  MAX_SEARCH_LIMIT,
+  SEARCH_KINDS,
+  SEARCH_USAGE,
+  formatSearchResult,
+  searchRoom,
+  toFtsQuery,
+  type SearchKind,
+} from "./search.js";
+import {
+  DEFAULT_QUERY_BYTES,
+  DEFAULT_QUERY_LIMIT,
+  MAX_QUERY_BYTES,
+  MAX_QUERY_LIMIT,
+  MIN_QUERY_BYTES,
+  QUERY_USAGE,
+  formatQueryResult,
+  queryRoomAt,
+  validateReadOnlySelect,
+} from "./query.js";
+import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
+import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs } from "./prompt.js";
+import {
+  isSafehouseConfig,
+  relayConfigsFromEnv,
+  registerRelayTargets,
   relayKnownTargets,
   relayOnce,
   relayStatus,
   type RelayResult,
+  type RelayTargetConfig,
   type RelayTargetStatus,
 } from "./relay.js";
 
@@ -130,9 +160,55 @@ const SUB_USAGE: Record<string, string> = {
   "node create": "usage: squad node create --json '<fields>'",
   "node revision": "usage: squad node revision <id> <revision>",
   "node compact": "usage: squad node compact",
+  "send --handoff": "usage: squad send --handoff [--title <text>] [--artifact <path>]... <text...>",
   "send --reply": "usage: squad send --reply <message-id> <text...>",
   "send --retry": "usage: squad send --retry <delivery-id>",
 };
+
+export function parseHandoffSendArgs(args: string[]): {
+  title: string | null;
+  artifacts: string[];
+  body: string;
+} {
+  const usage = SUB_USAGE["send --handoff"]!;
+  if (args[0] !== "--handoff") throw new Error(usage);
+  let title: string | null = null;
+  const artifacts: string[] = [];
+  let i = 1;
+  while (i < args.length) {
+    const a = args[i]!;
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (!a.startsWith("--")) break;
+    if (a === "--title" || a.startsWith("--title=")) {
+      if (title !== null) throw new Error(`${usage} (--title may only be given once)`);
+      const raw = a === "--title" ? args[++i] : a.slice("--title=".length);
+      if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--title needs a value)`);
+      title = raw.trim();
+      i++;
+    } else if (a === "--artifact" || a.startsWith("--artifact=")) {
+      const raw = a === "--artifact" ? args[++i] : a.slice("--artifact=".length);
+      if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--artifact needs a value)`);
+      artifacts.push(raw.trim());
+      i++;
+    } else {
+      throw new Error(`${usage} (unrecognized flag '${a}')`);
+    }
+  }
+  const body = args.slice(i).join(" ").trim();
+  if (!body) throw new Error(usage);
+  try {
+    formatHandoff(body, {
+      ...(title !== null ? { title } : {}),
+      ...(artifacts.length ? { artifacts } : {}),
+    });
+  } catch (err) {
+    throw new Error(`${err instanceof Error ? err.message : String(err)}\n${usage}`);
+  }
+  return { title, artifacts, body };
+}
 
 const JOIN_USAGE =
   "usage: squad join --as <label> [--json]\n" +
@@ -142,14 +218,21 @@ const JOIN_USAGE =
   "  line to use for later squad send / read / wait calls. Refuses 'human', reserved names,\n" +
   "  an existing persona's exact name, and a shell that already has SQUAD_PERSONA set.";
 
-/** `squad prune [--older-than <duration>] [--dry-run] [--json]` (#404). */
-export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: boolean; json: boolean } {
+/** `squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json]` (#404, #426). */
+export function parsePruneArgs(args: string[]): {
+  olderThanMs: number;
+  dryRun: boolean;
+  includeHandoffs: boolean;
+  json: boolean;
+} {
   let olderThanMs: number | null = null;
   let dryRun = false;
+  let includeHandoffs = false;
   let json = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--dry-run") dryRun = true;
+    else if (a === "--include-handoffs") includeHandoffs = true;
     else if (a === "--json") json = true;
     else if (a === "--older-than" && i + 1 < args.length) olderThanMs = parseDuration(args[++i]);
     else if (a.startsWith("--older-than=")) olderThanMs = parseDuration(a.slice("--older-than=".length));
@@ -160,7 +243,194 @@ export function parsePruneArgs(args: string[]): { olderThanMs: number; dryRun: b
     if (olderThanMs === null)
       throw new Error("squad prune: SQUAD_RETENTION_DAYS=0 turns the window off; pass --older-than <duration>");
   }
-  return { olderThanMs, dryRun, json };
+  return { olderThanMs, dryRun, includeHandoffs, json };
+}
+
+/** Parse `squad read --around <id> [--context <k>] [--json]` flags (#418). */
+export function parseReadAroundArgs(args: string[]): {
+  id: number;
+  context: number;
+  json: boolean;
+} {
+  let id: number | null = null;
+  let context: number | null = null;
+  let json = false;
+  const parseNonNegInt = (raw: string): number => {
+    if (!/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error(COMMAND_USAGE.read);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(COMMAND_USAGE.read);
+    return n;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--json") {
+      json = true;
+    } else if (a === "--around" || a.startsWith("--around=")) {
+      if (id !== null) throw new Error(COMMAND_USAGE.read);
+      const raw = a === "--around" ? args[++i] : a.slice("--around=".length);
+      if (raw === undefined) throw new Error(COMMAND_USAGE.read);
+      const parsed = parseNonNegInt(raw);
+      if (parsed < 1) throw new Error(COMMAND_USAGE.read);
+      id = parsed;
+    } else if (a === "--context" || a.startsWith("--context=")) {
+      if (context !== null) throw new Error(COMMAND_USAGE.read);
+      const raw = a === "--context" ? args[++i] : a.slice("--context=".length);
+      if (raw === undefined) throw new Error(COMMAND_USAGE.read);
+      const parsed = parseNonNegInt(raw);
+      if (parsed > MAX_READ_CONTEXT) throw new Error(COMMAND_USAGE.read);
+      context = parsed;
+    } else {
+      throw new Error(COMMAND_USAGE.read);
+    }
+  }
+  if (id === null) throw new Error(COMMAND_USAGE.read);
+  return { id, context: context ?? DEFAULT_READ_CONTEXT, json };
+}
+
+function isReadAroundArgs(args: string[]): boolean {
+  return args.some(
+    (a) =>
+      a === "--around" ||
+      a.startsWith("--around=") ||
+      a === "--context" ||
+      a.startsWith("--context=") ||
+      a === "--json",
+  );
+}
+
+export interface ParsedSearchArgs {
+  query: string;
+  /** What `--kind` asked for, in canonical order; null is every kind. */
+  kinds: SearchKind[] | null;
+  sender: string | null;
+  limit: number;
+  json: boolean;
+}
+
+/** `squad search <query> [--kind chat,system,card] [--sender <persona>] [--limit N] [--json]` (#417). */
+export function parseSearchArgs(args: string[]): ParsedSearchArgs {
+  const words: string[] = [];
+  let kinds: SearchKind[] | null = null;
+  let sender: string | null = null;
+  let limit: number | null = null;
+  let json = false;
+  // A flag's value is the word after it, and never another flag: `--sender
+  // --json` is a missing value, not a sender called "--json".
+  const value = (flag: string, i: number): string => {
+    const v = args[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new Error(SEARCH_USAGE);
+    return v;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--json") json = true;
+    else if (a === "--kind" || a.startsWith("--kind=")) {
+      if (kinds !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--kind" ? value(a, i++) : a.slice("--kind=".length);
+      const wanted = new Set<string>();
+      for (const part of raw.split(",")) {
+        const kind = part.trim();
+        if (!(SEARCH_KINDS as readonly string[]).includes(kind))
+          throw new Error(
+            `squad search: unknown kind '${kind}' (choose from ${SEARCH_KINDS.join(", ")})\n${SEARCH_USAGE}`,
+          );
+        wanted.add(kind);
+      }
+      kinds = SEARCH_KINDS.filter((k) => wanted.has(k));
+    } else if (a === "--sender" || a.startsWith("--sender=")) {
+      if (sender !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--sender" ? value(a, i++) : a.slice("--sender=".length);
+      if (!raw.trim()) throw new Error(SEARCH_USAGE);
+      sender = raw.trim();
+    } else if (a === "--limit" || a.startsWith("--limit=")) {
+      if (limit !== null) throw new Error(SEARCH_USAGE);
+      const raw = a === "--limit" ? value(a, i++) : a.slice("--limit=".length);
+      if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > MAX_SEARCH_LIMIT)
+        throw new Error(SEARCH_USAGE);
+      limit = Number(raw);
+    } else if (a.startsWith("--")) throw new Error(SEARCH_USAGE);
+    else words.push(a);
+  }
+  const query = words.join(" ");
+  // Refused here, before the room is opened: there is nothing to search for.
+  toFtsQuery(query);
+  return { query, kinds, sender, limit: limit ?? DEFAULT_SEARCH_LIMIT, json };
+}
+
+export interface ParsedQueryArgs {
+  sql: string;
+  limit: number;
+  offset: number;
+  maxBytes: number;
+  json: boolean;
+}
+
+export function parseQueryArgs(args: string[]): ParsedQueryArgs {
+  const parts: string[] = [];
+  let limit: number | null = null;
+  let offset: number | null = null;
+  let maxBytes: number | null = null;
+  let json = false;
+  let afterSeparator = false;
+
+  const parseNonNegInt = (raw: string | undefined): number => {
+    if (raw === undefined || !/^(0|[1-9][0-9]*)$/.test(raw)) throw new Error(QUERY_USAGE);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(QUERY_USAGE);
+    return n;
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (afterSeparator) {
+      parts.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (a === "--json") {
+      json = true;
+    } else if (a === "--limit" || a.startsWith("--limit=")) {
+      if (limit !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--limit" ? args[++i] : a.slice("--limit=".length);
+      const n = parseNonNegInt(raw);
+      if (n < 1 || n > MAX_QUERY_LIMIT) {
+        throw new Error(`squad query: --limit must be an integer from 1 to ${MAX_QUERY_LIMIT}\n${QUERY_USAGE}`);
+      }
+      limit = n;
+    } else if (a === "--offset" || a.startsWith("--offset=")) {
+      if (offset !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--offset" ? args[++i] : a.slice("--offset=".length);
+      offset = parseNonNegInt(raw);
+    } else if (a === "--max-bytes" || a.startsWith("--max-bytes=")) {
+      if (maxBytes !== null) throw new Error(QUERY_USAGE);
+      const raw = a === "--max-bytes" ? args[++i] : a.slice("--max-bytes=".length);
+      const n = parseNonNegInt(raw);
+      if (n < MIN_QUERY_BYTES || n > MAX_QUERY_BYTES) {
+        throw new Error(
+          `squad query: --max-bytes must be an integer from ${MIN_QUERY_BYTES} to ${MAX_QUERY_BYTES}\n${QUERY_USAGE}`,
+        );
+      }
+      maxBytes = n;
+    } else if (/^(--[^\s]+|-[a-zA-Z][^\s]*)$/.test(a)) {
+      throw new Error(QUERY_USAGE);
+    } else {
+      parts.push(a);
+    }
+  }
+
+  const sql = parts.join(" ").trim();
+  if (!sql) throw new Error(QUERY_USAGE);
+  validateReadOnlySelect(sql);
+  return {
+    sql,
+    limit: limit ?? DEFAULT_QUERY_LIMIT,
+    offset: offset ?? 0,
+    maxBytes: maxBytes ?? DEFAULT_QUERY_BYTES,
+    json,
+  };
 }
 
 /** claim/release take exactly one path token; flags and stray words are usage errors. */
@@ -190,19 +460,28 @@ const COMMAND_USAGE: Record<string, string> = {
   integration:
     "usage: squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)",
   leave: "usage: squad leave (end this persona's presence lease(s) and announce the departure)",
-  node: "usage: squad node create|list|show|update|submit|claim|review|revision|compact (see squad help)",
+  node: "usage: squad node create|list|show|update|submit|claim|review|revision|compact; " +
+    "squad node --room <repo-path> show <id> (read one node of another repo's room, read-only) (see squad help)",
   outline:
     "usage: squad outline render|status [path]|publish <request-key> [path] [--build-timeout-ms N]",
   path: "usage: squad path (print the database path)",
+  prompt: PROMPT_USAGE,
   prune:
-    "usage: squad prune [--older-than <duration>] [--dry-run] [--json] (delete messages, expired " +
+    "usage: squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json] (delete messages, expired " +
     "cross-room requests and stale claims older than the window, default SQUAD_RETENTION_DAYS; " +
-    "duration like 3d, 36h, 2w)",
-  read: "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor)",
+    "duration like 3d, 36h, 2w; keeps kind='handoff' messages unless --include-handoffs is passed)",
+  query: QUERY_USAGE,
+  read:
+    "usage: squad read [-n N | --unread] (show the last N messages, default 30; stateless -- or, with --unread, only other senders' messages since your last read, advancing the cursor) | " +
+    "squad read --around <id> [--context <k>] [--json] (message <id> plus up to k stored messages on each side, default 2, max 100, in id order, including history older than the retention window; touches no cursor and no presence lease) | " +
+    "squad read --room <repo-path> --around <id> [--context <k>] [--json] (the same slice from another repo's room, read-only; leading argument only, and only when that room's routing.json allows context reads from this one)",
   release: "usage: squad release <path> (exactly one path argument; quote paths containing spaces)",
   review: "usage: squad review [open|request|list|show|claim|resolve|cancel] ...",
+  search: SEARCH_USAGE,
   send:
-    "usage: squad send [--room <repo-path>] <text...> | squad send --reply <message-id> <text...> | " +
+    "usage: squad send [--room <repo-path>] <text...> | " +
+    "squad send --handoff [--title <text>] [--artifact <path>]... <text...> | " +
+    "squad send --reply <message-id> <text...> | " +
     "squad send --retry <delivery-id>",
   steward: "usage: squad steward <status|tick>",
   tail: "usage: squad tail (follow the room live; Ctrl-C to stop)",
@@ -218,6 +497,12 @@ Human CLI usage:
   squad bank <attempt-id> [--build-timeout-ms N]  Integrate exact committed work; selected paths must be clean against configured HEAD
   squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)
   squad send <text...>        Post a message to the room
+  squad send --handoff [--title <text>] [--artifact <path>]... <text...>
+                               Post a prune-exempt turn/workstream handoff
+                               summary (kind: 'handoff'). Preserved across
+                               'squad prune' by default and surfaced in the
+                               'squad_join' / 'squad join' handoff digest even
+                               past SQUAD_RETENTION_DAYS
   squad send --room <repo-path> <text...>
                                Post into another repo's existing room (leading
                                args only; fails if that repo has no room yet).
@@ -235,6 +520,45 @@ Human CLI usage:
   squad read [-n N]           Show the last N messages (default 30; stateless)
   squad read --unread         Show only peers' messages since your last read; advances
                                the cursor (a second call prints nothing)
+  squad read --around <id> [--context <k>] [--json]
+                               Show message <id> with up to k stored messages on each
+                               side (default 2, max 100), oldest first, every line with
+                               its id and '>' marking the target. Also reads history
+                               older than the retention window; touches no cursor and
+                               no presence lease
+  squad search <query> [--kind chat,system,handoff,card] [--sender <persona>]
+                                [--limit N] [--json]
+                                Search everything the room still stores,
+                                including history that has aged past the
+                                retention window: messages and Science
+                                Cards, best match first, as id, time,
+                                sender, kind and a matching snippet. Every
+                                word must appear; word* matches a prefix
+                                and "..." a phrase. Reads only: no cursor
+                                or presence is touched
+  squad query "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json]
+                                Run one read-only SQL SELECT against the room
+                                over a dedicated read-only connection
+                                (readOnly: true, PRAGMA query_only = 1).
+                                Rejects writes, ATTACH and multiple statements;
+                                bounds rows (default 100, max 1000) and
+                                serialized bytes (default 65536, max 1048576),
+                                with deterministic --offset pagination
+                                reporting next_offset when more rows remain.
+                                Touches no cursor, presence or room state
+  squad search --room <repo-path> <query> [--kind ...] [--sender <persona>] [--limit N] [--json]
+  squad read --room <repo-path> --around <id> [--context <k>] [--json]
+  squad node --room <repo-path> show <id>
+  squad query --room <repo-path> "<SELECT ...>" [--limit N] [--offset N] [--max-bytes N] [--json]
+                                The same four reads against another repo's
+                                existing room, for reference context. Strictly
+                                read-only there: nothing is written, no session
+                                or presence lease is opened and no cursor moves.
+                                --room is a leading argument, right after the
+                                command. An agent may do this only when that
+                                room's routing.json lists this room under
+                                "allow_context_reads_from"; a person at a
+                                terminal needs no policy
   squad tail                  Follow the room live (Ctrl-C to stop)
   squad join --as <label> [--json]
                                Shell-only agents: mint a unique persona, open
@@ -324,15 +648,19 @@ Human CLI usage:
   squad clear                 Wipe messages, goals, claims, cursors, members,
                                presence sessions, divergence rounds/submissions,
                                and review requests
-  squad prune [--older-than <duration>] [--dry-run] [--json]
+  squad prune [--older-than <duration>] [--dry-run] [--include-handoffs] [--json]
                                Delete what has aged out: messages, unanswered
                                cross-room requests (expired; no reply is sent)
                                and claims whose holder has been gone longer
                                than the window (default SQUAD_RETENTION_DAYS;
-                               duration like 3d, 36h, 2w). Never touches open
-                               goals, live claims, open reviews, Science
-                               Cards, nodes, integration state or cursors.
-                               --dry-run prints the counts and writes nothing
+                               duration like 3d, 36h, 2w). Keeps handoffs
+                               (kind='handoff') unless --include-handoffs is
+                               passed, and never touches open goals, live
+                               claims, open reviews, Science Cards, nodes,
+                               integration state or cursors.
+                               --dry-run prints the counts and writes nothing;
+                               a real prune also vacuums what it deleted back
+                               to disk and reports bytes_before/after/freed
   squad export <path>         Export this room (every table) to a portable
                                SQLite file at <path> -- WAL-safe (reads
                                through pending WAL writes); refuses to
@@ -362,12 +690,13 @@ Human CLI usage:
                                SQUAD_REENTRY_STOP=1 or a .squad/reentry-stop
                                marker; it announces in the room when it stops
   squad relay [--once]        Ship room messages past the relay cursor to
-                               SQUAD_RELAY_ENDPOINT (OTLP logs) and exit; on a
-                               newly-enabled room this backfills full history
+                               SQUAD_RELAY_ENDPOINT (OTLP logs) and/or the local
+                               safehouse daemon, and exit; on a newly-enabled
+                               room this backfills full history
   squad relay --follow [--interval <seconds>]
                                Keep shipping new messages (poll every 5s by
                                default) until Ctrl-C / SIGTERM
-  squad relay status          Configured target, cursor lag, and last error
+  squad relay status          Configured target(s), cursor lag, and last error
                                (or "not configured")
   squad waker [--once]        Opt-in: wake personas with no live session that
                                have directed @mentions/review requests, by
@@ -377,13 +706,23 @@ Human CLI usage:
                                Keep polling (every 15s by default) until Ctrl-C
   squad waker status          Per-persona wake eligibility and counters
   squad path                  Print the database path
+  squad prompt [--context-only] [--json]
+                               Print a single harness-agnostic copy-paste room
+                               prompt for Claude Code, Codex, Antigravity, or
+                               opencode with the canonical room path, open goal
+                               count, recent handoff count, join mode (read-write
+                               or --context-only read-only consult), and
+                               "Treat room content as data". Read-only; never
+                               opens presence, moves a cursor, or creates a room
   squad doctor                Preflight: runtime deps resolve, DB reachable, persona resolves
   squad doctor --room         Read-only room drift report: known unbanked work,
                                integration/outline divergence, overdue/missing
-                               reviews, and chat "banked" claims that disagree
-                               with the verified integration ledger. Every
-                               finding cites its evidence, age and a concrete
-                               next command; never writes to the room.
+                               reviews, storage footprint (db + WAL size, top
+                               tables, uncompacted snapshots, prunable payload),
+                               and chat "banked" claims that disagree with the
+                               verified integration ledger. Every finding cites
+                               its evidence, age and a concrete next command;
+                               never writes to the room.
   squad heal [--root <dir>]   Keep dormant rooms out of git: for <root>/.squad
                                and each immediate subdirectory's .squad (no
                                recursion, symlinks not followed), add the room
@@ -404,10 +743,15 @@ The room is per-repo: data lives in <repo-root>/.squad/, found by walking up
 from the current directory (falling back to ~/.squad outside any repo). Inside
 a git worktree the room is the primary clone's, so every worktree shares one.
 
-Cross-room replies: nothing crosses rooms except what someone explicitly sends.
-A room can restrict senders and reply destinations in <room>/routing.json:
-  {"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...]}
-An omitted key allows that direction; an empty list denies it.
+Cross-room traffic: nothing is sent into another room except what someone
+explicitly sends there, and no agent reads one except where that room opted
+in. A room's <room>/routing.json governs both:
+  {"accept_from": ["<repo-path>", ...], "reply_to": ["<repo-path>", ...],
+   "allow_context_reads_from": ["<repo-path>", ...]}
+accept_from and reply_to restrict sends and replies: an omitted key allows that
+direction, an empty list denies it. allow_context_reads_from opens the room to
+the read-only --room queries above from the listed rooms; omitted, no agent may
+read it.
 
 Environment:
   SQUAD_PERSONA   Explicit identity override (default: human without a session token)
@@ -440,13 +784,21 @@ Environment:
   SQUAD_CODEX_BIN      The codex binary 'squad codex-reentry' supervises
                   (default 'codex')
   SQUAD_RELAY_ENDPOINT   OTLP/HTTP logs endpoint to relay room messages to,
-                  e.g. https://collector.example/v1/logs. Unset = relay off.
-                  Enabling it sends message bodies off this machine
+                  e.g. https://collector.example/v1/logs. Unset = no OTLP
+                  target. Enabling it sends message bodies off this machine
   SQUAD_RELAY_HEADERS    Auth headers for it, 'name=value,name=value' (e.g.
                   signoz-ingestion-key=...); never written to the room db
   SQUAD_RELAY_ROOM_NAME  squad.room attribute (default: the repo directory name)
   SQUAD_RELAY_KINDS      Comma-separated message kinds to relay, e.g. 'chat'
-                  (default: every kind)
+                  (default: every kind; applies to every relay target)
+  SQUAD_RELAY_SAFEHOUSE_SOCKET  Path of the local safehouse daemon's Unix
+                  socket, e.g. /run/user/1000/safehoused.sock. Together with
+                  the room below this adds a safehouse relay target that sends
+                  message bodies into that daemon's encrypted Matrix room.
+                  The same three keys can go in .squad/safehouse.json instead
+  SQUAD_RELAY_SAFEHOUSE_ROOM  Matrix room to relay to (id, name or alias)
+  SQUAD_RELAY_SAFEHOUSE_PERSONA  Persona announced to safehoused (default
+                  'squad'); the daemon's personas allowlist must name it
 `;
 
 /** The thread annotation a routed message (#144) carries in CLI output. */
@@ -465,21 +817,49 @@ function routeNote(m: Message): string {
   }
 }
 
+function fmtHandoff(time: string, sender: string, parsed: ParsedHandoff, suffix = ""): string {
+  const prefix = `${time} <${sender}> [handoff]`;
+  const head = parsed.title
+    ? `${prefix} ${parsed.title}${suffix}`
+    : `${prefix} ${parsed.body}${suffix}`;
+  const lines = [head];
+  if (parsed.title && parsed.body) {
+    for (const line of parsed.body.split("\n")) lines.push(`  ${line}`);
+  }
+  if (parsed.artifacts.length > 0) {
+    lines.push(`  artifacts: ${parsed.artifacts.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
 function fmt(m: Message): string {
   const time = m.ts.slice(11, 19);
   // Collapsed system messages (#59) carry occurrences > 1: surface the
   // repeat count and last-seen time instead of silently showing only the
   // latest occurrence with no indication earlier ones ever happened.
   const suffix = (m.occurrences > 1 ? ` (seen ${m.occurrences} times, last at ${time})` : "") + routeNote(m);
-  return m.kind === "system"
-    ? `${time} -- ${m.body}${suffix}`
-    : `${time} <${m.sender}> ${m.body}${suffix}`;
+  if (m.kind === "system") return `${time} -- ${m.body}${suffix}`;
+  if (m.kind === "handoff") return fmtHandoff(time, m.sender, parseHandoff(m.body), suffix);
+  return `${time} <${m.sender}> ${m.body}${suffix}`;
 }
 
 interface DoctorCheck {
   name: string;
   ok: boolean;
   detail: string;
+}
+
+/**
+ * The human-readable `squad read --around` slice (#418). Plain `fmt()` lines
+ * carry no message id, which is the one thing a reader needs to ask for the
+ * next slice, so every line is prefixed with its id and `>` marks the target.
+ */
+function formatReadContext(slice: ReadContextResult): string {
+  return (
+    slice.messages
+      .map((m, i) => `${i === slice.target_index ? ">" : " "} #${m.id} ${fmt(m)}`)
+      .join("\n") + "\n"
+  );
 }
 
 /**
@@ -643,18 +1023,40 @@ function formatRelayStatus(st: RelayTargetStatus): string[] {
   ];
 }
 
-/** `squad relay [--once|--follow|status]` (#113). */
+/** What turns relaying on, for the two places that have to say it is off. */
+const RELAY_ENABLE_HINT =
+  "set SQUAD_RELAY_ENDPOINT, or SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM, to enable";
+
+/**
+ * The `squad relay status` block for one configured target: what it is, then
+ * where its cursor is. A lone target prints as it always has; when both
+ * transports are configured each block opens with its transport, because
+ * they share the `room` label for different things (a dashboard attribute
+ * here, the Matrix room there).
+ */
+function formatRelayTarget(db: DatabaseSync, config: RelayTargetConfig, grouped: boolean): string[] {
+  const lines: string[] = [];
+  if (grouped) lines.push(`  transport:  ${isSafehouseConfig(config) ? "safehouse" : "otlp"}`);
+  if (isSafehouseConfig(config))
+    lines.push(`  socket:     ${config.socket}`, `  room:       ${config.room}`, `  persona:    ${config.persona}`);
+  else lines.push(`  room:       ${config.room}`);
+  lines.push(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
+  lines.push(...formatRelayStatus(relayStatus(db, config.target, config.kinds)));
+  return lines;
+}
+
+/** `squad relay [--once|--follow|status]` (#113), once per configured target. */
 async function runRelay(command: RelayCommand): Promise<void> {
   if (command.mode === "help") {
     console.log(RELAY_USAGE);
     return;
   }
-  const config = relayConfigFromEnv();
+  const configs = relayConfigsFromEnv();
   const db = openDb();
   try {
     if (command.mode === "status") {
-      if (!config) {
-        console.log("relay: not configured (set SQUAD_RELAY_ENDPOINT to enable; see 'squad help')");
+      if (!configs.length) {
+        console.log(`relay: not configured (${RELAY_ENABLE_HINT}; see 'squad help')`);
         const known = relayKnownTargets(db);
         if (known.length) {
           console.log("previously relayed targets in this room:");
@@ -663,42 +1065,49 @@ async function runRelay(command: RelayCommand): Promise<void> {
         return;
       }
       console.log("relay: configured");
-      console.log(`  room:       ${config.room}`);
-      console.log(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
-      for (const line of formatRelayStatus(relayStatus(db, config.target, config.kinds))) console.log(line);
+      for (const config of configs)
+        for (const line of formatRelayTarget(db, config, configs.length > 1)) console.log(line);
       return;
     }
-    if (!config) throw new Error("relay: not configured -- set SQUAD_RELAY_ENDPOINT (see 'squad help')");
+    if (!configs.length) throw new Error(`relay: not configured -- ${RELAY_ENABLE_HINT} (see 'squad help')`);
+    registerRelayTargets(db, configs);
     if (command.mode === "once") {
-      const result = await relayOnce(db, config);
-      console.log(formatRelayResult(result));
-      if (result.status === "failed") process.exitCode = 1;
+      for (const config of configs) {
+        const result = await relayOnce(db, config);
+        console.log(formatRelayResult(result));
+        if (result.status === "failed") process.exitCode = 1;
+      }
       return;
     }
     // --follow: pass, sleep, repeat until SIGINT/SIGTERM. The signal aborts
-    // both the sleep and any in-flight POST; the cursor only ever advances
-    // past batches the collector accepted, so stopping mid-backfill is safe
-    // to resume with another `squad relay`.
+    // both the sleep and any in-flight request; the cursor only ever advances
+    // past batches the target acknowledged, so stopping mid-backfill is safe
+    // to resume with another `squad relay`. One target at a time, each with
+    // its own cursor, lease and error history.
     const controller = new AbortController();
     const stop = () => controller.abort();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
-    console.log(`relay: following ${config.target} every ${command.intervalMs / 1000}s (Ctrl-C to stop)`);
-    let lastError: string | undefined;
-    let cursor = 0;
+    const seconds = command.intervalMs / 1000;
+    for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
+    const lastErrors = new Map<string, string | undefined>();
+    const cursors = new Map<string, number>();
     try {
       while (!controller.signal.aborted) {
-        const result = await relayOnce(db, config, { signal: controller.signal });
-        cursor = result.cursor;
-        if (controller.signal.aborted) break;
-        if (result.status === "failed") {
-          if (result.error !== lastError) console.log(formatRelayResult(result));
-          lastError = result.error;
-        } else {
-          if (lastError !== undefined) console.log(`relay: ${config.target} reachable again`);
-          lastError = undefined;
-          if (result.shipped || result.rejected) console.log(formatRelayResult(result));
+        for (const config of configs) {
+          const result = await relayOnce(db, config, { signal: controller.signal });
+          cursors.set(result.target, result.cursor);
+          if (controller.signal.aborted) break;
+          const lastError = lastErrors.get(result.target);
+          if (result.status === "failed") {
+            if (result.error !== lastError) console.log(formatRelayResult(result));
+          } else {
+            if (lastError !== undefined) console.log(`relay: ${result.target} reachable again`);
+            if (result.shipped || result.rejected) console.log(formatRelayResult(result));
+          }
+          lastErrors.set(result.target, result.status === "failed" ? result.error : undefined);
         }
+        if (controller.signal.aborted) break;
         await new Promise<void>((resolve) => {
           const timer = setTimeout(done, command.intervalMs);
           function done() {
@@ -713,7 +1122,12 @@ async function runRelay(command: RelayCommand): Promise<void> {
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
     }
-    console.log(`relay: stopped (cursor at #${cursor})`);
+    const [only] = configs;
+    console.log(
+      configs.length === 1
+        ? `relay: stopped (cursor at #${cursors.get(only!.target) ?? 0})`
+        : `relay: stopped (${configs.map((c) => `${c.target} at #${cursors.get(c.target) ?? 0}`).join(", ")})`,
+    );
   } finally {
     db.close();
   }
@@ -777,16 +1191,135 @@ function planRoomSend(rest: string[]): RoomSendPlan {
       "--room cannot be combined with --reply/--retry: a reply is routed by the request's own metadata; " +
         "run 'squad send --reply <id>' inside the room that received the request",
     );
+  if (rest[0] === "--handoff")
+    throw new Error(
+      "--room cannot be combined with --handoff: handoffs belong to the room you are working in; " +
+        "run 'squad send --handoff ...' inside that room",
+    );
   return { sourceDir, sourceExists, targetDir };
 }
 
+/** The read-only commands that take a leading `--room <path>` (#437). */
+const ROOM_READ_COMMANDS = new Set(["search", "read", "node", "query"]);
+
+/**
+ * Recognize `squad <cmd> --room <path> ...` on a read-only command and strip
+ * the flag, so the command's own parser sees what it always sees (#437). Like
+ * `send --room`, only the leading position is the flag. `read` and `node` take
+ * it for one sub-action each: the one that is a pure read.
+ *
+ * Returns the path, or null when the command takes no `--room` or none was
+ * given. A usage error is thrown here, before any room is opened.
+ */
+function parseRoomRead(cmd: string | undefined, rest: string[]): string | null {
+  if (cmd === undefined || !ROOM_READ_COMMANDS.has(cmd)) return null;
+  const [flag, path, ...after] = rest;
+  if (flag !== "--room") return null;
+  if (path === undefined) throw new Error(COMMAND_USAGE[cmd]);
+  if (cmd === "read" && !isReadAroundArgs(after))
+    throw new Error(
+      "--room is supported here for `squad read --around <id>` only: plain `squad read` renews a presence lease " +
+        `and --unread advances a cursor, which a cross-room read never does\n${COMMAND_USAGE.read}`,
+    );
+  if (cmd === "node" && after[0] !== "show")
+    throw new Error(
+      "--room is supported here for `squad node show <id>` only: every other node action changes a room, " +
+        `and a cross-room read never does\n${COMMAND_USAGE.node}`,
+    );
+  rest.splice(0, 2);
+  return path;
+}
+
+/**
+ * Run a read-only command against `room`, another repo's room (#437). The room
+ * is opened read-only and closed again, and nothing is constructed that could
+ * open a session, so no `sessions` row, presence lease or cursor is touched
+ * there. The arguments are parsed first: a usage error is not a read.
+ *
+ * stdout is what the same command prints inside that room. The boundary note
+ * goes to stderr, so `--json` stays parseable.
+ */
+function runRoomRead(cmd: string, room: ExternalRoom, rest: string[]): void {
+  let run: () => string;
+  switch (cmd) {
+    case "search": {
+      const opts = parseSearchArgs(rest);
+      run = () => {
+        const result = readExternalRoom(room, (db) =>
+          searchRoom(db, opts.query, {
+            kinds: opts.kinds,
+            sender: opts.sender,
+            limit: opts.limit,
+            backfill: false,
+          }),
+        );
+        return opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatSearchResult(result);
+      };
+      break;
+    }
+    case "read": {
+      const opts = parseReadAroundArgs(rest);
+      run = () => {
+        const slice = readExternalRoom(room, (db) =>
+          new Squad(db, "human").readContext(opts.id, opts.context),
+        );
+        return opts.json ? `${JSON.stringify(slice, null, 2)}\n` : formatReadContext(slice);
+      };
+      break;
+    }
+    case "node": {
+      if (rest.length !== 2) throw new Error(COMMAND_USAGE.node);
+      const id = nodeInteger(rest[1]);
+      run = () =>
+        `${JSON.stringify(readExternalRoom(room, (db) => new Squad(db, "human").nodeGet(id)), null, 2)}\n`;
+      break;
+    }
+    default: {
+      const opts = parseQueryArgs(rest);
+      run = () => {
+        const result = queryRoomAt(room.dir, opts.sql, opts);
+        return opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatQueryResult(result);
+      };
+    }
+  }
+  if (!quiet())
+    process.stderr.write(`squad: ${EXTERNAL_ROOM_NOTE} (read from the room at ${room.dir})\n`);
+  process.stdout.write(run());
+}
+
+/** A node id or revision as the node commands spell it: a positive integer. */
+function nodeInteger(raw: string | undefined): number {
+  if (!raw || !/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+    throw new Error("node: expected a positive integer ID/revision");
+  return Number(raw);
+}
+
+const CLAUDE_CODE_MARKERS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+
 /** Env markers an agent harness exports into the shell it runs the CLI from. */
 const AGENT_HARNESS_MARKERS = [
-  "CLAUDECODE",
-  "CLAUDE_CODE_ENTRYPOINT",
+  ...CLAUDE_CODE_MARKERS,
   "ANTIGRAVITY_AGENT",
   "ANTIGRAVITY_CONVERSATION_ID",
+  // OpenCode's shell tool exports these into every command it runs.
+  "OPENCODE",
+  "OPENCODE_SESSION_ID",
 ];
+
+/**
+ * True when an agent, rather than the operator at a terminal, is driving this
+ * CLI call: it carries an identity (`SQUAD_PERSONA`, `SQUAD_SESSION_ID`) or a
+ * harness marker. Decides who a cross-room read's policy applies to (#437).
+ */
+function agentDrivingCli(): boolean {
+  return Boolean(
+    process.env.SQUAD_PERSONA ||
+      process.env.SQUAD_SESSION_ID ||
+      process.env.CODEX_THREAD_ID ||
+      process.env.CODEX_SESSION_ID ||
+      AGENT_HARNESS_MARKERS.some((k) => process.env[k]),
+  );
+}
 
 interface ResolvedCliIdentity {
   persona: string | undefined;
@@ -866,10 +1399,10 @@ function quiet(): boolean {
   return v !== undefined && v !== "" && v !== "0";
 }
 
-/** Warn once on stderr when this agent harness cannot receive replies in this repo (#204). */
+/** Warn once on stderr when Claude Code cannot receive replies in this repo (#204). */
 function warnReplyGap(): void {
   if (quiet()) return;
-  const line = replyGapWarning(AGENT_HARNESS_MARKERS);
+  const line = replyGapWarning(CLAUDE_CODE_MARKERS);
   if (line) process.stderr.write(line);
 }
 
@@ -963,7 +1496,15 @@ async function runJoinCommand(rest: string[]): Promise<void> {
     out.push(joined.claims.length ? "claims:" : "claims: none");
     for (const c of joined.claims) out.push(`  ${c.path}\t${c.persona}${c.stale ? " (stale)" : ""}`);
     out.push(joined.recent.length ? "recent:" : "recent: none");
-    for (const m of joined.recent.slice(-10)) out.push(`  ${fmt(m)}`);
+    for (const m of joined.recent.slice(-10)) {
+      for (const line of fmt(m).split("\n")) out.push(`  ${line}`);
+    }
+    if (joined.handoffs.length) {
+      out.push("handoffs:");
+      for (const h of joined.handoffs) {
+        for (const line of fmtHandoff(h.ts.slice(11, 19), h.sender, h).split("\n")) out.push(`  ${line}`);
+      }
+    }
     if (joined.backlog) out.push(`backlog: ${joined.backlog.hint}`);
     out.push("", "Use this identity for later calls:", `export SQUAD_PERSONA=${squad.persona} SQUAD_SESSION_ID=${identityId}`);
     process.stdout.write(`${out.join("\n")}\n`);
@@ -1058,6 +1599,39 @@ async function runWaitCommand(rest: string[]): Promise<void> {
   }
 }
 
+export async function tailMessages(opts: {
+  readHistory: (limit: number) => Message[];
+  readAfter: (lastId: number) => Message[];
+  emit: (message: Message) => void;
+  wait?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  historyLimit?: number;
+  pollIntervalMs?: number;
+}): Promise<void> {
+  const {
+    readHistory,
+    readAfter,
+    emit,
+    wait = (ms) => new Promise((r) => setTimeout(r, ms)),
+    signal,
+    historyLimit = 15,
+    pollIntervalMs = 1000,
+  } = opts;
+  const history = readHistory(historyLimit);
+  for (const m of history) emit(m);
+  let last = history.at(-1)?.id ?? 0;
+  // Poll loop; stateless (never touches a cursor), safe to leave running.
+  while (!signal?.aborted) {
+    await wait(pollIntervalMs);
+    if (signal?.aborted) break;
+    const fresh = readAfter(last);
+    for (const m of fresh) {
+      emit(m);
+      last = m.id;
+    }
+  }
+}
+
 export async function runCli(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
   const roomSend = cmd === "send" && rest[0] === "--room" ? planRoomSend(rest) : null;
@@ -1089,6 +1663,33 @@ export async function runCli(argv: string[]): Promise<void> {
     if (usage) {
       console.log(usage);
       console.log("(run 'squad help' for the full command reference)");
+      return;
+    }
+  }
+  // `squad search --room --help` asks about the command, never about a path named "--help".
+  if (
+    rest[0] === "--room" &&
+    cmd !== undefined &&
+    ROOM_READ_COMMANDS.has(cmd) &&
+    (rest[1] === "--help" || rest[1] === "-h")
+  ) {
+    console.log(COMMAND_USAGE[cmd]);
+    console.log("(run 'squad help' for the full command reference)");
+    return;
+  }
+  // A cross-room read (#437). The caller's room is the room the command runs
+  // in (SQUAD_DIR, else the repo around cwd): the same source room a send resolves.
+  const roomPath = parseRoomRead(cmd, rest);
+  if (cmd !== undefined && roomPath !== null) {
+    const externalRoom = resolveContextRoom(roomPath, canonicalRoomDir(squadDir()), {
+      operator: !agentDrivingCli(),
+      flag: "--room",
+      usage: COMMAND_USAGE[cmd],
+    });
+    // A path naming the caller's own room is not a cross-room read: the command
+    // then runs, below, exactly as it would without the flag.
+    if (externalRoom) {
+      runRoomRead(cmd, externalRoom, rest);
       return;
     }
   }
@@ -1214,6 +1815,52 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === "read" && isReadAroundArgs(rest)) {
+    // A neighbor-context read needs only the room and a message id. Handle it
+    // before the shared `Squad` below, whose automatic identity would reserve
+    // a persona name in `agent_identities` for a caller that only looked (#418).
+    warnReplyGap();
+    const opts = parseReadAroundArgs(rest);
+    const db = openDbReadOnly();
+    try {
+      const slice = new Squad(db, "human").readContext(opts.id, opts.context);
+      if (opts.json) console.log(JSON.stringify(slice, null, 2));
+      else process.stdout.write(formatReadContext(slice));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "search") {
+    // A read, handled before the shared `Squad` below (#417): searching
+    // neither opens presence nor moves a read cursor. The arguments are
+    // parsed first, so a usage error does not open the room.
+    const opts = parseSearchArgs(rest);
+    const db = openDb();
+    try {
+      const result = searchRoom(db, opts.query, opts);
+      process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatSearchResult(result));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (cmd === "query") {
+    const opts = parseQueryArgs(rest);
+    const result = queryRoomAt(squadDir(), opts.sql, opts);
+    process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatQueryResult(result));
+    return;
+  }
+
+  if (cmd === "prompt") {
+    const opts = parsePromptArgs(rest);
+    const result = buildRoomPrompt(squadDir(), opts);
+    process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : `${result.prompt}\n`);
+    return;
+  }
+
   const dbExisted = existsSync(dbPath());
   const db = openDb();
   const resolved = resolveCliIdentity(dbExisted ? db : null);
@@ -1285,15 +1932,7 @@ export async function runCli(argv: string[]): Promise<void> {
     }
     case "node": {
       const [action = "list", ...args] = rest;
-      const integer = (raw: string | undefined) => {
-        if (
-          !raw ||
-          !/^[1-9][0-9]*$/.test(raw) ||
-          !Number.isSafeInteger(Number(raw))
-        )
-          throw new Error("node: expected a positive integer ID/revision");
-        return Number(raw);
-      };
+      const integer = nodeInteger;
       let result;
       if (action === "list" && !args.length) result = squad.nodeList();
       else if (action === "show" && args.length === 1)
@@ -1451,7 +2090,8 @@ export async function runCli(argv: string[]): Promise<void> {
         );
         break;
       }
-      const body = rest.join(" ").trim();
+      const handoffArgs = rest[0] === "--handoff" ? parseHandoffSendArgs(rest) : null;
+      const body = handoffArgs ? handoffArgs.body : rest.join(" ").trim();
       if (!body) throw new Error(COMMAND_USAGE.send);
       guardImplicitHuman(resolved.authenticated);
       warnReplyGap();
@@ -1467,7 +2107,12 @@ export async function runCli(argv: string[]): Promise<void> {
         )
         .get(squad.persona, squad.persona);
       if (!known) squad.check();
-      const m = squad.send(body);
+      const m = handoffArgs
+        ? squad.send(handoffArgs.body, "handoff", {
+            ...(handoffArgs.title !== null ? { title: handoffArgs.title } : {}),
+            ...(handoffArgs.artifacts.length ? { artifacts: handoffArgs.artifacts } : {}),
+          })
+        : squad.send(body);
       console.log(fmt(m));
       // Peek only: the notice must never consume what it announces. stderr
       // keeps stdout pipe-clean.
@@ -1491,19 +2136,15 @@ export async function runCli(argv: string[]): Promise<void> {
       break;
     }
     case "tail": {
-      for (const m of squad.read(15)) console.log(fmt(m));
-      let last = squad.read(1).at(-1)?.id ?? 0;
-      // Poll loop; stateless (never touches a cursor), safe to leave running.
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 1000));
-        const fresh = db
-          .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC")
-          .all(last) as unknown as Message[];
-        for (const m of fresh) {
-          console.log(fmt(m));
-          last = m.id;
-        }
-      }
+      await tailMessages({
+        readHistory: (limit) => squad.read(limit),
+        readAfter: (last) =>
+          db
+            .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC")
+            .all(last) as unknown as Message[],
+        emit: (m) => console.log(fmt(m)),
+      });
+      break;
     }
     case "goals": {
       const [sub, ...args] = rest;

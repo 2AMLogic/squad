@@ -5,7 +5,12 @@ import {
   validateOutlinePath,
   type OutlinePublishOptions,
 } from "./outline.js";
-import { buildRoomDoctorReport, commitExistsLocally, type RoomReviewRow } from "./room-doctor.js";
+import {
+  buildRoomDoctorReport,
+  commitExistsLocally,
+  inspectRoomStorage,
+  type RoomReviewRow,
+} from "./room-doctor.js";
 import * as nodes from "./nodes.js";
 import { recordNodeRevision, bindNodes, type NodeMetadata } from "./nodes.js";
 import { executeIntegration, type BankOptions } from "./integration-executor.js";
@@ -56,11 +61,22 @@ import * as reviews from "./reviews.js";
 import * as steward from "./steward.js";
 import type { ReviewPriority, ReviewRequestView, ReviewStatus } from "./reviews.js";
 import { assertInboundAllowed, assertReplyAllowed, roomLabel } from "./routing.js";
+import {
+  DEFAULT_JOIN_HANDOFFS,
+  MAX_JOIN_HANDOFFS,
+  formatHandoff,
+  hasHandoffFields,
+  parseHandoff,
+  type HandoffFields,
+  type HandoffView,
+} from "./handoff.js";
+
+export type MessageKind = "chat" | "system" | "handoff";
 
 export interface Message {
   id: number;
   sender: string;
-  kind: "chat" | "system";
+  kind: MessageKind;
   body: string;
   /**
    * When `occurrences > 1`, `ts` is the *last* occurrence's timestamp, not the
@@ -426,6 +442,8 @@ export interface JoinResult {
   pending_deliveries: PendingDeliveryView[];
   /** Only the retention window (#404): older messages are left out. */
   recent: Message[];
+  /** Latest handoff summaries (#426), oldest first, regardless of retention window. */
+  handoffs: HandoffView[];
   /**
    * Set only when rows older than the retention window are waiting for
    * `squad prune` (#404): counts and a one-line hint.
@@ -436,6 +454,32 @@ export interface JoinResult {
    * live session — the silent-mute condition from #50.
    */
   identity_collision?: IdentityCollision;
+}
+
+/** Stored messages on each side of the target when `context` is not given (#418). */
+export const DEFAULT_READ_CONTEXT = 2;
+
+/**
+ * Hard cap on `context` (#418). A neighbor-context read is how an agent pulls
+ * old history back into its context, so an unbounded `k` would be the flood
+ * the retention window exists to prevent: one call could return the whole room.
+ */
+export const MAX_READ_CONTEXT = 100;
+
+/** What `readContext()` returns: one message with its neighborhood (#418). */
+export interface ReadContextResult {
+  /** The requested message id. */
+  id: number;
+  /** Stored messages asked for on each side. */
+  context: number;
+  /**
+   * Where the target sits in `messages`. Fewer than `context` messages before
+   * it means stored history starts there; fewer after it means stored history
+   * ends there.
+   */
+  target_index: number;
+  /** The target plus up to `context` stored messages before it and as many after, in id order. */
+  messages: Message[];
 }
 
 /**
@@ -798,9 +842,14 @@ export class Squad {
    * no reminders sent, no presence touched -- and unlike `send`/`read`, it
    * never renews a session. One SAVEPOINT gives every section of the report
    * a single consistent observed revision/state.
+   *
+   * The storage footprint (#420) is read in the same savepoint, through
+   * strictly read-only SELECT/PRAGMA statements plus a `stat` of the db and
+   * WAL files: no cursor, session or schema is touched.
    */
   roomDoctor(options: { message_limit?: number } = {}) {
     return this.nodeTransaction(() => {
+      const nowMs = Date.now();
       const status = this.stewardStatus();
       const reviewRequests = this.db
         .prepare(
@@ -817,11 +866,13 @@ export class Squad {
         status,
         reviewRequests,
         messages,
+        now: nowMs,
+        storage: inspectRoomStorage(this.db, { now: nowMs }),
         checkCommitExists: status.configuration.config
           ? (repository, commit) => commitExistsLocally(repository, commit)
           : undefined,
-        crossRoomRequests: this.crossRoomRequests(Date.now(), { includeExpired: true }),
-        pendingDeliveries: this.pendingDeliveries(),
+        crossRoomRequests: this.crossRoomRequests(nowMs, { includeExpired: true }),
+        pendingDeliveries: this.pendingDeliveries(nowMs),
       });
     });
   }
@@ -1188,14 +1239,18 @@ export class Squad {
    * table's last message overall, so two different personas posting the same
    * body never collapse into each other's row.
    */
-  send(body: string, kind: "chat" | "system" = "chat"): Message {
+  send(body: string, kind: MessageKind = "chat", handoff?: HandoffFields): Message {
+    if (kind !== "handoff" && hasHandoffFields(handoff)) {
+      throw new Error("squad send: title and artifacts are only allowed when kind is 'handoff'");
+    }
+    const storedBody = kind === "handoff" ? formatHandoff(body, handoff) : body;
     this.touch();
     const ts = now();
     if (kind === "system") {
       const last = this.db
         .prepare("SELECT * FROM messages WHERE sender = ? ORDER BY id DESC LIMIT 1")
         .get(this.persona) as unknown as Message | undefined;
-      if (last && last.kind === "system" && last.body === body) {
+      if (last && last.kind === "system" && last.body === storedBody) {
         const occurrences = (last.occurrences ?? 1) + 1;
         this.db
           .prepare("UPDATE messages SET ts = ?, occurrences = ? WHERE id = ?")
@@ -1204,7 +1259,7 @@ export class Squad {
           id: last.id,
           sender: this.persona,
           kind,
-          body,
+          body: storedBody,
           ts,
           occurrences,
           session_id: last.session_id ?? null,
@@ -1215,17 +1270,37 @@ export class Squad {
       .prepare(
         "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, ?)",
       )
-      .run(this.persona, kind, body, ts, this._sessionId);
+      .run(this.persona, kind, storedBody, ts, this._sessionId);
     this.messageInserted();
     return {
       id: Number(lastInsertRowid),
       sender: this.persona,
       kind,
-      body,
+      body: storedBody,
       ts,
       occurrences: 1,
       session_id: this._sessionId,
     };
+  }
+
+  recentHandoffs(limit: number = DEFAULT_JOIN_HANDOFFS, throughId: number | null = null): HandoffView[] {
+    if (!Number.isInteger(limit) || limit < 0 || limit > MAX_JOIN_HANDOFFS) {
+      throw new Error(`handoff limit must be an integer from 0 to ${MAX_JOIN_HANDOFFS}, got '${limit}'`);
+    }
+    if (limit === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT id, sender, body, ts FROM messages
+          WHERE kind = 'handoff' AND id <= COALESCE(?, (SELECT MAX(id) FROM messages))
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(throughId, limit) as unknown as Array<{ id: number; sender: string; body: string; ts: string }>;
+    return rows.reverse().map((row) => ({
+      id: row.id,
+      ts: row.ts,
+      sender: row.sender,
+      ...parseHandoff(row.body),
+    }));
   }
 
   /**
@@ -1233,16 +1308,59 @@ export class Squad {
    * timestamp) leaves out older messages: join() passes the retention cutoff
    * (#404); `squad read` asks for plain history and passes nothing.
    */
-  read(limit = 30, opts: { since?: string | null } = {}): Message[] {
+  read(limit = 30, opts: { since?: string | null; throughId?: number } = {}): Message[] {
     this.touch();
-    const rows = (
-      opts.since
-        ? this.db
-            .prepare("SELECT * FROM messages WHERE ts >= ? ORDER BY id DESC LIMIT ?")
-            .all(opts.since, limit)
-        : this.db.prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?").all(limit)
-    ) as unknown as Message[];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+          WHERE id <= COALESCE(?, (SELECT MAX(id) FROM messages)) AND ts >= ?
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(opts.throughId ?? null, opts.since ?? "", limit) as unknown as Message[];
     return this.withRoutes(rows.reverse());
+  }
+
+  /**
+   * Stateless ±K neighbor-context read (#418): message `id` plus up to
+   * `context` stored messages on each side, in id order. Reads whatever is
+   * still stored -- including messages older than the retention window, which
+   * `join()` and `check()` leave out -- and skips ids `squad prune` removed,
+   * so the neighbors are the nearest stored messages, not the nearest ids.
+   *
+   * Unlike `read()`, this writes nothing at all: no `touch()`, so no presence
+   * lease is opened or renewed and no read cursor is seeded or moved. A
+   * persona that only ever calls this never appears in the room, and unread
+   * messages stay unread.
+   */
+  readContext(id: number, context: number = DEFAULT_READ_CONTEXT): ReadContextResult {
+    if (!Number.isSafeInteger(id) || id < 1)
+      throw new Error(`read around: expected a positive message id, got '${id}'`);
+    if (!Number.isInteger(context) || context < 0 || context > MAX_READ_CONTEXT)
+      throw new Error(
+        `read around: context must be an integer from 0 to ${MAX_READ_CONTEXT}, got '${context}'`,
+      );
+    // One read snapshot, so a concurrent send or prune cannot split the slice.
+    return this.nodeTransaction(() => {
+      const target = this.db
+        .prepare("SELECT * FROM messages WHERE id = ?")
+        .get(id) as unknown as Message | undefined;
+      if (!target)
+        throw new Error(
+          `no message #${id} in this room to read around (it may have been pruned; message ids are never reused)`,
+        );
+      const before = this.db
+        .prepare("SELECT * FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?")
+        .all(id, context) as unknown as Message[];
+      const after = this.db
+        .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
+        .all(id, context) as unknown as Message[];
+      return {
+        id,
+        context,
+        target_index: before.length,
+        messages: this.withRoutes([...before.reverse(), target, ...after]),
+      };
+    });
   }
 
   /**
@@ -1346,16 +1464,21 @@ export class Squad {
    */
   check(opts: { peek?: boolean } = {}): Message[] {
     this.touch();
-    const rows = this.unreadSince(this.cursor());
-    if (!opts.peek) this.setCursor(this.maxMessageId());
+    const throughId = opts.peek ? null : this.maxMessageId();
+    const rows = this.unreadSince(this.cursor(), throughId);
+    if (throughId !== null) this.setCursor(throughId);
     return this.withRoutes(rows);
   }
 
   /** Peers' messages after `cursor`, inside the retention window. */
-  private unreadSince(cursor: number): Message[] {
+  private unreadSince(cursor: number, throughId: number | null = null): Message[] {
     return this.db
-      .prepare("SELECT * FROM messages WHERE id > ? AND sender != ? AND ts >= ? ORDER BY id ASC")
-      .all(cursor, this.persona, retentionCutoff() ?? "") as unknown as Message[];
+      .prepare(
+        `SELECT * FROM messages
+          WHERE id > ? AND id <= COALESCE(?, (SELECT MAX(id) FROM messages)) AND sender != ? AND ts >= ?
+          ORDER BY id ASC`,
+      )
+      .all(cursor, throughId, this.persona, retentionCutoff() ?? "") as unknown as Message[];
   }
 
   /**
@@ -1566,10 +1689,13 @@ export class Squad {
    * Register presence and catch up: opens (or renews) this connection's lease
    * and returns your session id and lease expiry, who's here with their
    * presence state, the open goals, the current advisory claims, and recent
-   * history. Advances the cursor past everything returned, so a subsequent
-   * check() yields only genuinely new messages.
+   * history and handoffs. Both message reads share the cursor's upper bound,
+   * so messages posted during catch-up stay unread.
    */
-  join(recentLimit = 30): JoinResult {
+  join(recentLimit = 30, handoffLimit = DEFAULT_JOIN_HANDOFFS): JoinResult {
+    if (!Number.isInteger(handoffLimit) || handoffLimit < 0 || handoffLimit > MAX_JOIN_HANDOFFS) {
+      throw new Error(`handoff limit must be an integer from 0 to ${MAX_JOIN_HANDOFFS}, got '${handoffLimit}'`);
+    }
     // Resolved *before* touch(), which creates or renews this connection's own
     // session row under the same identity: after it, "is someone else already
     // here under this name?" would always find at least this session. (It is
@@ -1578,8 +1704,10 @@ export class Squad {
     this.touch();
     this.pruneSessions();
     this.releaseExpiredClaims();
-    const recent = this.read(recentLimit, { since: retentionCutoff() });
-    this.setCursor(this.maxMessageId());
+    const throughId = this.maxMessageId();
+    const recent = this.read(recentLimit, { since: retentionCutoff(), throughId });
+    const handoffs = this.recentHandoffs(handoffLimit, throughId);
+    this.setCursor(throughId);
     // touch() above always leaves this connection a live session row.
     const session = this.session();
     if (!session) throw new Error("squad: presence session missing after join");
@@ -1596,6 +1724,7 @@ export class Squad {
       cross_room_requests: this.crossRoomRequests(),
       pending_deliveries: this.pendingDeliveries(),
       recent,
+      handoffs,
       ...(old ? { backlog: old } : {}),
       ...(colliding.length
         ? {
@@ -1947,12 +2076,18 @@ export class Squad {
   /**
    * Wipe the room: all messages, goals, claims, cursors, members, presence
    * sessions, divergence rounds/submissions, directed review requests, and
-   * science cards (with their evidence and transition history). A live
-   * connection keeps its session id and re-registers presence on its next
-   * operation.
+   * science cards (with their evidence and transition history). Resets the
+   * derived FTS5 search indexes first so clearing a large room skips per-row
+   * FTS deletes and drops any orphaned entries too. A live connection keeps
+   * its session id and re-registers presence on its next operation.
    */
   clear(): void {
-    this.db.exec(ROOM_TABLES.map((t) => `DELETE FROM ${t};`).join(" "));
+    immediate(this.db, () => {
+      this.db.exec(
+        "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts; " +
+          ROOM_TABLES.map((t) => `DELETE FROM ${t};`).join(" "),
+      );
+    });
   }
 
   /**
@@ -2067,6 +2202,10 @@ export class Squad {
       const counts: Record<string, number> = {};
       this.db.exec("BEGIN");
       try {
+        // Start the derived FTS5 indexes clean so the AFTER INSERT triggers
+        // populate them cleanly even if stale index entries survived an empty
+        // room.
+        this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of ROOM_TABLES) {
           this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;

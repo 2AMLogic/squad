@@ -27,6 +27,8 @@ const SELF_DOCUMENTING = new Set(["help", "relay", "waker", "codex-reentry", "ag
 const DOCUMENTED = [
   "send",
   "read",
+  "search",
+  "query",
   "tail",
   "wait",
   "join",
@@ -52,20 +54,22 @@ const DOCUMENTED = [
   "heal",
   "wake-handle",
   "path",
+  "prompt",
+];
+
+const HARNESS_MARKERS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "OPENCODE",
+  "OPENCODE_SESSION_ID",
 ];
 
 function runCli(args, { cwd, env = {} } = {}) {
   const merged = { ...process.env, ...env };
-  // The ambient environment must not decide whether a persona is pinned: the
-  // implicit-`human` warning below is only about the *absence* of both.
-  for (const key of [
-    "SQUAD_PERSONA",
-    "SQUAD_SESSION_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "ANTIGRAVITY_AGENT",
-    "ANTIGRAVITY_CONVERSATION_ID",
-  ]) {
+  // Each test chooses whether the subprocess is a human or an agent.
+  for (const key of ["SQUAD_PERSONA", "SQUAD_SESSION_ID", ...HARNESS_MARKERS]) {
     if (!(key in env)) delete merged[key];
   }
   return spawnSync(process.execPath, [entry, ...args], {
@@ -253,12 +257,7 @@ test("squad send refuses to post as human from an agent harness (#178)", () => {
     execFileSync("git", ["init", "-q", repo]);
     // --room needs an existing target room.
     assert.equal(runCli(["send", "seed"], { cwd: repo, env: { SQUAD_PERSONA: "seed" } }).status, 0);
-    for (const marker of [
-      "CLAUDECODE",
-      "CLAUDE_CODE_ENTRYPOINT",
-      "ANTIGRAVITY_AGENT",
-      "ANTIGRAVITY_CONVERSATION_ID",
-    ]) {
+    for (const marker of HARNESS_MARKERS) {
       for (const args of [["send", "hi"], ["send", "--reply", "1", "hi"], ["send", "--room", repo, "hi"]]) {
         const res = runCli(args, { env: { SQUAD_DIR: dir, [marker]: "1" } });
         assert.notEqual(res.status, 0, `${marker} ${args.join(" ")} must refuse`);

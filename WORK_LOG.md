@@ -9,6 +9,33 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-14
+
+- **PR #440**: feat: add squad prompt CLI and update shared skills and parity tests
+- **PR #438**: feat: add opt-in read-only cross-room context reads
+- **Issue #415** (closed): Epic: Context Recall, Prune-Exempt Handoffs, Read-Only Room Queries, and Universal Onboarding
+- **Issue #439** (closed): [Epic #415] Phase 5: Add squad prompt CLI, shared skill and parity updates
+- **Issue #437** (closed): [Epic #415] Phase 4: Add opt-in --context-only read-only sibling room mounts
+
+### 2026-12-13
+
+- **PR #434**: feat: add bounded read-only room SQL queries via squad query
+- **Issue #431** (closed): [Epic #415] Phase 3: Add bounded read-only room SQL queries
+- **PR #430**: fix(cli): anchor squad tail live cursor to printed history snapshot
+- **PR #432**: feat: add a safehouse Unix-socket target to the room relay
+- **PR #427**: feat: add prune-exempt handoff messages and join digest
+- **Issue #425** (closed): test flake: installed-parity misses the first live squad tail message on Node 22
+- **Issue #428** (closed): [Epic #416] Phase 2: Add an outbound safehouse Unix-socket relay
+- **Issue #426** (closed): [Epic #415] Phase 2: kind "handoff" messages, prune exemption, and squad_join handoff digest
+- **PR #424**: feat: add SQLite FTS5 room search CLI and MCP tool
+- **PR #423**: feat(room-doctor): add storage footprint diagnostics
+- **PR #422**: feat: vacuum after squad prune and report the bytes it freed
+- **PR #421**: feat: add stateless neighbor-context read (squad read --around)
+- **Issue #420** (closed): [Epic #416] Storage footprint & uncompacted-snapshot diagnostics in squad doctor --room
+- **Issue #419** (closed): [Epic #416] Reclaim filesystem space after squad prune (VACUUM / incremental_vacuum)
+- **Issue #418** (closed): [Epic #415] Stateless ±K neighbor-context read (squad read --around / squad_read_context)
+- **Issue #417** (closed): [Epic #415] SQLite FTS5 index + squad search / squad_search
+
 ### 2026-12-09
 
 - **PR #410**: ci: tag v<VERSION> on green main so linked installs can fetch it
@@ -288,11 +315,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 - **PR #156**: Bump Repo Skills 0.19.5 -> 0.24.1
 - **Issue #122** (closed): Inbox hook identity without a pin: record a session_id → persona mapping on squad_join
-
-### 2026-10-13
-
-- **PR #152**: MCP server: graceful shutdown + show room holders in squad who
-- **PR #148**: fix(launcher): fall back to .mcp.json when SQUAD_RUNTIME is unset
-- **Issue #151** (closed): MCP server never closes the room: no shutdown on stdin EOF/SIGTERM, and no way to see which process holds .squad/squad.db
-- **Issue #147** (closed): squad-mcp launcher: fall back to .mcp.json when SQUAD_RUNTIME is unset
 

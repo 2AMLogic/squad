@@ -686,7 +686,7 @@ test("opening a room below a regular file reports the invalid path", () => {
   }
 });
 
-test("switching a room symlink retires the MCP holder in the old room", async () => {
+test("switching a room symlink moves the MCP holder, join guard, and search to the new room", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-symlink-switch-"));
   const roomA = join(base, "room-a");
   const roomB = join(base, "room-b");
@@ -704,6 +704,16 @@ test("switching a room symlink retires the MCP holder in the old room", async ()
     symlinkSync(roomB, `${link}.next`);
     renameSync(`${link}.next`, link);
     await callTool(session.client, "squad_send", { body: "in-b" });
+
+    const wrongRoom = await session.client.callTool({
+      name: "squad_join",
+      arguments: { expected_room: roomA },
+    });
+    assert.equal(wrongRoom.isError, true);
+    assert.ok(wrongRoom.content[0].text.includes(`this connection serves ${JSON.stringify(roomB)}`));
+    await callTool(session.client, "squad_join", { expected_room: roomB });
+    const search = await callTool(session.client, "squad_search", { query: '"seed-b"' });
+    assert.equal(search.message_matches, 1);
 
     assert.deepEqual(readChatMessages(join(roomB, "squad.db")).map((m) => m.body), ["seed-b", "in-b"]);
     assert.doesNotMatch(runCli(roomA, ["who"]), new RegExp(`pid ${pid}\\b`));

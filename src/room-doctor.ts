@@ -1,17 +1,23 @@
 import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
 import { liveNodeReviewRequests } from "./steward.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
+import { formatDuration, prunableMessageSql, retentionMs } from "./retention.js";
 
 /**
  * `squad doctor --room`: a read-only, evidence-first drift report over the
  * exact same durable state `stewardStatus()` reads (unbanked declared work,
  * integration attempts, outline freshness, review requests, claims), plus a
  * bounded scan of chat for informal "banked" claims cross-checked against the
- * verified integration ledger. This module is pure and side-effect free --
- * `Squad.roomDoctor()` (core.ts) is the only caller that touches the
- * database, and it opens a read-only savepoint to do so. Nothing here writes
- * to the room, sends chat, or renews presence.
+ * verified integration ledger. The report builder itself is pure and side-
+ * effect free -- `Squad.roomDoctor()` (core.ts) is the only caller that
+ * touches the database, and it opens a read-only savepoint to do so. The one
+ * exception is `inspectRoomStorage()`, which runs strictly read-only SELECT /
+ * PRAGMA reads (plus a `stat` of the db and WAL files) for the storage
+ * footprint section and never writes. Nothing here writes to the room, sends
+ * chat, or renews presence.
  *
  * Findings always cite evidence (a message id, an attempt id, a revision, a
  * timestamp) and a concrete next command, never a bare conclusion -- this is
@@ -56,7 +62,8 @@ export type FindingCategory =
   | "banking_claim_mismatch"
   | "claim_hygiene"
   | "cross_room_request"
-  | "undelivered_reply";
+  | "undelivered_reply"
+  | "storage_bloat";
 
 /** One evidence-backed observation. Never a bare conclusion: `evidence` names
  * the durable record behind `summary`, `age_ms` is null only when no
@@ -115,6 +122,53 @@ export interface RoomReviewRow {
   expires_ts: string | null;
 }
 
+export type TableBytesSource = "dbstat" | "payload_estimate";
+
+export interface TableStorageEntry {
+  table: string;
+  bytes: number;
+  share_pct: number;
+  row_count: number;
+}
+
+export interface UncompactedRevisionsReport {
+  count: number;
+  total_revisions: number;
+  payload_bytes: number;
+  oldest_ts: string | null;
+}
+
+export interface PrunableMessagesReport {
+  older_than: string | null;
+  cutoff: string | null;
+  count: number;
+  /** Estimated payload in prunable messages and their removable route metadata. */
+  estimated_bytes: number;
+  kept_handoffs: number;
+  kept_pending_deliveries: number;
+  kept_unshipped: number;
+  oldest_ts: string | null;
+}
+
+export interface RoomStorageReport {
+  db_bytes: number;
+  wal_bytes: number;
+  total_bytes: number;
+  page_size: number;
+  page_count: number;
+  freelist_bytes: number;
+  table_bytes_source: TableBytesSource;
+  tables: TableStorageEntry[];
+  uncompacted_revisions: UncompactedRevisionsReport;
+  prunable_messages: PrunableMessagesReport;
+}
+
+export interface InspectRoomStorageOptions {
+  now?: number;
+  topTables?: number;
+  disableDbstat?: boolean;
+}
+
 export interface RoomDoctorInput {
   status: ReturnType<Squad["stewardStatus"]>;
   reviewRequests: RoomReviewRow[];
@@ -128,6 +182,8 @@ export interface RoomDoctorInput {
   crossRoomRequests?: CrossRoomRequestView[];
   /** Stored cross-room replies whose delivery is still pending (#144). */
   pendingDeliveries?: PendingDeliveryView[];
+  /** Read-only storage footprint, legacy snapshot payload and prunable message payload. */
+  storage?: RoomStorageReport;
 }
 
 export interface RoomDoctorReport {
@@ -135,6 +191,7 @@ export interface RoomDoctorReport {
   configuration_revision: number;
   configured: boolean;
   outline: { path: string; fresh: boolean; version: string };
+  storage?: RoomStorageReport;
   findings: DriftFinding[];
   branch_observations: BranchObservation[];
   summary: {
@@ -304,6 +361,309 @@ function classifyArtifact(
     commit: artifact.commit,
     classification: "observed_unbanked",
     evidence: `commit ${short} for artifact ${artifact.path} exists in the configured integration repository but node ${node.id} is not yet banked at revision ${node.revision}.`,
+  };
+}
+
+const DEFAULT_TOP_TABLES = 8;
+const MB = 1024 * 1024;
+const COMPACT_WARNING_BYTES = 10 * MB;
+const PRUNE_WARNING_BYTES = 10 * MB;
+
+function fileSizeOrZero(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function roundShare(bytes: number, total: number): number {
+  if (total <= 0 || bytes <= 0) return 0;
+  return Math.round((bytes / total) * 1000) / 10;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function isLegacyRevisionJson(contentJson: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(contentJson);
+    if (!parsed || typeof parsed !== "object") return false;
+    const candidate = parsed as { evidence?: unknown; transitions?: unknown };
+    return Array.isArray(candidate.evidence) && Array.isArray(candidate.transitions);
+  } catch {
+    return false;
+  }
+}
+
+function inspectUncompactedRevisions(db: DatabaseSync): UncompactedRevisionsReport {
+  const totals = db
+    .prepare("SELECT COUNT(*) AS n FROM node_revisions")
+    .get() as { n: number };
+  const total_revisions = Number(totals.n);
+  if (total_revisions === 0) {
+    return { count: 0, total_revisions: 0, payload_bytes: 0, oldest_ts: null };
+  }
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS count,
+                COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS payload_bytes,
+                MIN(ts) AS oldest_ts
+           FROM node_revisions
+          WHERE json_valid(content_json)
+            AND json_type(content_json, '$.evidence') = 'array'
+            AND json_type(content_json, '$.transitions') = 'array'`,
+      )
+      .get() as { count: number; payload_bytes: number; oldest_ts: string | null };
+    return {
+      count: Number(row.count),
+      total_revisions,
+      payload_bytes: Number(row.payload_bytes),
+      oldest_ts: row.oldest_ts ?? null,
+    };
+  } catch {
+    const stmt = db.prepare(
+      "SELECT content_json, LENGTH(CAST(content_json AS BLOB)) AS bytes, ts FROM node_revisions",
+    );
+    let count = 0;
+    let payload_bytes = 0;
+    let oldest_ts: string | null = null;
+    for (const row of stmt.iterate() as Iterable<{ content_json: string; bytes: number; ts: string }>) {
+      if (!isLegacyRevisionJson(row.content_json)) continue;
+      count += 1;
+      payload_bytes += Number(row.bytes);
+      if (oldest_ts === null || row.ts < oldest_ts) oldest_ts = row.ts;
+    }
+    return { count, total_revisions, payload_bytes, oldest_ts };
+  }
+}
+
+function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessagesReport {
+  const windowMs = retentionMs();
+  if (windowMs === null) {
+    return {
+      older_than: null,
+      cutoff: null,
+      count: 0,
+      estimated_bytes: 0,
+      kept_handoffs: 0,
+      kept_pending_deliveries: 0,
+      kept_unshipped: 0,
+      oldest_ts: null,
+    };
+  }
+  const cutoff = new Date(nowMs - windowMs).toISOString();
+  const relayFloor = (
+    db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
+  ).m;
+  const floor = relayFloor ?? Number.MAX_SAFE_INTEGER;
+  const old = "m.ts < ?";
+  const pending = "m.id IN (SELECT message_id FROM route_deliveries WHERE status = 'pending')";
+  const prunable = prunableMessageSql(false);
+  const rowBytes =
+    "LENGTH(CAST(m.sender AS BLOB)) + LENGTH(CAST(m.kind AS BLOB)) + LENGTH(CAST(m.body AS BLOB)) + " +
+    "LENGTH(CAST(m.ts AS BLOB)) + COALESCE(LENGTH(CAST(m.session_id AS BLOB)), 0)";
+
+  const stats = db
+    .prepare(
+      `SELECT COUNT(*) AS count,
+              COALESCE(SUM(${rowBytes}), 0) AS bytes,
+              MIN(m.ts) AS oldest_ts
+         FROM messages m
+        WHERE ${prunable}`,
+    )
+    .get(cutoff, floor) as { count: number; bytes: number; oldest_ts: string | null };
+  const routeBytes = db
+    .prepare(
+      `SELECT COALESCE(SUM(
+                LENGTH(CAST(r.direction AS BLOB)) +
+                COALESCE(LENGTH(CAST(r.request_id AS BLOB)), 0) +
+                COALESCE(LENGTH(CAST(r.remote_room AS BLOB)), 0) +
+                COALESCE(LENGTH(CAST(r.remote_persona AS BLOB)), 0) +
+                COALESCE(LENGTH(CAST(r.recipient AS BLOB)), 0) +
+                COALESCE(LENGTH(CAST(r.delivery_id AS BLOB)), 0) +
+                LENGTH(CAST(r.created_ts AS BLOB)) +
+                COALESCE(LENGTH(CAST(r.answered_ts AS BLOB)), 0) +
+                COALESCE(LENGTH(CAST(r.answered_by AS BLOB)), 0)
+              ), 0) AS bytes
+         FROM message_routes r
+         JOIN messages m ON m.id = r.message_id
+        WHERE r.direction != 'delivered' AND ${prunable}`,
+    )
+    .get(cutoff, floor) as { bytes: number };
+  const keptPending = db
+    .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND ${pending}`)
+    .get(cutoff) as { n: number };
+  const keptUnshipped = db
+    .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id > ?`)
+    .get(cutoff, floor) as { n: number };
+  const keptHandoffs = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id <= ? AND m.kind = 'handoff'`,
+    )
+    .get(cutoff, floor) as { n: number };
+
+  return {
+    older_than: formatDuration(windowMs),
+    cutoff,
+    count: Number(stats.count),
+    estimated_bytes: Number(stats.bytes) + Number(routeBytes.bytes),
+    kept_handoffs: Number(keptHandoffs.n),
+    kept_pending_deliveries: Number(keptPending.n),
+    kept_unshipped: Number(keptUnshipped.n),
+    oldest_ts: stats.oldest_ts ?? null,
+  };
+}
+
+function tableRowCount(db: DatabaseSync, table: string): number {
+  const row = db
+    .prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(table)}`)
+    .get() as { n: number };
+  return Number(row.n);
+}
+
+function tableBreakdownViaDbstat(
+  db: DatabaseSync,
+  userTables: string[],
+  topTables: number,
+): TableStorageEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT COALESCE(m.tbl_name, d.name) AS tbl,
+              SUM(d.pgsize) AS bytes
+         FROM dbstat d
+         LEFT JOIN sqlite_master m ON m.name = d.name
+        GROUP BY tbl`,
+    )
+    .all() as unknown as Array<{ tbl: string; bytes: number }>;
+  const userSet = new Set(userTables);
+  const measured = rows
+    .filter((r) => userSet.has(r.tbl))
+    .map((r) => ({
+      table: r.tbl,
+      bytes: Number(r.bytes),
+      row_count: tableRowCount(db, r.tbl),
+    }));
+  const totalBytes = measured.reduce((acc, r) => acc + r.bytes, 0);
+  measured.sort((a, b) => b.bytes - a.bytes || b.row_count - a.row_count || a.table.localeCompare(b.table));
+  return measured.slice(0, topTables).map((r) => ({
+    table: r.table,
+    bytes: r.bytes,
+    share_pct: roundShare(r.bytes, totalBytes),
+    row_count: r.row_count,
+  }));
+}
+
+function tableBreakdownViaPayload(
+  db: DatabaseSync,
+  userTables: string[],
+  topTables: number,
+): TableStorageEntry[] {
+  const measured: Array<{ table: string; bytes: number; row_count: number }> = [];
+  for (const table of userTables) {
+    const cols = db
+      .prepare(`PRAGMA table_info(${quoteIdent(table)})`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!cols.length) continue;
+    const sumExpr = cols
+      .map((c) => `COALESCE(LENGTH(CAST(${quoteIdent(c.name)} AS BLOB)), 0)`)
+      .join(" + ");
+    const row = db
+      .prepare(`SELECT COUNT(*) AS row_count, COALESCE(SUM(${sumExpr}), 0) AS bytes FROM ${quoteIdent(table)}`)
+      .get() as { row_count: number; bytes: number };
+    const row_count = Number(row.row_count);
+    const bytes = Number(row.bytes);
+    if (row_count === 0 && bytes === 0) continue;
+    measured.push({
+      table,
+      bytes,
+      row_count,
+    });
+  }
+  measured.sort((a, b) => b.bytes - a.bytes || a.table.localeCompare(b.table));
+  const totalBytes = measured.reduce((acc, r) => acc + r.bytes, 0);
+  return measured.slice(0, topTables).map((r) => ({
+    table: r.table,
+    bytes: r.bytes,
+    share_pct: roundShare(r.bytes, totalBytes),
+    row_count: r.row_count,
+  }));
+}
+
+export function inspectRoomStorage(
+  db: DatabaseSync,
+  options: InspectRoomStorageOptions = {},
+): RoomStorageReport {
+  const nowMs = options.now ?? Date.now();
+  const topTables = options.topTables ?? DEFAULT_TOP_TABLES;
+  const page_size = Number((db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size);
+  const page_count = Number((db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count);
+  const freelist_count = Number(
+    (db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count,
+  );
+  const freelist_bytes = freelist_count * page_size;
+  const dbList = db.prepare("PRAGMA database_list").all() as unknown as Array<{
+    name: string;
+    file: string;
+  }>;
+  const mainFile = dbList.find((r) => r.name === "main")?.file ?? "";
+  const diskDbBytes = mainFile ? fileSizeOrZero(mainFile) : 0;
+  const db_bytes = mainFile && diskDbBytes > 0 ? diskDbBytes : page_size * page_count;
+  const wal_bytes = mainFile ? fileSizeOrZero(`${mainFile}-wal`) : 0;
+  const total_bytes = db_bytes + wal_bytes;
+
+  // FTS virtual tables expose content from other tables. Count their physical
+  // shadow tables and the underlying room tables once each.
+  const userTables = (
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as unknown as Array<{ name: string }>
+  ).map((r) => r.name);
+
+  let table_bytes_source: TableBytesSource = "dbstat";
+  let tables: TableStorageEntry[];
+  if (options.disableDbstat) {
+    table_bytes_source = "payload_estimate";
+    tables = tableBreakdownViaPayload(db, userTables, topTables);
+  } else {
+    try {
+      tables = tableBreakdownViaDbstat(db, userTables, topTables);
+    } catch {
+      table_bytes_source = "payload_estimate";
+      tables = tableBreakdownViaPayload(db, userTables, topTables);
+    }
+  }
+
+  const uncompacted_revisions = inspectUncompactedRevisions(db);
+  const prunable_messages = inspectPrunableMessages(db, nowMs);
+
+  return {
+    db_bytes,
+    wal_bytes,
+    total_bytes,
+    page_size,
+    page_count,
+    freelist_bytes,
+    table_bytes_source,
+    tables,
+    uncompacted_revisions,
+    prunable_messages,
   };
 }
 
@@ -516,6 +876,42 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
     });
   }
 
+  const storage = input.storage;
+  if (storage) {
+    const legacy = storage.uncompacted_revisions;
+    if (legacy.count > 0) {
+      findings.push({
+        category: "storage_bloat",
+        severity: legacy.payload_bytes >= COMPACT_WARNING_BYTES ? "warning" : "info",
+        summary: `${legacy.count} uncompacted pre-0.19.50 node_revisions snapshot(s) hold ${formatBytes(legacy.payload_bytes)} (${legacy.payload_bytes} bytes).`,
+        evidence: `node_revisions has ${legacy.count} of ${legacy.total_revisions} revision(s) embedding full evidence/transition lists (${legacy.payload_bytes} payload bytes, ${formatBytes(legacy.payload_bytes)}; room total ${formatBytes(storage.total_bytes)} = ${formatBytes(storage.db_bytes)} db + ${formatBytes(storage.wal_bytes)} WAL).`,
+        age_ms: legacy.oldest_ts ? now - Date.parse(legacy.oldest_ts) : null,
+        next_step: `Run 'squad node compact' to check ~${formatBytes(legacy.payload_bytes)} of candidate snapshots against the stored evidence and transitions. It rewrites matching snapshots and preserves snapshots it cannot reconstruct.`,
+      });
+    }
+    const prunable = storage.prunable_messages;
+    if (prunable.count > 0 && prunable.older_than && prunable.cutoff) {
+      const heldNotes = [
+        prunable.kept_handoffs
+          ? `${prunable.kept_handoffs} handoff${prunable.kept_handoffs === 1 ? "" : "s"} kept`
+          : "",
+        prunable.kept_pending_deliveries
+          ? `${prunable.kept_pending_deliveries} held for pending reply delivery`
+          : "",
+        prunable.kept_unshipped ? `${prunable.kept_unshipped} held for relay` : "",
+      ].filter(Boolean);
+      const heldSuffix = heldNotes.length ? `; ${heldNotes.join(", ")}` : "";
+      findings.push({
+        category: "storage_bloat",
+        severity: prunable.estimated_bytes >= PRUNE_WARNING_BYTES ? "warning" : "info",
+        summary: `${prunable.count} message(s) older than ${prunable.older_than} can be pruned (~${formatBytes(prunable.estimated_bytes)} of payload).`,
+        evidence: `${prunable.count} prunable message(s) before ${prunable.cutoff} totaling ~${prunable.estimated_bytes} payload bytes (${formatBytes(prunable.estimated_bytes)})${heldSuffix}; room total ${formatBytes(storage.total_bytes)}.`,
+        age_ms: prunable.oldest_ts ? now - Date.parse(prunable.oldest_ts) : null,
+        next_step: `Preview with 'squad prune --dry-run', then run 'squad prune' to remove ~${formatBytes(prunable.estimated_bytes)} of message payload, including associated route data. The prune report measures disk space reclaimed and explains any deferral.`,
+      });
+    }
+  }
+
   const by_category: Partial<Record<FindingCategory, number>> = {};
   const by_severity: Record<FindingSeverity, number> = { info: 0, warning: 0, critical: 0 };
   for (const finding of findings) {
@@ -528,6 +924,7 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
     configuration_revision: status.configuration.revision,
     configured: status.configuration.config !== null,
     outline: { path: outline.path, fresh: outline.fresh, version: outline.version },
+    ...(storage ? { storage } : {}),
     findings,
     branch_observations,
     summary: {
@@ -570,6 +967,7 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
     { title: "Banking claim mismatches", categories: ["banking_claim_mismatch"] },
     { title: "Claim hygiene", categories: ["claim_hygiene"] },
     { title: "Cross-room requests", categories: ["cross_room_request", "undelivered_reply"] },
+    { title: "Storage bloat", categories: ["storage_bloat"] },
   ];
   for (const section of sections) {
     const items = report.findings.filter((f) => section.categories.includes(f.category));
@@ -581,6 +979,46 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
         `    evidence: ${item.evidence}`,
         `    age: ${formatAge(item.age_ms)}`,
         `    next step: ${item.next_step}`,
+      );
+    }
+    lines.push("");
+  }
+  if (report.storage) {
+    const s = report.storage;
+    const sourceLabel =
+      s.table_bytes_source === "dbstat"
+        ? "dbstat B-tree + index pages"
+        : "payload-length estimate (dbstat unavailable)";
+    lines.push("== Storage ==");
+    lines.push(
+      `  squad.db: ${formatBytes(s.db_bytes)} (${s.db_bytes} bytes; ${s.page_count} x ${s.page_size}B pages, ${formatBytes(s.freelist_bytes)} freelist); WAL: ${formatBytes(s.wal_bytes)} (${s.wal_bytes} bytes); total: ${formatBytes(s.total_bytes)} (${s.total_bytes} bytes)`,
+    );
+    lines.push(`  top tables (${sourceLabel}):`);
+    if (!s.tables.length) {
+      lines.push("    none observed.");
+    } else {
+      for (const entry of s.tables) {
+        lines.push(
+          `    ${entry.table}: ${formatBytes(entry.bytes)} (${entry.share_pct.toFixed(1)}%, ${entry.row_count} row(s), ${entry.bytes} bytes)`,
+        );
+      }
+    }
+    const legacy = s.uncompacted_revisions;
+    lines.push(
+      `  uncompacted node_revisions: ${legacy.count}/${legacy.total_revisions} (${formatBytes(legacy.payload_bytes)}, ${legacy.payload_bytes} bytes)`,
+    );
+    const prunable = s.prunable_messages;
+    if (prunable.older_than === null) {
+      lines.push("  prunable messages: retention window disabled (SQUAD_RETENTION_DAYS=0)");
+    } else {
+      const held = [
+        prunable.kept_handoffs ? `${prunable.kept_handoffs} handoff${prunable.kept_handoffs === 1 ? "" : "s"}` : "",
+        prunable.kept_pending_deliveries ? `${prunable.kept_pending_deliveries} pending delivery` : "",
+        prunable.kept_unshipped ? `${prunable.kept_unshipped} unshipped` : "",
+      ].filter(Boolean);
+      const heldNote = held.length ? `; held: ${held.join(", ")}` : "";
+      lines.push(
+        `  prunable messages (older than ${prunable.older_than}): ${prunable.count} (~${formatBytes(prunable.estimated_bytes)}, ${prunable.estimated_bytes} payload bytes${heldNote})`,
       );
     }
     lines.push("");
