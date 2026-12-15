@@ -186,6 +186,7 @@ test("MCP server reopens replaced .squad/squad.db after directory move and CLI r
     try {
       assert.equal(oldDb.prepare("SELECT body FROM messages WHERE kind = 'chat'").get().body, "mcp-before");
       assert.equal(oldDb.prepare("SELECT pid FROM mcp_holders WHERE pid = ?").get(pid), undefined);
+      assert.ok(oldDb.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(before.session_id).left_ts);
     } finally {
       oldDb.close();
     }
@@ -196,9 +197,44 @@ test("MCP server reopens replaced .squad/squad.db after directory move and CLI r
 
     await session.client.close();
     session = null;
-    assertCleanShutdown(room, "mcp-a");
+    assertCleanShutdown(room, "mcp-a", after.session_id);
+    assertCleanShutdown(movedAside, "mcp-a", before.session_id);
   } finally {
     if (session) await session.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("MCP shutdown in a moved room ends only its own session", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-moved-shutdown-"));
+  const room = join(base, ".squad");
+  const moved = join(base, ".squad-old");
+  let session;
+  let peer;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    peer = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    const mine = await callTool(session.client, "squad_send", { body: "first connection" });
+    const theirs = await callTool(peer.client, "squad_send", { body: "second connection" });
+    assert.notEqual(mine.session_id, theirs.session_id);
+
+    renameSync(room, moved);
+    await session.client.close();
+    session = undefined;
+
+    const db = new DatabaseSync(join(moved, "squad.db"), { readOnly: true });
+    try {
+      const presence = db.prepare("SELECT left_ts FROM sessions WHERE session_id = ?");
+      assert.ok(presence.get(mine.session_id).left_ts, "closed connection's session should end");
+      assert.equal(presence.get(theirs.session_id).left_ts, null, "peer session should stay active");
+      assert.deepEqual(db.prepare("SELECT pid FROM mcp_holders").all().map((row) => row.pid), [peer.transport.pid]);
+    } finally {
+      db.close();
+    }
+    assert.ok(!existsSync(room), "shutdown should not recreate the previous room path");
+  } finally {
+    await session?.client.close().catch(() => {});
+    await peer?.client.close().catch(() => {});
     rmSync(base, { recursive: true, force: true });
   }
 });
@@ -944,6 +980,8 @@ test("a second tool call during a moved room handoff lets an in-flight squad_ban
     const { repo, commit } = integrationFixture(base);
 
     session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    const before = await callTool(session.client, "squad_send", { body: "old-room" });
+    const bankingPid = session.transport.pid;
     await callTool(session.client, "squad_integration_set", {
       repository: repo,
       remote: "origin",
@@ -963,6 +1001,13 @@ test("a second tool call during a moved room handoff lets an in-flight squad_ban
     runCli(room, ["send", "new-room"], { SQUAD_PERSONA: "cli" });
     await callTool(session.client, "squad_send", { body: "via-mcp" });
     assert.deepEqual(readChatMessages(join(room, "squad.db")).map((m) => m.body), ["new-room", "via-mcp"]);
+    const whileBanking = new DatabaseSync(join(moved, "squad.db"), { readOnly: true });
+    try {
+      assert.equal(whileBanking.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(before.session_id).left_ts, null);
+      assert.equal(whileBanking.prepare("SELECT pid FROM mcp_holders WHERE pid = ?").get(bankingPid), undefined);
+    } finally {
+      whileBanking.close();
+    }
 
     fs.writeFileSync(release, "");
     const banked = await banking;
@@ -971,6 +1016,7 @@ test("a second tool call during a moved room handoff lets an in-flight squad_ban
     const old = new DatabaseSync(join(moved, "squad.db"), { readOnly: true });
     try {
       assert.deepEqual(old.prepare("SELECT status FROM integration_attempts").all().map((r) => r.status), ["verified"]);
+      assert.ok(old.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(before.session_id).left_ts);
     } finally {
       old.close();
     }

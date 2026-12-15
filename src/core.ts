@@ -1189,16 +1189,18 @@ export class Squad {
    * signal, announced in chat so peers see it in their normal check loop. A
    * connection that never opened a session (e.g. a fresh CLI process) leaves
    * every live session this persona holds instead — the way a human closes out
-   * a persona left behind by a dead process. No-op, and silent, when the
-   * persona holds no live session. Claims are deliberately left alone: they go
-   * stale on their own and releasing another's work is an explicit act.
+   * a persona left behind by a dead process. MCP cleanup uses ownSessionOnly
+   * so it can only end this connection's live session. Claims are deliberately
+   * left alone: they go stale on their own and releasing another's work is
+   * an explicit act.
    */
-  leave(): LeaveResult {
+  leave({ ownSessionOnly = false }: { ownSessionOnly?: boolean } = {}): LeaveResult {
     const live = this.liveSessionIds();
-    if (live.length === 0) {
-      return { persona: this.persona, sessions_ended: [], left_ts: null, sessions_remaining: 0 };
+    const own = this._sessionId && live.includes(this._sessionId) ? this._sessionId : null;
+    if (live.length === 0 || (ownSessionOnly && own === null)) {
+      return { persona: this.persona, sessions_ended: [], left_ts: null, sessions_remaining: live.length };
     }
-    const mine = this._sessionId && live.includes(this._sessionId) ? [this._sessionId] : live;
+    const mine = own === null ? live : [own];
     const leavingRoom = live.every((id) => mine.includes(id));
 
     // Announce *before* ending the session: send() touches, which would
@@ -1215,7 +1217,7 @@ export class Squad {
 
     // Re-resolve when leaving wholesale: the announcement's touch() may have
     // opened a session that must go too.
-    const targets = leavingRoom ? this.liveSessionIds() : mine;
+    const targets = leavingRoom && !ownSessionOnly ? this.liveSessionIds() : mine;
     const ts = now();
     const end = this.db.prepare(
       "UPDATE sessions SET left_ts = ?, lease_expires_at = ? WHERE session_id = ?",
