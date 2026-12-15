@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { findRepoRoot, openDb } from "./db.js";
+import { findRepoRoot } from "./db.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import {
   FALLBACK_JOIN_PROMPT,
@@ -24,8 +24,8 @@ import {
   resumePrompt,
   type RolloutOutcome,
 } from "./codex-reentry.js";
-import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
-import { codexSessionFromRollout, upsertWakeHandle } from "./wake-handles.js";
+import { parseAgentArgs, recordWakeHandleBestEffort, spawnSupervised } from "./agent-args.js";
+import { codexSessionFromRollout } from "./wake-handles.js";
 
 export const CODEX_REENTRY_USAGE =
   "usage: squad codex-reentry [--persona <name>] [--codex <bin>] [--prompt <text>]\n" +
@@ -82,18 +82,7 @@ export function selectCodexRollout(startedAtMs: number): string | null {
  * persona's wake handle (#173). Never throws, never records a guessed handle.
  */
 function recordWakeHandleFromRollout(persona: string, rolloutPath: string): void {
-  try {
-    const sessionRef = codexSessionFromRollout(rolloutPath);
-    if (!sessionRef) return;
-    const db = openDb();
-    try {
-      upsertWakeHandle(db, { persona, runtime: "codex", sessionRef, cwd: process.cwd() });
-    } finally {
-      db.close();
-    }
-  } catch {
-    // best-effort
-  }
+  recordWakeHandleBestEffort(persona, "codex", codexSessionFromRollout(rolloutPath));
 }
 
 /** Classify a selected rollout file, degrading to `missing` on read failure. */
