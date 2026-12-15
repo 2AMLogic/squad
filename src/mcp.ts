@@ -1,8 +1,20 @@
 import { identityFromEnv, PERSONA_PATTERN } from "./identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
-import { openDb, dbPath, canonicalRoomDbPath, canonicalRoomDir, squadDir } from "./db.js";
+import {
+  canonicalRoomDbPath,
+  canonicalRoomDir,
+  closeDbHandle,
+  dbHandleHasMovedWithWal,
+  dbHandleIsCurrent,
+  dbPath,
+  openDbHandle,
+  reopenDbHandle,
+  squadDir,
+  type DbHandle,
+} from "./db.js";
 import { opportunisticRelay } from "./relay.js";
 import {
   readExternalRoom,
@@ -77,24 +89,124 @@ const ROOM_ARG = z
 
 export async function runMcpServer(): Promise<void> {
   const pinned = process.env.SQUAD_PERSONA || undefined;
-  const db = openDb();
-  const squad = new Squad(db, pinned, identityFromEnv());
+  let handle: DbHandle | null = openDbHandle();
+  let squad = new Squad(handle.db, pinned, identityFromEnv());
+  let shuttingDown = false;
   // Opportunistic relay (#113): after each message insert, schedule a
   // fire-and-forget pass to any SQUAD_RELAY_ENDPOINT. A no-op when unset, and
   // never able to block or fail the tool call that inserted the message.
-  squad.onMessageInserted = opportunisticRelay(db);
+  squad.onMessageInserted = opportunisticRelay(handle.db);
 
-  // This server's own room: the "caller" another room's policy allows or refuses (#437).
-  const ownRoom = squad.roomDir ?? canonicalRoomDir(squadDir());
-  const { file: ownDb } = db
-    .prepare("SELECT file FROM pragma_database_list WHERE name = 'main'")
-    .get() as { file: string };
-  const ownDbPath = canonicalRoomDir(ownDb);
-  /** Resolve a read tool's `room`: null when absent or naming this room, which is a local read. */
+  // Tool calls that are still using a database handle (#413). A handoff must
+  // not close a connection under an in-flight call such as `squad_bank`, whose
+  // ledger keeps it across awaits: the stale handle is retired and closed by
+  // the last call to finish, so the call completes in the room it started in.
+  interface Hold {
+    handle: DbHandle | null;
+  }
+  const holders = new Map<DbHandle, number>();
+  const retired = new Map<DbHandle, Squad>();
+  const callHold = new AsyncLocalStorage<Hold>();
+  const leavePresence = (owner: Squad): void => {
+    try {
+      owner.leave({ ownSessionOnly: true });
+    } catch {}
+  };
+  const closeRetired = (old: DbHandle, owner: Squad): void => {
+    // A room symlink can switch back while a tool still holds this connection.
+    // In that case the active connection may have resumed the same session.
+    const resumed = handle?.dev === old.dev && handle.ino === old.ino && squad.sessionId === owner.sessionId;
+    try {
+      if (!resumed && dbHandleHasMovedWithWal(old)) leavePresence(owner);
+    } catch {}
+    closeDbHandle(old);
+  };
+  const acquire = (hold: Hold): void => {
+    hold.handle = handle;
+    if (handle !== null) holders.set(handle, (holders.get(handle) ?? 0) + 1);
+  };
+  const release = (hold: Hold): void => {
+    const held = hold.handle;
+    hold.handle = null;
+    if (held === null) return;
+    const left = (holders.get(held) ?? 1) - 1;
+    if (left > 0) {
+      holders.set(held, left);
+      return;
+    }
+    holders.delete(held);
+    const owner = retired.get(held);
+    if (owner) {
+      retired.delete(held);
+      closeRetired(held, owner);
+    }
+    if (shuttingDown && holders.size === 0) finishShutdown();
+  };
+
+  const reopenIfReplaced = (): void => {
+    if (shuttingDown) throw new Error("squad MCP server is shutting down");
+    if (handle !== null && dbHandleIsCurrent(handle)) return;
+    const stale = handle;
+    // The caller's own hold on the stale handle (a long poll between
+    // iterations) does not count as another user.
+    const self = callHold.getStore();
+    const others = stale === null ? 0 : (holders.get(stale) ?? 0) - (self?.handle === stale ? 1 : 0);
+    let moved = false;
+    if (stale !== null) {
+      try {
+        moved = dbHandleHasMovedWithWal(stale);
+      } catch {}
+      // Files that were replaced in place share their sidecar names with the
+      // replacement, so the old connection must be closed before reopening.
+      // Refuse before changing anything while another call is still using it.
+      if (others > 0 && !moved) {
+        throw new Error(
+          "squad.db was replaced while another tool call is still using the previous database; " +
+            "retry once that call finishes",
+        );
+      }
+    }
+    const previous = squad;
+    handle = null;
+    try {
+      handle = reopenDbHandle(moved ? null : stale, (nextDb) => {
+        squad = previous.withDb(nextDb);
+      });
+    } catch (error) {
+      if (moved) handle = stale;
+      throw error;
+    }
+    if (stale !== null && moved) {
+      try {
+        if (dbHandleHasMovedWithWal(stale)) previous.unregisterHolder();
+      } catch {}
+      if (others > 0) retired.set(stale, previous);
+      else closeRetired(stale, previous);
+    }
+    squad.onMessageInserted = opportunisticRelay(handle.db);
+    try {
+      squad.registerHolder();
+    } catch {}
+  };
+
+  // Resolve the caller after the tool wrapper has selected the active room.
+  const ownRoom = () => squad.roomDir ?? canonicalRoomDir(squadDir());
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
-    room === undefined ? null : resolveContextRoom(room, ownRoom, { flag: "room" });
+    room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.68" });
+  const server = new McpServer({ name: "squad", version: "0.19.69" });
+  const registerToolBase = server.registerTool.bind(server);
+  server.registerTool = ((name, config, cb) =>
+    registerToolBase(name, config, (async (...args: unknown[]) => {
+      reopenIfReplaced();
+      const hold: Hold = { handle: null };
+      acquire(hold);
+      try {
+        return await callHold.run(hold, () => (cb as (...a: unknown[]) => unknown)(...args));
+      } finally {
+        release(hold);
+      }
+    }) as typeof cb)) as McpServer["registerTool"];
 
   const cardCreateSchema = {
     title: z.string().min(1).describe("Short card title"),
@@ -456,9 +568,9 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ persona: requested, model, handoff_limit, expected_room }) => {
-      if (expected_room !== undefined && canonicalRoomDbPath(expected_room) !== ownDbPath) {
+      if (expected_room !== undefined && canonicalRoomDbPath(expected_room) !== handle!.resolvedPath) {
         throw new Error(
-          `squad_join: this connection serves ${JSON.stringify(ownRoom)}. ` +
+          `squad_join: this connection serves ${JSON.stringify(ownRoom())}. ` +
           `Connect to ${JSON.stringify(expected_room)} before joining.`,
         );
       }
@@ -600,7 +712,18 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ wait_seconds, peek }) => {
-      const messages = await squad.checkWait(wait_seconds ?? 0, { peek });
+      const messages = await squad.checkWait(wait_seconds ?? 0, {
+        peek,
+        onPoll: () => {
+          reopenIfReplaced();
+          const hold = callHold.getStore();
+          if (hold && hold.handle !== handle) {
+            release(hold);
+            acquire(hold);
+          }
+          return squad;
+        },
+      });
       return json({ messages, ...squad.checkSummary() });
     },
   );
@@ -1125,7 +1248,7 @@ export async function runMcpServer(): Promise<void> {
               searchRoom(target, query, { kinds: kind, sender, limit, backfill: false }),
             ),
           )
-        : json(searchRoom(db, query, { kinds: kind, sender, limit }));
+        : json(searchRoom(handle!.db, query, { kinds: kind, sender, limit }));
     },
   );
 
@@ -1153,29 +1276,30 @@ export async function runMcpServer(): Promise<void> {
     // Holder bookkeeping must never stop the server from starting.
   }
 
+  function finishShutdown(): void {
+    for (const [old, owner] of retired) closeRetired(old, owner);
+    retired.clear();
+    if (handle !== null) {
+      try {
+        if (dbHandleIsCurrent(handle) || dbHandleHasMovedWithWal(handle)) {
+          leavePresence(squad);
+          squad.unregisterHolder();
+        }
+      } catch {}
+      closeDbHandle(handle);
+      handle = null;
+    }
+    process.exit(0);
+  }
+
   // Graceful, idempotent shutdown (#151). StdioServerTransport only listens
   // to stdin 'data'/'error', so EOF is watched on process.stdin directly.
-  let shuttingDown = false;
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    // A hung step must not block exit.
-    setTimeout(() => process.exit(0), 3000).unref();
-    // Leave only our own session: leave() with none would end every live
-    // session of the persona.
-    try {
-      if (squad.session()) squad.leave();
-    } catch {}
-    try {
-      squad.unregisterHolder();
-    } catch {}
-    try {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    } catch {}
-    try {
-      db.close();
-    } catch {}
-    process.exit(0);
+    if (holders.size === 0) finishShutdown();
+    // Let running calls finish before ending their sessions, with a deadline.
+    setTimeout(finishShutdown, 3000);
   };
   server.server.onclose = shutdown;
   process.stdin.on("end", shutdown);

@@ -635,6 +635,23 @@ export class Squad {
   private _persona: string;
   private automaticIdentity: AgentIdentity | null;
 
+  /** Continue the same MCP session in a replacement room. Calls in flight
+   * keep the original Squad and its database until they finish. */
+  withDb(db: DatabaseSync): Squad {
+    const next = Object.assign(Object.create(Squad.prototype) as Squad, this);
+    if (this.automaticIdentity) {
+      const reserved = reserveAutomaticPersona(db, this.automaticIdentity, {
+        prefer: this._persona,
+      });
+      next._persona = reserved.persona;
+      next.labelOpen =
+        this.labelOpen && reserved.minted && !this.automaticIdentity.model?.trim();
+    }
+    next.db = db;
+    next._roomDir = undefined;
+    return next;
+  }
+
   /**
    * Called after a message row is inserted (#113) -- src/mcp.ts sets this to
    * `opportunisticRelay(db)` so a live server ships room chat as it happens.
@@ -1066,6 +1083,16 @@ export class Squad {
       )
       .run(this.persona, ts, ts);
     if (!this._sessionId) this._sessionId = this.pinnedSessionId ?? randomUUID();
+    // A minted id that already ended in this room (a connection returning to a
+    // room it left during a moved-room handoff) is never resurrected: draw a
+    // fresh session instead of renewing the lease on a departed row.
+    else if (
+      this._sessionId !== this.pinnedSessionId &&
+      this.db
+        .prepare("SELECT 1 FROM sessions WHERE session_id = ? AND left_ts IS NOT NULL")
+        .get(this._sessionId)
+    )
+      this._sessionId = randomUUID();
     const expires = new Date(Date.parse(ts) + staleMinutes() * 60_000).toISOString();
     this.db
       .prepare(
@@ -1172,16 +1199,18 @@ export class Squad {
    * signal, announced in chat so peers see it in their normal check loop. A
    * connection that never opened a session (e.g. a fresh CLI process) leaves
    * every live session this persona holds instead — the way a human closes out
-   * a persona left behind by a dead process. No-op, and silent, when the
-   * persona holds no live session. Claims are deliberately left alone: they go
-   * stale on their own and releasing another's work is an explicit act.
+   * a persona left behind by a dead process. MCP cleanup uses ownSessionOnly
+   * so it can only end this connection's live session. Claims are deliberately
+   * left alone: they go stale on their own and releasing another's work is
+   * an explicit act.
    */
-  leave(): LeaveResult {
+  leave({ ownSessionOnly = false }: { ownSessionOnly?: boolean } = {}): LeaveResult {
     const live = this.liveSessionIds();
-    if (live.length === 0) {
-      return { persona: this.persona, sessions_ended: [], left_ts: null, sessions_remaining: 0 };
+    const own = this._sessionId && live.includes(this._sessionId) ? this._sessionId : null;
+    if (live.length === 0 || (ownSessionOnly && own === null)) {
+      return { persona: this.persona, sessions_ended: [], left_ts: null, sessions_remaining: live.length };
     }
-    const mine = this._sessionId && live.includes(this._sessionId) ? [this._sessionId] : live;
+    const mine = own === null ? live : [own];
     const leavingRoom = live.every((id) => mine.includes(id));
 
     // Announce *before* ending the session: send() touches, which would
@@ -1198,7 +1227,7 @@ export class Squad {
 
     // Re-resolve when leaving wholesale: the announcement's touch() may have
     // opened a session that must go too.
-    const targets = leavingRoom ? this.liveSessionIds() : mine;
+    const targets = leavingRoom && !ownSessionOnly ? this.liveSessionIds() : mine;
     const ts = now();
     const end = this.db.prepare(
       "UPDATE sessions SET left_ts = ?, lease_expires_at = ? WHERE session_id = ?",
@@ -1483,12 +1512,17 @@ export class Squad {
    * Long-poll variant of check: waits up to waitSeconds for something new
    * before returning. Still pull-only — the caller always initiates.
    */
-  async checkWait(waitSeconds: number, opts: { peek?: boolean } = {}): Promise<Message[]> {
+  async checkWait(
+    waitSeconds: number,
+    opts: { peek?: boolean; onPoll?: () => Squad | void } = {},
+  ): Promise<Message[]> {
     const deadline = Date.now() + waitSeconds * 1000;
+    let room: Squad = this;
     for (;;) {
-      const messages = this.check(opts);
+      const messages = room.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
       await new Promise((r) => setTimeout(r, 700));
+      room = opts.onPoll?.() ?? room;
     }
   }
 
