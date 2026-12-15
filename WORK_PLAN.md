@@ -3,12 +3,14 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-13T12:29:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-14T16:16:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **PR #414** (fixes #413): held `loom:blocked`; conflicting (DIRTY) against main. The shared SQLite open path can unlink WAL sidecars. Tracked in #308.
+- **#414**: fix: reopen squad.db in stdio MCP server when replaced on disk *(held: champion merge-risk hold)*
+- **#436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup *(held: champion merge-risk hold)*
+- **#441**: chore(deps-dev): bump @types/node from 26.6.6 to 26.6.11 in the npm-minor-patch group *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -38,21 +40,22 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#426**: [Epic #415] Phase 2: kind "handoff" messages, prune exemption, and squad_join handoff digest (PR #427)
-- **#425**: test flake: installed-parity misses the first live squad tail message on Node 22
-- **#413**: src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk (PR #414, held)
+- **#413**: src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk
+- **#433**: [Epic #416] Phase 3: Add inbound safehouse mailbox sync with remote_event_id dedup
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **PR #427**: feat: add prune-exempt handoff messages and join digest (under review)
+_None._
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **PR #414**: fix: reopen squad.db in stdio MCP server when replaced on disk *(held: `loom:blocked`)*
+- **#414**: fix: reopen squad.db in stdio MCP server when replaced on disk — closes #413 *(held: champion merge-risk hold)*
+- **#436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup — closes #433 *(held: champion merge-risk hold)*
+- **#441**: chore(deps-dev): bump @types/node from 26.6.6 to 26.6.11 in the npm-minor-patch group *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -60,6 +63,7 @@ Issues carrying `loom:curated`.
 
 - **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
 - **#406**: tests/runtime-setup.test.mjs:116 fails on CI (not locally): doctor exits 1 because the antigravity stanza's empty args resolve to an absent release runtime *(curated)* *(held)*
+- **#413**: src/mcp.ts: stdio MCP server holds stale squad.db inode when .squad/squad.db is recreated on disk *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -67,22 +71,21 @@ _None._
 
 ## Epics
 
-- **#415**: Epic: Context Recall, Prune-Exempt Handoffs, Read-Only Room Queries, and Universal Onboarding — Phase 1 issues (#417–#420 across #415/#416) closed; Phase 2 (#426) in review via PR #427
-- **#416**: Epic: Bounded Local Disk, safehouse Encrypted Remote Archive Bridge, and Content-Addressed Artifact Offload — first two local-disk issues (#419, #420) closed
+- **#416**: Epic: Bounded Local Disk, safehouse Encrypted Remote Archive Bridge, and Content-Addressed Artifact Offload
 
 ## Backlog Balance
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| In Progress (`loom:building`) | 2 |
+| Held, no other bucket | 1 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 3 |
 | Architect / Hermit proposals | 0 |
-| Active epics | 2 |
+| Active epics | 1 |
 <!-- guide:plan-body:end -->

@@ -154,6 +154,8 @@ function cli(args, env = {}) {
     "CLAUDE_CODE_ENTRYPOINT",
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
   ])
     if (!(key in env)) delete merged[key];
   return spawnSync(process.execPath, [entry, ...args], {
@@ -984,7 +986,7 @@ test("the MCP tool squad_search reads the same index and leaves the caller's cur
     const { tools } = await reader.listTools();
     const tool = tools.find((t) => t.name === "squad_search");
     assert.ok(tool, "squad_search is registered");
-    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "limit", "query", "sender"]);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ["kind", "limit", "query", "room", "sender"]);
     assert.deepEqual(tool.inputSchema.required, ["query"]);
 
     await call(reader, "squad_join");
