@@ -640,6 +640,9 @@ export function dbPath(): string {
   return join(squadDir(), "squad.db");
 }
 
+// Match SQLite's default file mode when creating squad.db ahead of SQLite.
+const DB_CREATE_MODE = 0o644;
+
 export interface DbHandle {
   db: DatabaseSync;
   descriptor: number;
@@ -702,7 +705,7 @@ export function openDbHandle(): DbHandle {
     const path = prepareRoomPath();
     // Pin the inode before SQLite opens the path, then verify it before
     // migration and again before publishing the handle.
-    const descriptor = openSync(path, "a+");
+    const descriptor = openSync(path, "a+", DB_CREATE_MODE);
     try {
       const file = fstatSync(descriptor, { bigint: true });
       const { db, sidecars, resolvedPath } = openRoomDatabase(path, file);
@@ -1112,7 +1115,7 @@ export function openDb(): DatabaseSync {
     const path = prepareRoomPath();
     let file = databaseFileStat(path);
     if (file === null) {
-      closeSync(openSync(path, "a"));
+      closeSync(openSync(path, "a", DB_CREATE_MODE));
       file = databaseFileStat(path);
     }
     if (file === null) throw new RoomChangedDuringOpen("squad.db disappeared before opening");
@@ -1204,17 +1207,19 @@ function openRoomDatabase(
     const previousSidecars = [recorded?.wal_file, recorded?.shm_file];
     for (const [index, sidecar] of sidecarPaths.entries()) {
       const current = assertCurrent();
-      const existing = sidecarIdentity(databaseFileStat(sidecar));
+      const sidecarFile = databaseFileStat(sidecar);
+      const existing = sidecarIdentity(sidecarFile);
       const sameSidecar = replaced && existing !== null && existing === previousSidecars[index];
       // A newly created zero-byte main file has no database header for WAL
       // mode. Its sidecars are stale even if SQLite restarted the old WAL
       // in place after we recorded its header.
       if (current.size > 0n) {
         if (!sameSidecar) continue;
-        // An unchanged WAL can contain valid commits for a copy of the same
-        // main file. Refuse before touching either sidecar if we cannot tell.
-        if (index === 0 && (!recorded.wal_header || walHeader(sidecar) !== recorded.wal_header ||
-            !hasDifferentDatabaseOrigin(resolvedPath, recorded.db_origin))) {
+        // A truncated WAL has no frames to preserve. A nonempty WAL may
+        // belong to the replacement, so verify ownership before unlinking.
+        if (index === 0 && sidecarFile?.size !== 0n &&
+            (!recorded.wal_header || walHeader(sidecar) !== recorded.wal_header ||
+             !hasDifferentDatabaseOrigin(resolvedPath, recorded.db_origin))) {
           throw new Error(
             `${sidecar} may belong to the restored database; ` +
               "restore the database and its sidecars together as new files before reopening",

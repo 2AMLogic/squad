@@ -532,6 +532,71 @@ for (const [firstOpener, symlinked] of [["MCP", false], ["CLI", false], ["MCP", 
   });
 }
 
+for (const firstOpener of ["CLI", "MCP"]) {
+  test(`${firstOpener} opens a populated replacement after compaction truncates the old WAL`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-compacted-replacement-"));
+    const room = join(base, ".squad");
+    const backup = join(base, "backup");
+    const dbFile = join(room, "squad.db");
+    let session;
+    try {
+      session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+      await callTool(session.client, "squad_send", { body: "old-message" });
+      runCli(backup, ["send", "from-backup"], { SQUAD_PERSONA: "backup" });
+      runCli(room, ["node", "compact"]);
+      assert.equal(statSync(`${dbFile}-wal`).size, 0);
+      renameSync(join(backup, "squad.db"), dbFile);
+
+      const expected = [{ sender: "backup", body: "from-backup" }];
+      for (const writer of [firstOpener, firstOpener === "CLI" ? "MCP" : "CLI"]) {
+        const sender = writer.toLowerCase();
+        const body = `after-${sender}`;
+        if (writer === "CLI") {
+          runCli(room, ["send", body], { SQUAD_PERSONA: sender });
+        } else {
+          await callTool(session.client, "squad_send", { body });
+        }
+        expected.push({ sender, body });
+      }
+
+      await session.client.close();
+      session = undefined;
+      assert.deepEqual(readChatMessages(dbFile), expected);
+    } finally {
+      await session?.client.close().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const mask of [0o000, 0o002, 0o077]) {
+  test(`CLI and MCP respect database creation permissions with umask ${mask.toString(8).padStart(4, "0")}`, {
+    skip: process.platform === "win32",
+  }, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-db-permissions-"));
+    const cliRoom = join(base, "cli");
+    const mcpRoom = join(base, "mcp");
+    const previousMask = process.umask(mask);
+    let session;
+    try {
+      mkdirSync(cliRoom, { mode: 0o755 });
+      mkdirSync(mcpRoom, { mode: 0o755 });
+      runCli(cliRoom, ["send", "created by CLI"], { SQUAD_PERSONA: "cli" });
+      session = await connectMcp(mcpRoom, { SQUAD_PERSONA: "mcp" });
+
+      const expectedMode = 0o644 & ~mask;
+      assert.deepEqual({
+        cli: statSync(join(cliRoom, "squad.db")).mode & 0o777,
+        mcp: statSync(join(mcpRoom, "squad.db")).mode & 0o777,
+      }, { cli: expectedMode, mcp: expectedMode });
+    } finally {
+      process.umask(previousMask);
+      await session?.client.close().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
 test("replacing only squad.db with an exact copy preserves its committed WAL", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-copied-main-"));
   const room = join(base, ".squad");
