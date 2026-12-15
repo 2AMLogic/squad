@@ -532,6 +532,49 @@ for (const [firstOpener, symlinked] of [["MCP", false], ["CLI", false], ["MCP", 
   });
 }
 
+test("replacing only squad.db with an exact copy preserves its committed WAL", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-copied-main-"));
+  const room = join(base, ".squad");
+  const dbFile = join(room, "squad.db");
+  const files = [dbFile, `${dbFile}-wal`, `${dbFile}-shm`];
+  let session;
+  try {
+    runCli(room, ["send", "checkpointed"], { SQUAD_PERSONA: "cli" });
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    await callTool(session.client, "squad_send", { body: "committed-in-wal" });
+    process.kill(session.transport.pid, "SIGKILL");
+    await session.client.close().catch(() => {});
+    session = undefined;
+
+    const copy = join(base, "copy.db");
+    cpSync(dbFile, copy);
+    const first = { sender: "cli", body: "checkpointed" };
+    const second = { sender: "mcp", body: "committed-in-wal" };
+    assert.deepEqual(readChatMessages(copy, true), [first]);
+    renameSync(copy, dbFile);
+    assert.deepEqual(readChatMessages(dbFile, true), [first, second]);
+
+    const before = files.map((path) => fs.readFileSync(path));
+    const result = spawnSync(process.execPath, [entry, "send", "after-restore"], {
+      env: cliEnv(room, { SQUAD_PERSONA: "cli" }), encoding: "utf8",
+    });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stderr, /may belong to the restored database/);
+    assert.deepEqual(files.map((path) => fs.readFileSync(path)), before);
+
+    // Reinstall the known matching files under fresh inodes, as directed.
+    for (const path of files) {
+      cpSync(path, copy);
+      renameSync(copy, path);
+    }
+    runCli(room, ["send", "after-restore"], { SQUAD_PERSONA: "cli" });
+    assert.deepEqual(readChatMessages(dbFile), [first, second, { sender: "cli", body: "after-restore" }]);
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("restoring a database and its WAL into an existing room preserves committed frames", () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-restored-wal-"));
   const room = join(base, ".squad");
@@ -659,7 +702,7 @@ test("opening a populated replacement with an overwritten WAL is refused before 
       encoding: "utf8",
     });
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /squad\.db-wal changed since squad recorded it/);
+    assert.match(result.stderr, /squad\.db-wal may belong to the restored database/);
     assert.deepEqual(files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`)), before);
     assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
   } finally {

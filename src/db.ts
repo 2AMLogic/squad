@@ -446,6 +446,9 @@ CREATE TABLE IF NOT EXISTS relay_source (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   source_id TEXT NOT NULL
 );
+-- Local to this database. Copies inherit the same origin even when their
+-- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
+CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.
@@ -1137,6 +1140,21 @@ function assertRoomFile(path: string, file: BigIntStats): BigIntStats {
   return current;
 }
 
+function hasDifferentDatabaseOrigin(path: string, previous: unknown): boolean {
+  if (typeof previous !== "string") return false;
+  // Read just the replacement main file. Opening it with the live WAL here
+  // could replay old pages, including the very origin we need to compare.
+  const main = openQueryConnection(pathToFileURL(path).href + "?immutable=1");
+  try {
+    if (!main.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'database_origin'").get())
+      return false;
+    const origin = main.prepare("SELECT id FROM database_origin").get()?.id;
+    return typeof origin === "string" && origin !== previous;
+  } finally {
+    main.close();
+  }
+}
+
 function openRoomDatabase(
   path: string,
   file: BigIntStats,
@@ -1168,6 +1186,7 @@ function openRoomDatabase(
         id INTEGER PRIMARY KEY CHECK (id = 1),
         state_inode TEXT NOT NULL,
         db_inode TEXT NOT NULL,
+        db_origin TEXT,
         wal_file TEXT,
         shm_file TEXT,
         wal_header TEXT
@@ -1175,7 +1194,10 @@ function openRoomDatabase(
     `);
     const stateInode = `${stateFile.dev}:${stateFile.ino}`;
     const dbInode = `${file.dev}:${file.ino}`;
-    const recorded = state.prepare("SELECT state_inode, db_inode, wal_file, shm_file, wal_header FROM room_file WHERE id = 1").get();
+    if (!state.prepare("SELECT 1 FROM pragma_table_info('room_file') WHERE name = 'db_origin'").get()) {
+      state.exec("ALTER TABLE room_file ADD COLUMN db_origin TEXT");
+    }
+    const recorded = state.prepare("SELECT * FROM room_file WHERE id = 1").get();
     // A copied state file has no authority over this room's WAL. When
     // replacing a database, discard only sidecars recorded for the old file.
     const replaced = recorded?.state_inode === stateInode && recorded.db_inode !== dbInode;
@@ -1187,20 +1209,19 @@ function openRoomDatabase(
       // A newly created zero-byte main file has no database header for WAL
       // mode. Its sidecars are stale even if SQLite restarted the old WAL
       // in place after we recorded its header.
-      if (
-        current.size > 0n && index === 0 && sameSidecar &&
-        recorded?.wal_header && walHeader(sidecar) !== recorded.wal_header
-      ) {
-        // The WAL may have restarted or been overwritten during a restore.
-        // Preserve it because it could hold the replacement's committed frames.
-        throw new Error(
-          `${sidecar} changed since squad recorded it and may belong to the restored database; ` +
-            "restore the database and its sidecars together as new files before reopening",
-        );
+      if (current.size > 0n) {
+        if (!sameSidecar) continue;
+        // An unchanged WAL can contain valid commits for a copy of the same
+        // main file. Refuse before touching either sidecar if we cannot tell.
+        if (index === 0 && (!recorded.wal_header || walHeader(sidecar) !== recorded.wal_header ||
+            !hasDifferentDatabaseOrigin(resolvedPath, recorded.db_origin))) {
+          throw new Error(
+            `${sidecar} may belong to the restored database; ` +
+              "restore the database and its sidecars together as new files before reopening",
+          );
+        }
       }
-      if (current.size !== 0n && !sameSidecar) {
-        continue;
-      }
+      assertCurrent();
       try {
         unlinkSync(sidecar);
       } catch (error) {
@@ -1215,13 +1236,15 @@ function openRoomDatabase(
     assertCurrent();
     const [wal, shm] = sidecars.map(({ file }) => sidecarIdentity(file));
     const header = sidecars[0].file === null ? null : walHeader(sidecars[0].path);
+    const origin = db.prepare("SELECT id FROM database_origin").get()?.id ?? null;
     if (
       recorded?.state_inode !== stateInode || recorded.db_inode !== dbInode ||
-      recorded.wal_file !== wal || recorded.shm_file !== shm || recorded.wal_header !== header
+      recorded.wal_file !== wal || recorded.shm_file !== shm || recorded.wal_header !== header ||
+      recorded.db_origin !== origin
     ) {
       state.prepare(
-        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, wal_file, shm_file, wal_header) VALUES (1, ?, ?, ?, ?, ?)",
-      ).run(stateInode, dbInode, wal, shm, header);
+        "INSERT OR REPLACE INTO room_file (id, state_inode, db_inode, db_origin, wal_file, shm_file, wal_header) VALUES (1, ?, ?, ?, ?, ?, ?)",
+      ).run(stateInode, dbInode, origin, wal, shm, header);
     }
     state.exec("COMMIT");
     return { db, sidecars, resolvedPath };
