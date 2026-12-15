@@ -1214,7 +1214,21 @@ function openRoomDatabase(
       // mode. Its sidecars are stale even if SQLite restarted the old WAL
       // in place after we recorded its header.
       if (current.size > 0n) {
-        if (!sameSidecar) continue;
+        // A different WAL file at a replaced populated database is not proof
+        // of ownership: a restored copy and a log recreated by an older writer
+        // between opens look alike, and replaying the latter over the
+        // replacement overwrites its pages. Refuse before changing anything;
+        // removing squad.db-state vouches for the sidecars.
+        if (!sameSidecar) {
+          if (replaced && index === 0 && sidecarFile !== null && sidecarFile.size !== 0n) {
+            throw new Error(
+              `${sidecar} may belong to the restored database or to an earlier writer of the replaced one; ` +
+                `if it belongs to the restored database, remove ${statePath} to adopt it, ` +
+                "otherwise remove the stale WAL and shared-memory sidecars before reopening",
+            );
+          }
+          continue;
+        }
         // A truncated WAL has no frames to preserve. A nonempty WAL may
         // belong to the replacement, so verify ownership before unlinking.
         if (index === 0 && sidecarFile?.size !== 0n &&

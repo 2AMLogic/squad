@@ -1,6 +1,7 @@
 import { identityFromEnv, PERSONA_PATTERN } from "./identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import {
   canonicalRoomDbPath,
@@ -95,16 +96,75 @@ export async function runMcpServer(): Promise<void> {
   // never able to block or fail the tool call that inserted the message.
   squad.onMessageInserted = opportunisticRelay(handle.db);
 
+  // Tool calls that are still using a database handle (#413). A handoff must
+  // not close a connection under an in-flight call such as `squad_bank`, whose
+  // ledger keeps it across awaits: the stale handle is retired and closed by
+  // the last call to finish, so the call completes in the room it started in.
+  interface Hold {
+    handle: DbHandle | null;
+  }
+  const holders = new Map<DbHandle, number>();
+  const retired = new Set<DbHandle>();
+  const callHold = new AsyncLocalStorage<Hold>();
+  const acquire = (hold: Hold): void => {
+    hold.handle = handle;
+    if (handle !== null) holders.set(handle, (holders.get(handle) ?? 0) + 1);
+  };
+  const release = (hold: Hold): void => {
+    const held = hold.handle;
+    hold.handle = null;
+    if (held === null) return;
+    const left = (holders.get(held) ?? 1) - 1;
+    if (left > 0) {
+      holders.set(held, left);
+      return;
+    }
+    holders.delete(held);
+    if (retired.delete(held)) closeDbHandle(held);
+  };
+
   const reopenIfReplaced = (): void => {
     if (handle !== null && dbHandleIsCurrent(handle)) return;
     const stale = handle;
-    handle = null;
+    // The caller's own hold on the stale handle (a long poll between
+    // iterations) does not count as another user.
+    const self = callHold.getStore();
+    const others = stale === null ? 0 : (holders.get(stale) ?? 0) - (self?.handle === stale ? 1 : 0);
+    let moved = false;
     if (stale !== null) {
       try {
-        if (dbHandleHasMovedWithWal(stale)) squad.unregisterHolder();
+        moved = dbHandleHasMovedWithWal(stale);
+      } catch {}
+      // Files that were replaced in place share their sidecar names with the
+      // replacement, so the old connection must be closed before reopening.
+      // Refuse before changing anything while another call is still using it.
+      if (others > 0 && !moved) {
+        throw new Error(
+          "squad.db was replaced while another tool call is still using the previous database; " +
+            "retry once that call finishes",
+        );
+      }
+    }
+    handle = null;
+    if (stale !== null && moved) {
+      try {
+        squad.unregisterHolder();
       } catch {}
     }
-    handle = reopenDbHandle(stale, (nextDb) => squad.rebindDb(nextDb));
+    if (stale !== null && others > 0) retired.add(stale);
+    try {
+      handle = reopenDbHandle(others > 0 ? null : stale, (nextDb) => squad.rebindDb(nextDb));
+    } catch (error) {
+      if (stale !== null && others > 0) {
+        retired.delete(stale);
+        handle = stale;
+      }
+      throw error;
+    }
+    if (self?.handle === stale) {
+      release(self);
+      acquire(self);
+    }
     squad.onMessageInserted = opportunisticRelay(handle.db);
     try {
       squad.registerHolder();
@@ -121,7 +181,13 @@ export async function runMcpServer(): Promise<void> {
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
       reopenIfReplaced();
-      return await (cb as (...a: unknown[]) => unknown)(...args);
+      const hold: Hold = { handle: null };
+      acquire(hold);
+      try {
+        return await callHold.run(hold, () => (cb as (...a: unknown[]) => unknown)(...args));
+      } finally {
+        release(hold);
+      }
     }) as typeof cb)) as McpServer["registerTool"];
 
   const cardCreateSchema = {
@@ -1208,6 +1274,8 @@ export async function runMcpServer(): Promise<void> {
       closeDbHandle(handle);
       handle = null;
     }
+    for (const old of retired) closeDbHandle(old);
+    retired.clear();
     process.exit(0);
   };
   server.server.onclose = shutdown;

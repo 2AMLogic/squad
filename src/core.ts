@@ -910,12 +910,24 @@ export class Squad {
       publications,
     };
   }
+  /**
+   * Read-only view of this room's current database. A long async operation
+   * (bank, outline publish) keeps reading the room it started in even if the
+   * MCP server rebinds this Squad to a replacement room meanwhile (#413).
+   * Writes that update this agent's identity stay on `this`.
+   */
+  private pinnedRead(): Squad {
+    const view = Object.create(this) as { db: DatabaseSync };
+    view.db = this.db;
+    return view as unknown as Squad;
+  }
   async outlinePublish(options: OutlinePublishOptions) {
+    const room = this.pinnedRead();
     return publishOutline(
       this.db,
       this.persona,
-      () => this.outlineRender(),
-      () => this.integrationGet(),
+      () => room.outlineRender(),
+      () => room.integrationGet(),
       () => this.touch(),
       options,
     );
@@ -927,7 +939,8 @@ export class Squad {
     return result;
   }
   async bank(id: string, options: BankOptions = {}) {
-    return executeIntegration(new IntegrationLedger(this.db, this.persona), id, () => this.integrationGet(), () => this.touch(), options);
+    const room = this.pinnedRead();
+    return executeIntegration(new IntegrationLedger(this.db, this.persona), id, () => room.integrationGet(), () => this.touch(), options);
   }
   integrationSummary() {
     const counts = { pending: 0, failed: 0, verified: 0 };

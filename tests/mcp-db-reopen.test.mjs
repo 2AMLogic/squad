@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -627,11 +628,13 @@ test("replacing only squad.db with an exact copy preserves its committed WAL", a
     assert.match(result.stderr, /may belong to the restored database/);
     assert.deepEqual(files.map((path) => fs.readFileSync(path)), before);
 
-    // Reinstall the known matching files under fresh inodes, as directed.
+    // Reinstall the known matching files under fresh inodes and vouch for
+    // them by removing the state file, as directed.
     for (const path of files) {
       cpSync(path, copy);
       renameSync(copy, path);
     }
+    unlinkSync(`${dbFile}-state`);
     runCli(room, ["send", "after-restore"], { SQUAD_PERSONA: "cli" });
     assert.deepEqual(readChatMessages(dbFile), [first, second, { sender: "cli", body: "after-restore" }]);
   } finally {
@@ -663,6 +666,16 @@ test("restoring a database and its WAL into an existing room preserves committed
 
     assert.ok(statSync(`${dbFile}-wal`).size > 0);
     assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
+    // A different WAL at a replaced database is not proof it belongs to it.
+    const before = files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`));
+    const refused = spawnSync(process.execPath, [entry, "send", "after-restore"], {
+      env: cliEnv(room, { SQUAD_PERSONA: "cli" }), encoding: "utf8",
+    });
+    assert.equal(refused.status, 1, refused.stderr || refused.stdout);
+    assert.match(refused.stderr, /squad\.db-wal may belong to the restored database/);
+    assert.deepEqual(files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`)), before);
+    // Removing the state file vouches for the restored sidecars.
+    unlinkSync(`${dbFile}-state`);
     runCli(room, ["send", "after-restore"], { SQUAD_PERSONA: "cli" });
     assert.deepEqual(readChatMessages(dbFile), [
       { sender: "backup", body: "committed-in-wal" },
@@ -771,6 +784,129 @@ test("opening a populated replacement with an overwritten WAL is refused before 
     assert.deepEqual(files.map((suffix) => fs.readFileSync(`${dbFile}${suffix}`)), before);
     assert.deepEqual(readChatMessages(dbFile, true), [{ sender: "backup", body: "committed-in-wal" }]);
   } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+for (const firstOpener of ["CLI", "MCP"]) {
+  test(`${firstOpener} refuses a populated replacement beside a WAL recreated by an older writer`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "squad-stale-writer-wal-"));
+    const room = join(base, ".squad");
+    const backup = join(base, "backup");
+    const dbFile = join(room, "squad.db");
+    const files = ["", "-wal", "-shm"].map((suffix) => `${dbFile}${suffix}`);
+    try {
+      runCli(room, ["send", "original"], { SQUAD_PERSONA: "old" });
+      runCli(backup, ["send", "from-backup"], { SQUAD_PERSONA: "backup" });
+      // An older build writes after the last recorded open, then stops abruptly.
+      const writer = spawnSync(process.execPath, ["-e", `
+        const { DatabaseSync } = require("node:sqlite");
+        const db = new DatabaseSync(process.argv[1]);
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
+        db.prepare("UPDATE messages SET body = 'old-wal' WHERE kind = 'chat'").run();
+        process.kill(process.pid, "SIGKILL");
+      `, dbFile]);
+      assert.equal(writer.signal, "SIGKILL");
+      assert.ok(statSync(`${dbFile}-wal`).size > 0);
+      renameSync(join(backup, "squad.db"), dbFile);
+
+      const before = files.map((path) => fs.readFileSync(path));
+      if (firstOpener === "CLI") {
+        const result = spawnSync(process.execPath, [entry, "send", "after"], {
+          env: cliEnv(room, { SQUAD_PERSONA: "cli" }), encoding: "utf8",
+        });
+        assert.equal(result.status, 1, result.stderr || result.stdout);
+        assert.match(result.stderr, /squad\.db-wal may belong to the restored database/);
+      } else {
+        await assert.rejects(connectMcp(room, { SQUAD_PERSONA: "mcp" }));
+      }
+      assert.deepEqual(files.map((path) => fs.readFileSync(path)), before);
+      const main = new DatabaseSync(pathToFileURL(dbFile).href + "?immutable=1");
+      try {
+        assert.deepEqual(main.prepare("SELECT body FROM messages WHERE kind = 'chat'").all().map((r) => r.body), ["from-backup"]);
+      } finally {
+        main.close();
+      }
+
+      // Removing the stale sidecars lets the restored room open untouched.
+      unlinkSync(`${dbFile}-wal`);
+      unlinkSync(`${dbFile}-shm`);
+      runCli(room, ["send", "after"], { SQUAD_PERSONA: "cli" });
+      assert.deepEqual(readChatMessages(dbFile).map((m) => m.body), ["from-backup", "after"]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a second tool call during a moved room handoff lets an in-flight squad_bank finish in its own room", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-inflight-bank-"));
+  const room = join(base, ".squad");
+  const moved = join(base, "moved");
+  const repo = join(base, "repo");
+  const bare = join(base, "integration.git");
+  const started = join(base, "build-started");
+  const release = join(base, "build-release");
+  const git = (...args) => {
+    const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  let session;
+  try {
+    mkdirSync(repo);
+    assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+    assert.equal(spawnSync("git", ["init", "--bare", "-q", bare]).status, 0);
+    git("config", "user.name", "test");
+    git("config", "user.email", "test@example.org");
+    git("remote", "add", "origin", bare);
+    fs.writeFileSync(join(repo, "bank-base"), "baseline");
+    git("add", "bank-base");
+    git("commit", "-qm", "baseline");
+    git("push", "origin", "HEAD:research/integration");
+    fs.writeFileSync(join(repo, "bank-artifact"), "committed artifact");
+    git("add", "bank-artifact");
+    git("commit", "-qm", "artifact");
+    const commit = git("rev-parse", "HEAD");
+
+    session = await connectMcp(room, { SQUAD_PERSONA: "mcp" });
+    await callTool(session.client, "squad_integration_set", {
+      repository: repo,
+      remote: "origin",
+      branch: "research/integration",
+      build_command: `touch '${started}'; while [ ! -e '${release}' ]; do sleep 0.1; done; test -f bank-artifact`,
+      steward: "mcp",
+      expected_revision: 0,
+    });
+    const attempt = await callTool(session.client, "squad_integration_submit", {
+      request_key: "inflight-bank", config_revision: 1, commits: [commit],
+    });
+    const banking = session.client.callTool({ name: "squad_bank", arguments: { id: attempt.id } });
+    await waitFor(() => existsSync(started), 15000);
+
+    // Move the whole room and recreate it while the build is paused.
+    renameSync(room, moved);
+    runCli(room, ["send", "new-room"], { SQUAD_PERSONA: "cli" });
+    await callTool(session.client, "squad_send", { body: "via-mcp" });
+    assert.deepEqual(readChatMessages(join(room, "squad.db")).map((m) => m.body), ["new-room", "via-mcp"]);
+
+    fs.writeFileSync(release, "");
+    const banked = await banking;
+    assert.ok(!banked.isError, JSON.stringify(banked));
+    assert.equal(JSON.parse(banked.content[0].text).status, "verified");
+    const old = new DatabaseSync(join(moved, "squad.db"), { readOnly: true });
+    try {
+      assert.deepEqual(old.prepare("SELECT status FROM integration_attempts").all().map((r) => r.status), ["verified"]);
+    } finally {
+      old.close();
+    }
+    // The room it moved away from is not mentioned in the new room.
+    assert.deepEqual(readChatMessages(join(room, "squad.db")).map((m) => m.body), ["new-room", "via-mcp"]);
+    await session.client.close();
+    session = undefined;
+  } finally {
+    fs.writeFileSync(release, "");
     await session?.client.close().catch(() => {});
     rmSync(base, { recursive: true, force: true });
   }
