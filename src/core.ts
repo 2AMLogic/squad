@@ -1083,6 +1083,16 @@ export class Squad {
       )
       .run(this.persona, ts, ts);
     if (!this._sessionId) this._sessionId = this.pinnedSessionId ?? randomUUID();
+    // A minted id that already ended in this room (a connection returning to a
+    // room it left during a moved-room handoff) is never resurrected: draw a
+    // fresh session instead of renewing the lease on a departed row.
+    else if (
+      this._sessionId !== this.pinnedSessionId &&
+      this.db
+        .prepare("SELECT 1 FROM sessions WHERE session_id = ? AND left_ts IS NOT NULL")
+        .get(this._sessionId)
+    )
+      this._sessionId = randomUUID();
     const expires = new Date(Date.parse(ts) + staleMinutes() * 60_000).toISOString();
     this.db
       .prepare(

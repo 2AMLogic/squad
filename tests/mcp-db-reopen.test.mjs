@@ -1168,3 +1168,43 @@ test("switching a room symlink moves the MCP holder, join guard, and search to t
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("MCP connection returning to a room it left starts a live session", async () => {
+  const base = mkdtempSync(join(tmpdir(), "squad-moved-return-"));
+  const room = join(base, ".squad");
+  const aside = join(base, ".squad-a");
+  const second = join(base, ".squad-b");
+  let session;
+  try {
+    session = await connectMcp(room, { SQUAD_PERSONA: "judge-persona" });
+    const first = await callTool(session.client, "squad_send", { body: "one" });
+    renameSync(room, aside);
+    await callTool(session.client, "squad_send", { body: "two" });
+    renameSync(room, second);
+    renameSync(aside, room);
+    const third = await callTool(session.client, "squad_send", { body: "three" });
+    assert.notEqual(third.session_id, first.session_id, "returning sender needs a new live session");
+
+    const db = new DatabaseSync(join(room, "squad.db"), { readOnly: true });
+    try {
+      const row = (id) => db.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(id);
+      assert.ok(row(first.session_id).left_ts, "original departure is preserved");
+      assert.equal(row(third.session_id).left_ts, null, "returning sender is active");
+    } finally {
+      db.close();
+    }
+
+    await session.client.close();
+    session = undefined;
+    const after = new DatabaseSync(join(room, "squad.db"), { readOnly: true });
+    try {
+      assert.ok(after.prepare("SELECT left_ts FROM sessions WHERE session_id = ?").get(third.session_id).left_ts);
+      assert.equal(after.prepare("SELECT COUNT(*) AS n FROM mcp_holders").get().n, 0);
+    } finally {
+      after.close();
+    }
+  } finally {
+    await session?.client.close().catch(() => {});
+    rmSync(base, { recursive: true, force: true });
+  }
+});
