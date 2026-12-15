@@ -710,7 +710,8 @@ test("switching a room symlink moves the MCP holder, join guard, and search to t
       arguments: { expected_room: roomA },
     });
     assert.equal(wrongRoom.isError, true);
-    assert.ok(wrongRoom.content[0].text.includes(`this connection serves ${JSON.stringify(roomB)}`));
+    const canonicalRoomB = fs.realpathSync(roomB);
+    assert.ok(wrongRoom.content[0].text.includes(`this connection serves ${JSON.stringify(canonicalRoomB)}`));
     await callTool(session.client, "squad_join", { expected_room: roomB });
     const search = await callTool(session.client, "squad_search", { query: '"seed-b"' });
     assert.equal(search.message_matches, 1);
