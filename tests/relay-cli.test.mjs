@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { createServer as createUnixServer } from "node:net";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -831,6 +831,60 @@ test("overlapping MCP joins on one connection report each requested persona", as
   const replies = await Promise.all([first, second]);
   assert.ok(replies.every(reply => !reply.isError), JSON.stringify(replies));
   assert.deepEqual(replies.map(reply => JSON.parse(reply.content[0].text).persona), ["claude-1", "claude-2"]);
+});
+
+for (const tool of ["squad_join", "squad_check"]) {
+  test(`${tool} finishes in the room it synced when another call switches databases`, async (t) => {
+    const daemon = await mockSafehoused(t);
+    const dir = freshRoom(t);
+    const call = await mcpClient(t, dir, safehouseEnv(daemon.socketPath));
+    daemon.state.inbox.push({
+      room_id: "!fleet:example.org", event_id: "$before-move", sender: "@alice:example.org",
+      envelope: { v: 1, from: "alice", type: "chat", body: "mail for the original room" },
+    });
+    let resume;
+    daemon.state.onCheck = (respond) => {
+      resume = respond;
+      delete daemon.state.onCheck;
+    };
+    const pending = call(tool);
+    await waitFor(() => resume, "mailbox peek");
+    renameSync(dir, join(dirname(dir), "original"));
+    const added = await call("squad_goal_add", { body: "goal in the replacement room" });
+    resume();
+    assert.ok(!added.isError, JSON.stringify(added));
+    const reply = await pending;
+    assert.ok(!reply.isError, JSON.stringify(reply));
+    const data = JSON.parse(reply.content[0].text);
+    assert.equal(data.safehouse_warning, undefined);
+    const messages = tool === "squad_join" ? data.recent : data.messages;
+    assert.ok(messages.some(message => message.body === "mail for the original room"));
+    if (tool === "squad_check") assert.equal(data.open_goals, 0);
+  });
+}
+
+test("a long-polling squad_check syncs mail into the replacement room on its next poll", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const dir = freshRoom(t);
+  const call = await mcpClient(t, dir, safehouseEnv(daemon.socketPath));
+  const pending = call("squad_check", { wait_seconds: 5 });
+  await waitFor(() => daemon.requests.some(req => req.op === "check"), "the first mailbox poll");
+  renameSync(dir, join(dirname(dir), "original"));
+  daemon.state.inbox.push({
+    room_id: "!fleet:example.org", event_id: "$after-move", sender: "@alice:example.org",
+    envelope: { v: 1, from: "alice", type: "chat", body: "mail for the replacement" },
+  });
+  const reply = await pending;
+  assert.ok(!reply.isError, JSON.stringify(reply));
+  const data = JSON.parse(reply.content[0].text);
+  assert.equal(data.safehouse_warning, undefined);
+  assert.ok(data.messages.some(message => message.body === "mail for the replacement"));
+  const db = new DatabaseSync(join(dir, "squad.db"), { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) AS n FROM safehouse_events WHERE remote_event_id = ?").get("$after-move").n, 1);
+  } finally {
+    db.close();
+  }
 });
 
 test("live MCP squad_join and squad_check pull inbound safehouse envelopes, suppress echoes, and degrade when daemon is down", async (t) => {

@@ -25,6 +25,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(repoRoot, "dist", "index.js");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "squad-prompt-")));
+const CLOSED_ROOM_FILES = ["squad.db", "squad.db-state"];
 process.env.SQUAD_DIR = join(scratch, "boot");
 
 const { openDb, readRoom, ROOM_TABLES } = await import("../dist/db.js");
@@ -498,13 +499,13 @@ for (const readOnly of [false, true]) {
       chmodSync(file, 0o444);
       chmodSync(room, 0o555);
     }
-    assert.deepEqual(readdirSync(room), ["squad.db"]);
+    assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
     for (const flags of [[], ["--json"], ["--context-only"], ["--context-only", "--json"]]) {
       const result = cli(["prompt", ...flags], { cwd: repo });
       assert.equal(result.status, 0, result.stderr);
       const prompt = flags.includes("--json") ? JSON.parse(result.stdout).prompt : result.stdout;
       assert.match(prompt, /1 open goal, 1 recent handoff/);
-      assert.deepEqual(readdirSync(room), ["squad.db"]);
+      assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
       if (flags.includes("--context-only")) {
         const consult = runFixtureCommand(prompt, localQuery, {
           path: room,
@@ -513,7 +514,7 @@ for (const readOnly of [false, true]) {
         });
         assert.equal(consult.status, 0, consult.stderr);
         assert.equal(JSON.parse(consult.stdout).rows[0].body, "Checkpointed handoff");
-        assert.deepEqual(readdirSync(room), ["squad.db"]);
+        assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
       }
     }
   });
@@ -538,7 +539,7 @@ test("an idle room read retries if a writer checkpoints during the read", () => 
   });
   assert.equal(count, 1);
   assert.equal(calls, 2);
-  assert.deepEqual(readdirSync(room), ["squad.db"]);
+  assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
 });
 
 test("a reader keeps a committed snapshot while the WAL writer continues appending", (t) => {
@@ -635,7 +636,7 @@ test("local and authorized cross-room queries expose the selected room's native 
           // A native metadata query can initialize WAL sidecars. Start every
           // closed-room case with a clean checkpoint, including cross-room reads.
           openDb().close();
-          assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
+          assert.deepEqual(readdirSync(room).sort(), ["routing.json", ...CLOSED_ROOM_FILES]);
         }
         const result = cli(args, options);
         assert.equal(result.status, 0, result.stderr);
@@ -653,7 +654,7 @@ test("local and authorized cross-room queries expose the selected room's native 
   } finally {
     writer.close();
   }
-  assert.deepEqual(readdirSync(room).sort(), ["routing.json", "squad.db"]);
+  assert.deepEqual(readdirSync(room).sort(), ["routing.json", ...CLOSED_ROOM_FILES]);
   checkMetadata(true);
 });
 
@@ -702,12 +703,12 @@ for (const [method, code] of [
       const count = readRoom(room, (reader) => {
         writer.close();
         writerClosed = true;
-        assert.deepEqual(readdirSync(room), ["squad.db"]);
+        assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
         if (readOnly) chmodSync(room, 0o555);
         return countGoals(reader);
       });
       assert.equal(count, 1);
-      assert.deepEqual(readdirSync(room), ["squad.db"]);
+      assert.deepEqual(readdirSync(room).sort(), CLOSED_ROOM_FILES);
       if (mock) {
         const failures = mock.mock.calls.filter((call) => call.error?.code === code);
         assert.equal(failures.length, 2);

@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { envCount, parseAgentArgs, spawnSupervised } from "../dist/agent-args.js";
+import { envCount, parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "../dist/agent-args.js";
+import { openDb } from "../dist/db.js";
+import { getWakeHandle } from "../dist/wake-handles.js";
 import { parseOpencodeAgentArgs } from "../dist/opencode-agent.js";
 import { parseClaudeArgs } from "../dist/claude-reentry-driver.js";
 import { parseCodexReentryArgs } from "../dist/codex-reentry-driver.js";
@@ -287,6 +289,50 @@ test("spawnSupervised: a throwing onSpawnError is swallowed and the run still re
     );
   } finally {
     process.stderr.write = stderr;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("probeHelpFlag: true only when `<bin> --help` exits 0 and lists the flag as a whole word", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-probe-help-flag-"));
+  try {
+    const lists = writeShim(
+      dir,
+      'if [ "$#" -ne 1 ] || [ "$1" != "--help" ]; then exit 2; fi\necho "  -r, --resume [value]"',
+    );
+    assert.equal(await probeHelpFlag(lists, "--resume"), true);
+    assert.equal(await probeHelpFlag(lists, "--conversation"), false);
+    assert.equal(await probeHelpFlag(writeShim(dir, 'echo "  --resumefoo"'), "--resume"), false);
+    assert.equal(await probeHelpFlag(writeShim(dir, 'echo "  --resume [value]"\nexit 1'), "--resume"), false);
+    assert.equal(await probeHelpFlag(join(dir, "missing"), "--resume"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recordWakeHandleBestEffort: records the ref, skips an absent one, never throws on an unreachable room", () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-record-wake-handle-"));
+  const prevDir = process.env.SQUAD_DIR;
+  process.env.SQUAD_DIR = dir;
+  try {
+    recordWakeHandleBestEffort("persona-w", "antigravity", null);
+    let db = openDb();
+    assert.equal(getWakeHandle(db, "persona-w"), null);
+    db.close();
+
+    recordWakeHandleBestEffort("persona-w", "antigravity", "conv-1");
+    db = openDb();
+    const h = getWakeHandle(db, "persona-w");
+    db.close();
+    assert.equal(h?.runtime, "antigravity");
+    assert.equal(h?.session_ref, "conv-1");
+
+    writeFileSync(join(dir, "file"), "not a directory");
+    process.env.SQUAD_DIR = join(dir, "file", "nested");
+    assert.doesNotThrow(() => recordWakeHandleBestEffort("persona-w", "codex", "sess-2"));
+  } finally {
+    if (prevDir === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = prevDir;
     rmSync(dir, { recursive: true, force: true });
   }
 });
