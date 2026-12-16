@@ -814,6 +814,42 @@ test("a live MCP server relays squad_send to safehouse, and a missing daemon doe
 
 // --- Phase 3 (#433): inbound sync across MCP and CLI read paths -------------
 
+for (const tool of ["squad_join", "squad_check"]) {
+  test(`${tool} relays inbound Safehouse mail to OTLP without sending it back to Safehouse`, async (t) => {
+    const daemon = await mockSafehoused(t);
+    const receiver = await mockOtlp(t);
+    const dir = freshRoom(t);
+    const body = `inbound-only mail for ${tool}`;
+    daemon.state.inbox.push({
+      room_id: "!fleet:example.org",
+      event_id: "$inbound-only",
+      sender: "@alice:example.org",
+      envelope: { v: 1, from: "alice", type: "chat", body },
+    });
+    const call = await mcpClient(t, dir, {
+      ...safehouseEnv(daemon.socketPath),
+      SQUAD_RELAY_ENDPOINT: receiver.endpoint,
+    });
+
+    const reply = await call(tool);
+    assert.ok(!reply.isError, JSON.stringify(reply));
+    const data = JSON.parse(reply.content[0].text);
+    const imported = (tool === "squad_join" ? data.recent : data.messages).find((m) => m.body === body);
+    assert.ok(imported, reply.content[0].text);
+
+    // Wait for both relay cursors so the no-echo assertion runs after the Safehouse pass.
+    const db = new DatabaseSync(join(dir, "squad.db"), { readOnly: true });
+    try {
+      const progressed = db.prepare("SELECT COUNT(*) AS n FROM relay_cursors WHERE last_message_id >= ?");
+      await waitFor(() => progressed.get(imported.id).n === 2, "both relay passes", 2_000);
+      assert.deepEqual(receiver.bodies(), [body]);
+      assert.deepEqual(daemon.bodies(), []);
+    } finally {
+      db.close();
+    }
+  });
+}
+
 test("overlapping MCP joins on one connection report each requested persona", async (t) => {
   const daemon = await mockSafehoused(t);
   const call = await mcpClient(t, freshRoom(t), safehouseEnv(daemon.socketPath));
@@ -1068,4 +1104,17 @@ test("CLI squad read, squad wait, and squad join pull inbound safehouse envelope
   const deadWaitJson = await runCli(["wait", "--max", "0", "--json"], deadEnv);
   assert.ok([0, 2, 3].includes(deadWaitJson.status), deadWaitJson.stdout + deadWaitJson.stderr);
   assert.match(JSON.parse(deadWaitJson.stdout).safehouse_warning, /unreachable/);
+});
+
+test("CLI squad wait parks with a fractional millisecond budget when Safehouse is down", async (t) => {
+  const result = await runCli(["wait", "--until-wake", "--park-minutes", ".01001", "--json"], {
+    SQUAD_DIR: freshRoom(t),
+    SQUAD_PERSONA: "claude",
+    ...safehouseEnv(missingSafehouseSocket(t)),
+  });
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  const data = JSON.parse(result.stdout);
+  assert.equal(data.exit, 3);
+  assert.equal(data.next.kind, "park");
+  assert.match(data.safehouse_warning, /unreachable/);
 });

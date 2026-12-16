@@ -1810,7 +1810,8 @@ export async function opportunisticSafehouseSync(
     return syncFailure(emptySync(), null, err);
   }
   if (!config) return emptySync();
-  const timeout = AbortSignal.timeout(Math.min(config.timeoutMs, options.budgetMs ?? config.timeoutMs));
+  const budgetMs = Math.min(config.timeoutMs, options.budgetMs ?? config.timeoutMs);
+  const timeout = AbortSignal.timeout(Math.max(0, Math.floor(budgetMs)));
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   return syncSafehouseInbound(db, config, { ...options, signal });
 }

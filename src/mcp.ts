@@ -578,7 +578,9 @@ export async function runMcpServer(): Promise<void> {
         );
       }
       const room = squad;
-      const sync = await opportunisticSafehouseSync(handle!.db);
+      const sync = await opportunisticSafehouseSync(handle!.db, {
+        onInserted: room.onMessageInserted ?? undefined,
+      });
       const notes: string[] = [];
       if (requested && requested !== room.persona) {
         const outcome = room.requestPersona(requested, pinned ?? null);
@@ -738,7 +740,10 @@ export async function runMcpServer(): Promise<void> {
         },
         beforeCheck: async (remainingMs) => {
           if (waitSec > 0 && remainingMs <= 0) return;
-          const sync = await opportunisticSafehouseSync(handle!.db, { budgetMs: waitSec > 0 ? remainingMs : undefined });
+          const sync = await opportunisticSafehouseSync(handle!.db, {
+            budgetMs: waitSec > 0 ? remainingMs : undefined,
+            onInserted: room.onMessageInserted ?? undefined,
+          });
           safehouseWarning = sync.warning;
         },
       });
