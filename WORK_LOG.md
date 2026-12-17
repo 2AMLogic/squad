@@ -9,6 +9,10 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #447**: Bump Repo Skills 0.26.1 -> 0.29.20
+
 ### 2026-12-15
 
 - **PR #414**: fix: reopen squad.db in stdio MCP server when replaced on disk
