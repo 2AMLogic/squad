@@ -2,6 +2,21 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-17
+
+- **Issue #167** (closed): Remove stale package-lock.json (squad is pnpm); document pnpm install --frozen-lockfile
+
+### 2026-10-16
+
+- **PR #163**: feat(codex-reentry): select native $squad join workflow when no legacy prompt exists
+- **Issue #162** (closed): codex-reentry: use the native Squad join workflow when legacy prompts are absent
+- **PR #159**: Bump Repo Skills 0.24.1 -> 0.24.3
+
+### 2026-10-15
+
+- **PR #156**: Bump Repo Skills 0.19.5 -> 0.24.1
+- **Issue #122** (closed): Inbox hook identity without a pin: record a session_id → persona mapping on squad_join
+
 ### 2026-10-13
 
 - **PR #152**: MCP server: graceful shutdown + show room holders in squad who
