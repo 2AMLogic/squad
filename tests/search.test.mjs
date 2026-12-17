@@ -559,40 +559,84 @@ test("processes that backfill the same room at once never index a row twice", as
   seed.close();
 
   // Several fresh squad processes open the room for the first time together:
-  // they race to create the index objects and then share the backfill.
+  // they race to create the index objects and then share the backfill. Files
+  // arrange both. Timing decided them before: a process still waiting out
+  // that race in SQLite's busy handler could find every row indexed already.
+  // None opens the room until all are up. The backfill is a relay: the
+  // process whose turn it is copies one batch, then passes the baton to the
+  // next process and waits for its own next turn, so each copies a batch
+  // before any copies a second. A wait gives up after 30 s, so a process
+  // that died cannot hang the rest.
+  const workers = 4;
+  const signals = join(scratch, "signals");
   const script = join(scratch, "backfill-once.mjs");
   writeFileSync(
     script,
     [
+      `import { closeSync, existsSync, openSync } from "node:fs";`,
       `import { openDb } from ${JSON.stringify(pathToFileURL(join(repoRoot, "dist", "db.js")).href)};`,
       `import { ensureSearchIndex } from ${JSON.stringify(pathToFileURL(join(repoRoot, "dist", "search.js")).href)};`,
-      // Wait for one shared instant: process start-up alone varies by more
-      // than this whole backfill, which would leave nothing racing.
-      "const wait = Number(process.argv[2]) - Date.now();",
-      "if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));",
+      "const [signals, me, workers] = [process.argv[2], Number(process.argv[3]), Number(process.argv[4])];",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      // A signal is a file: made once, by one process, and never rewritten.
+      "const signal = (name) => closeSync(openSync(`${signals}-${name}`, \"wx\"));",
+      "const waitFor = (name) => {",
+      "  const giveUp = Date.now() + 30000;",
+      "  while (!existsSync(`${signals}-${name}`)) {",
+      "    if (Date.now() > giveUp) throw new Error(`timed out waiting for ${name}`);",
+      "    Atomics.wait(nap, 0, 0, 1);",
+      "  }",
+      "};",
+      "signal(`ready-${me}`);",
+      "for (let i = 0; i < workers; i++) waitFor(`ready-${i}`);",
       "const db = openDb();",
-      "process.stdout.write(JSON.stringify(ensureSearchIndex(db, { batch: 25 })));",
+      "let turn = me;",
+      "const waitForTurn = () => waitFor(`turn-${turn}`);",
+      "const pass = () => signal(`turn-${turn + 1}`);",
+      "if (me > 0) waitForTurn();",
+      "const report = ensureSearchIndex(db, {",
+      "  batch: 25,",
+      "  betweenSteps: () => {",
+      "    pass();",
+      "    turn += workers;",
+      "    waitForTurn();",
+      "  },",
+      "});",
+      // The step that finds the index complete is followed by no other: pass here too.
+      "pass();",
       "db.close();",
+      "process.stdout.write(JSON.stringify(report));",
       "",
     ].join("\n"),
   );
-  const startAt = Date.now() + 1500;
-  const runOne = () =>
+  const children = [];
+  const runOne = (me) =>
     new Promise((resolve) => {
-      const child = spawn(process.execPath, [script, String(startAt)], {
+      const child = spawn(process.execPath, [script, signals, String(me), String(workers)], {
         env: { ...process.env, SQUAD_DIR: dir },
       });
+      children.push(child);
       let out = "";
+      let err = "";
       child.stdout.on("data", (chunk) => (out += chunk));
-      child.on("close", (code) => resolve({ code, out }));
+      child.stderr.on("data", (chunk) => (err += chunk));
+      child.on("close", (code, signal) => {
+        // A process that failed cannot pass the baton: stop the peers waiting for it.
+        if (code !== 0) for (const other of children) other.kill();
+        resolve({ code, signal, out, err });
+      });
     });
-  const runs = await Promise.all(Array.from({ length: 4 }, runOne));
-  for (const [i, run] of runs.entries())
-    assert.equal(run.code, 0, `backfill process ${i} failed: ${run.out}`);
+  const runs = await Promise.all(Array.from({ length: workers }, (_, me) => runOne(me)));
+  assert.ok(
+    runs.every((run) => run.code === 0),
+    runs
+      .map((run, me) => `backfill process ${me} exited with ${run.code ?? run.signal}: ${run.out}${run.err}`)
+      .join("\n"),
+  );
   const reports = runs.map((run) => JSON.parse(run.out));
   assert.ok(reports.every((r) => r.complete), JSON.stringify(reports));
   assert.equal(reports.reduce((sum, r) => sum + r.indexed, 0), 600, "each row was indexed exactly once");
-  // The processes really did share the work, so the race above was exercised.
+  // The processes really did share the work, so the relay above was followed.
   assert.ok(reports.filter((r) => r.indexed > 0).length >= 2, JSON.stringify(reports));
 
   process.env.SQUAD_DIR = dir;
