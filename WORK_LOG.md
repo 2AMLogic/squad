@@ -11,7 +11,9 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ### 2026-12-17
 
+- **PR #450**: test: make concurrent search backfill sharing deterministic
 - **PR #447**: Bump Repo Skills 0.26.1 -> 0.29.20
+- **Issue #448** (closed): test flake: concurrent search backfill can finish on one worker in Node 24 CI
 
 ### 2026-12-15
 
@@ -312,19 +314,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **PR #169**: feat(cli): add squad read --unread and send unread notice
 - **Issue #166** (closed): `squad send` (CLI) hides peer replies; agents miss messages when the MCP server is down
 - **PR #153**: chore(deps): bump @modelcontextprotocol/sdk from 1.30.0 to 1.31.0
-
-### 2026-10-17
-
-- **Issue #167** (closed): Remove stale package-lock.json (squad is pnpm); document pnpm install --frozen-lockfile
-
-### 2026-10-16
-
-- **PR #163**: feat(codex-reentry): select native $squad join workflow when no legacy prompt exists
-- **Issue #162** (closed): codex-reentry: use the native Squad join workflow when legacy prompts are absent
-- **PR #159**: Bump Repo Skills 0.24.1 -> 0.24.3
-
-### 2026-10-15
-
-- **PR #156**: Bump Repo Skills 0.19.5 -> 0.24.1
-- **Issue #122** (closed): Inbox hook identity without a pin: record a session_id → persona mapping on squad_join
 
