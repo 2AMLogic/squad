@@ -16,6 +16,7 @@ import {
   type DbHandle,
 } from "./db.js";
 import { opportunisticRelay, opportunisticSafehouseSync } from "./relay.js";
+import { blobConfigFromEnv, getBlob, putBlob } from "./blobs.js";
 import {
   readExternalRoom,
   resolveContextRoom,
@@ -194,7 +195,7 @@ export async function runMcpServer(): Promise<void> {
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.70" });
+  const server = new McpServer({ name: "squad", version: "0.19.71" });
   const registerToolBase = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
@@ -1292,6 +1293,57 @@ export async function runMcpServer(): Promise<void> {
       squad.clear();
       return json({ cleared: true });
     },
+  );
+
+  // No squad.touch() for either transfer: like a search, they are not a
+  // persona acting in the room. Both are explicit and opt-in per call --
+  // nothing is uploaded as a side effect of another tool.
+  server.registerTool(
+    "squad_blob_put",
+    {
+      description:
+        "Upload one image to this room's configured encrypted Safehouse room and return its " +
+        "content-addressed reference (sha256, size, content_type, filename, room_id, event_id). " +
+        "Explicit opt-in only: call it when the user asked for this image to be stored in the room. " +
+        "Accepts a PNG, JPEG, WebP or GIF recognized by its bytes, never by its extension, from 1 " +
+        "byte to 10 MiB. The same content is uploaded once per room: a repeated put returns the " +
+        "stored reference with deduplicated true. Cite the returned sha256 in evidence (for example " +
+        "as the provenance of squad_card_evidence_add) or in a handoff, and fetch it later with " +
+        "squad_blob_get. Posts no message and never stores image bytes in squad.db. Fails, recording " +
+        "nothing, when the room has no Safehouse target, the daemon is unreachable or refuses the " +
+        "persona or the upload, the room is not confirmed encrypted, or the acknowledgement does not " +
+        "name the resolved room.",
+      inputSchema: z
+        .object({
+          path: z.string().trim().min(1).describe("Path of the image file on this machine to upload"),
+        })
+        .strict(),
+    },
+    async ({ path }) => json(await putBlob(handle!.db, blobConfigFromEnv(), path)),
+  );
+
+  server.registerTool(
+    "squad_blob_get",
+    {
+      description:
+        "Fetch a stored image back from this room's configured encrypted Safehouse room into a " +
+        "private temporary file and return its reference with the file's path. sha256 is the digest " +
+        "squad_blob_put returned. The file appears only after the fetched bytes matched the stored " +
+        "event id, media type, byte length and SHA-256; a stored or fetched file name is never used " +
+        "as a path, and a failed fetch stages nothing. Fails when the room has no Safehouse target, " +
+        "the hash is not referenced in the configured room, the daemon is unreachable, or the stored " +
+        "image no longer matches its reference.",
+      inputSchema: z
+        .object({
+          sha256: z
+            .string()
+            .trim()
+            .regex(/^[0-9a-fA-F]{64}$/)
+            .describe("The SHA-256 digest squad_blob_put returned"),
+        })
+        .strict(),
+    },
+    async ({ sha256 }) => json(await getBlob(handle!.db, blobConfigFromEnv(), sha256)),
   );
 
   const transport = new StdioServerTransport();

@@ -55,6 +55,7 @@ const DOCUMENTED = [
   "wake-handle",
   "path",
   "prompt",
+  "blob",
 ];
 
 const HARNESS_MARKERS = [
@@ -330,6 +331,8 @@ const SUB_ACTIONS = [
   ["review", "resolve"],
   ["review", "cancel"],
   ["node", "create"],
+  ["blob", "put"],
+  ["blob", "get"],
 ];
 
 for (const [cmd, sub] of SUB_ACTIONS) {

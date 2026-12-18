@@ -26,6 +26,12 @@ import { pathToFileURL } from "node:url";
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
  *
+ * 12 -> 13 (#454): backups carry `blob_refs`, the content-addressed
+ * references to images put in the room's Safehouse room. A v12 importer would
+ * lose them and `squad blob get` could no longer find those images. The
+ * earlier tables keep their shape, so this build still reads v11 and v12
+ * backups and rooms, as empty reference state.
+ *
  * 11 -> 12 (#433): backups carry Safehouse event IDs for replay suppression
  * and redaction. A v11 importer would silently lose them. The room tables
  * have the same shape, so this build can still read v11 backups and rooms.
@@ -34,8 +40,8 @@ import { pathToFileURL } from "node:url";
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
  * export; a v10 export is refused by import like any other version mismatch.
  */
-export const SCHEMA_VERSION = 12;
-export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, SCHEMA_VERSION];
+export const SCHEMA_VERSION = 13;
+export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, SCHEMA_VERSION];
 
 /**
  * Parses an env var as a non-negative minute count, falling back to
@@ -95,7 +101,13 @@ export const ROOM_TABLES = [
   "science_card_evidence",
   "message_routes",
   "route_deliveries",
+  "blob_refs",
 ] as const;
+
+/** ROOM_TABLES as the v11 and v12 export versions had it: before `blob_refs` joined in v13 (#454). */
+export const ROOM_TABLES_BEFORE_BLOB_REFS: readonly string[] = ROOM_TABLES.filter(
+  (table) => table !== "blob_refs",
+);
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS steward_reminders (
@@ -478,6 +490,23 @@ CREATE TRIGGER IF NOT EXISTS safehouse_events_reused_id AFTER INSERT ON messages
 BEGIN
   UPDATE safehouse_events SET message_id = NULL WHERE message_id = NEW.id;
 END;
+-- References to images put in the room's Safehouse room (#454), one per
+-- content hash per destination: what squad blob get reads to fetch the bytes.
+-- Only the digest, the length, the media type, the name sent and the durable
+-- Matrix locator are stored; the bytes live in the encrypted room and are
+-- never inlined here. (room_id, sha256) is the primary key, so a repeated or
+-- racing put keeps the first committed reference. Room state, so it travels
+-- with an export and is emptied by clear.
+CREATE TABLE IF NOT EXISTS blob_refs (
+  sha256 TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
+  filename TEXT NOT NULL,
+  created_ts TEXT NOT NULL,
+  PRIMARY KEY (room_id, sha256)
+);
 -- Local to this database. Copies inherit the same origin even when their
 -- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
 CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;

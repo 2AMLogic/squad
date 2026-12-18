@@ -29,7 +29,14 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { canonicalRoomDir, openExistingRoom, READABLE_SCHEMA_VERSIONS, ROOM_TABLES } from "./db.js";
+import {
+  canonicalRoomDir,
+  openExistingRoom,
+  READABLE_SCHEMA_VERSIONS,
+  ROOM_TABLES,
+  ROOM_TABLES_BEFORE_BLOB_REFS,
+  SCHEMA_VERSION,
+} from "./db.js";
 import * as board from "./board.js";
 import {
   backlog,
@@ -2169,6 +2176,8 @@ export class Squad {
    *    import is not a merge; run `squad clear` first
    *
    * On success, every row in every ROOM_TABLES table is copied with its id.
+   * Image references (blob_refs) travel with the room like any other table;
+   * a v11 or v12 export predates them and imports with no references.
    * Safehouse provenance in the export is restored and known Matrix
    * redactions are reapplied. SQLite's AUTOINCREMENT bookkeeping picks up from the
    * imported max id per table, so a post-import `squad send` etc. can never
@@ -2208,7 +2217,13 @@ export class Squad {
           }[]
         ).map((r) => r.name),
       );
-      const requiredTables = srcVersion === 11 ? ROOM_TABLES : [...ROOM_TABLES, "safehouse_events"];
+      // blob_refs joined ROOM_TABLES in v13 (#454). An older export predates
+      // it, so it is required only of this build's own version and imported
+      // as empty reference state otherwise.
+      const requiredTables = [
+        ...(srcVersion === SCHEMA_VERSION ? ROOM_TABLES : ROOM_TABLES_BEFORE_BLOB_REFS),
+        ...(srcVersion >= 12 ? ["safehouse_events"] : []),
+      ];
       const missing = requiredTables.filter((t) => !srcTables.has(t));
       if (missing.length > 0) {
         throw new Error(`squad import: ${srcPath} is not a squad export (missing table(s): ${missing.join(", ")})`);
@@ -2231,6 +2246,11 @@ export class Squad {
         // room.
         this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of ROOM_TABLES) {
+          // Only blob_refs can be absent, and only from a v11 or v12 export.
+          if (!srcTables.has(t)) {
+            counts[t] = 0;
+            continue;
+          }
           this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }

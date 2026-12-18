@@ -19,6 +19,7 @@ import {
   relayConfigsFromEnv,
   relayOnce,
   relayStatus,
+  SAFEHOUSE_MAX_REPLY_LINE_CHARS,
   safehouseConfigFromEnv,
   safehouseMessageId,
   syncSafehouseInbound,
@@ -848,6 +849,33 @@ test("a reply the relay cannot line up with its request fails the pass instead o
 
   daemon.state.idOffset = 0;
   assert.equal((await relayOnce(db, config)).shipped, 1, "each pass starts from a fresh connection");
+});
+
+test("a reply line is read whole up to a bound set above base64 media, and refused past it", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const resolved = daemon.state.members;
+  // fetch_media returns a 10 MiB image as about 14 MiB of base64 (#454): a
+  // line of that size must reach the caller intact.
+  const mediaLine = 14 * 1024 * 1024;
+  assert.ok(SAFEHOUSE_MAX_REPLY_LINE_CHARS > mediaLine);
+  daemon.state.members = { ...resolved, pad: "x".repeat(mediaLine) };
+  seed(db, [{ body: "one" }]);
+  assert.equal((await relayOnce(db, config)).shipped, 1);
+  assert.equal(daemon.sends().length, 1);
+
+  // Beyond the bound the connection fails instead of buffering without limit.
+  daemon.state.members = { ...resolved, pad: "x".repeat(SAFEHOUSE_MAX_REPLY_LINE_CHARS + 1) };
+  seed(db, [{ body: "two" }]);
+  const failed = await relayOnce(db, config);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, new RegExp(`reply line longer than ${SAFEHOUSE_MAX_REPLY_LINE_CHARS} characters`));
+  assert.equal(daemon.sends().length, 1, "nothing more was sent on the connection that failed");
+  assert.equal(cursorRow(db, config.target).last_message_id, 1, "the cursor waits before the unsent message");
+
+  daemon.state.members = resolved;
+  assert.equal((await relayOnce(db, config)).shipped, 1);
 });
 
 test("async push lines interleaved on the connection are skipped, not mistaken for replies", async (t) => {
@@ -1795,8 +1823,8 @@ test("restoring a room export preserves inbound provenance for relay and later d
   await squad.exportRoom(legacyPath);
   const legacySnapshot = new DatabaseSync(legacyPath);
   try {
-    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, 12,
-      "the v11 importer must reject a backup carrying Matrix provenance");
+    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, 13,
+      "a v11 importer must reject a backup carrying Matrix provenance");
     legacySnapshot.exec("PRAGMA user_version = 11");
     legacySnapshot.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");
   } finally {

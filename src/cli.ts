@@ -73,6 +73,7 @@ import {
   type RelayTargetConfig,
   type RelayTargetStatus,
 } from "./relay.js";
+import { blobConfigFromEnv, getBlob, putBlob, requireBlobTarget } from "./blobs.js";
 
 const REVIEW_OPEN_USAGE =
   "usage: squad review open --to <persona> [--priority low|normal|high|urgent] " +
@@ -147,6 +148,11 @@ const CARD_EDIT_USAGE =
  */
 const SUB_USAGE: Record<string, string> = {
   "goals add": "usage: squad goals add <text...>",
+  "blob put":
+    "usage: squad blob put <path>  (upload a PNG, JPEG, WebP or GIF of at most 10 MiB to this room's " +
+    "safehouse room; prints the SHA-256 to reference it by)",
+  "blob get":
+    "usage: squad blob get <sha256>  (fetch a stored image into a private temporary directory; prints its path)",
   "card create":
     "usage: squad card create [--title <text>] [--claim-kind empirical|formal] <question...>",
   "card evidence": "usage: squad card evidence <id> <type> <provenance> [body...]",
@@ -444,6 +450,7 @@ function singlePathArg(args: string[], usage: string): string {
 
 const COMMAND_USAGE: Record<string, string> = {
   bank: "usage: squad bank <attempt-id> [--build-timeout-ms N]",
+  blob: "usage: squad blob put <path> | squad blob get <sha256>",
   card: "usage: squad card [create|list|show|transition|evidence|edit] ...",
   claim: "usage: squad claim <path> (exactly one path argument; quote paths containing spaces)",
   claims: "usage: squad claims (show advisory file claims -- who is working on what)",
@@ -699,6 +706,14 @@ Human CLI usage:
                                default) until Ctrl-C / SIGTERM
   squad relay status          Configured target(s), cursor lag, and last error
                                (or "not configured")
+  squad blob put <path>       Upload a PNG, JPEG, WebP or GIF of at most
+                               10 MiB to this room's configured safehouse
+                               room and print its reference: the SHA-256 to
+                               cite in evidence or a handoff, with size,
+                               type, name and the Matrix room and event ids.
+                               A hash that room already holds is not sent again
+  squad blob get <sha256>     Fetch a stored image back from that room into a
+                               private temporary directory and print the path
   squad waker [--once]        Opt-in: wake personas with no live session that
                                have directed @mentions/review requests, by
                                running their wake handle (see wake-handle);
@@ -802,6 +817,8 @@ Environment:
   SQUAD_RELAY_SAFEHOUSE_ROOM  Matrix room to relay to (id, name or alias)
   SQUAD_RELAY_SAFEHOUSE_PERSONA  Persona announced to safehoused (default
                   'squad'); the daemon's personas allowlist must name it
+                  The same socket, room and persona are the destination of
+                  'squad blob put' and 'squad blob get'
 `;
 
 /** The thread annotation a routed message (#144) carries in CLI output. */
@@ -1826,6 +1843,23 @@ export async function runCli(argv: string[]): Promise<void> {
     // Handled before the shared `Squad` below: relaying is delivery plumbing,
     // not a persona acting in the room, so it must not open a presence lease.
     await runRelay(parseRelayArgs(rest));
+    return;
+  }
+
+  if (cmd === "blob") {
+    // Also delivery plumbing: no presence lease. The target is resolved before
+    // the room is opened, so a room with no safehouse config is left as is.
+    const [action, ...args] = rest;
+    if (action !== "put" && action !== "get") throw new Error(COMMAND_USAGE.blob);
+    const arg = singlePathArg(args, SUB_USAGE[`blob ${action}`]);
+    const config = requireBlobTarget(blobConfigFromEnv(), action);
+    const db = openDb();
+    try {
+      const result = action === "put" ? await putBlob(db, config, arg) : await getBlob(db, config, arg);
+      console.log(JSON.stringify(result, null, 2));
+    } finally {
+      db.close();
+    }
     return;
   }
 

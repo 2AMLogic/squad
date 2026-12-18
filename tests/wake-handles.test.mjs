@@ -107,7 +107,7 @@ test("migration is idempotent on an existing db and the table is outside ROOM_TA
     assert.equal(wh.getWakeHandle(again, "a").session_ref, "s");
     again.close();
     assert.ok(!ROOM_TABLES.includes("wake_handles"));
-    assert.equal(SCHEMA_VERSION, 12);
+    assert.equal(SCHEMA_VERSION, 13);
   } finally {
     delete process.env.SQUAD_DIR;
     rmSync(dir, { recursive: true, force: true });
