@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.70
+
+- Inbound [safehouse](https://github.com/rjwalters/safehouse) mailbox sync with `remote_event_id`
+  deduplication (#433): when `SQUAD_RELAY_SAFEHOUSE_SOCKET` and `SQUAD_RELAY_SAFEHOUSE_ROOM` (or
+  `.squad/safehouse.json`) are configured, `squad_join`, `squad_check`, `squad read`, `squad wait`,
+  and CLI `squad join` opportunistically connect to `safehoused`, resolve the configured room, and
+  pull pending envelopes through its `check` RPC before reading local messages.
+- Matrix event IDs (`remote_event_id`) for both acknowledged outbound sends and inserted inbound
+  envelopes are persisted in the indexed host-transport-scoped `safehouse_events` table outside
+  `ROOM_TABLES`. Schema v12 backups preserve these IDs across restore. Existing v11 rooms and
+  backups remain readable. The relay uses `remote_event_id` and the database's `squad.message_id`
+  source identity to suppress duplicates and echoes. It skips inbound messages when sending to
+  the same safehouse room.
+- Inbound messages use qualified `<from>@<host-or-matrix>` sender attribution (matching cross-room
+  routing) so self-suppression never hides remote replies. When `safehoused` is stopped,
+  unreachable, rejecting, timed out, or misconfigured, room reads succeed and degrade cleanly with
+  a non-fatal status warning (`safehouse_warning` in MCP/JSON, `warning:` in `squad wait` /
+  `squad join`, stderr in `squad read`).
+
 ## 0.19.68
 
 - New `squad prompt [--context-only] [--json]` (#439) prints a single harness-agnostic copy-paste room prompt usable

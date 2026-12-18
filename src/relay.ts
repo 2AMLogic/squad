@@ -1,10 +1,13 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
+import type { MessageKind } from "./core.js";
 import { squadDir } from "./db.js";
+import { formatHandoff } from "./handoff.js";
+import { queueDeferred, withSafehouseInbox, type DeferredEnvelope } from "./safehouse-inbox.js";
 
 /**
  * Relay engine (#112, phase 1 of #109): ship room chat to a remote
@@ -39,6 +42,16 @@ import { squadDir } from "./db.js";
  * each message, so its cursor moves per acknowledged message: a daemon that
  * is missing, refuses a send, or never answers leaves exactly the
  * unacknowledged tail for the next pass, still held back from `squad prune`.
+ *
+ * The same socket carries the inbound half (#433): before `squad_join`,
+ * `squad_check`, `squad read` and `squad wait` read local messages,
+ * `opportunisticSafehouseSync()` pulls the persona's pending envelopes through
+ * the daemon's `check` RPC and inserts the ones addressed to the configured
+ * room, each under a qualified sender (`<from>@<host>`). Every Matrix event
+ * id that crosses the target is recorded in `safehouse_events`, which is what
+ * keeps the two directions from looping: an envelope pulled twice, or one
+ * echoing a message this room relayed, is inserted at most once, and a
+ * message that arrived from the room is never relayed back into it.
  *
  * Credential hygiene: `SQUAD_RELAY_HEADERS` is read from the environment on
  * every call and held only in the in-memory config. Nothing here writes it to
@@ -329,8 +342,11 @@ function readSafehouseFile(dir: string): SafehouseFileConfig {
 
 /** The cursor key of a safehouse target: the daemon's socket and the room. */
 export function safehouseTarget(socket: string, room: string): string {
-  return `safehouse:${socket} room=${room}`;
+  return `${SAFEHOUSE_TARGET_PREFIX}${socket} room=${room}`;
 }
+
+/** Every safehouse cursor key starts with this; `relayStatus()` lags by transport. */
+const SAFEHOUSE_TARGET_PREFIX = "safehouse:";
 
 /**
  * Build the safehouse target's config, or null when the room has none. The
@@ -514,6 +530,63 @@ function relaySourceId(db: DatabaseSync, label: string): string {
   db.prepare("INSERT INTO relay_source VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING")
     .run(`${encodeURIComponent(label)}@${randomUUID()}`);
   return select.get()!.source_id as string;
+}
+
+/** This database's relay source identity, or null while it has never relayed. Writes nothing. */
+function readRelaySourceId(db: DatabaseSync): string | null {
+  const row = db.prepare("SELECT source_id FROM relay_source WHERE singleton=1").get() as
+    | { source_id: string }
+    | undefined;
+  return row?.source_id ?? null;
+}
+
+/**
+ * Record the Matrix event a relayed message became (#433). Every send reply
+ * adds `(room_id, remote_event_id)` without overwriting an earlier attempt's
+ * event id, so retries keep both ids suppressed if either echoes back. Never
+ * throws: a record that cannot be written costs the echo check, not the send.
+ */
+function recordOutboundEvent(
+  db: DatabaseSync,
+  messageId: number,
+  roomId: string,
+  eventId: unknown,
+  target: string,
+  nowIso: string,
+): void {
+  if (typeof eventId !== "string" || !eventId.trim()) return;
+  try {
+    db.prepare(
+      "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
+        "VALUES (?, ?, ?, 'outbound', ?, ?)",
+    ).run(roomId, eventId.trim(), messageId, target, nowIso);
+  } catch {
+    // e.g. a closed db: the pass's own failure reporting takes over.
+  }
+}
+
+/** True when `messageId` arrived inbound from this safehouse destination. */
+function isInboundSafehouseRow(
+  db: DatabaseSync,
+  messageId: number,
+  target: string,
+  roomSpec: string,
+  resolvedRoomId?: string,
+): boolean {
+  const row = resolvedRoomId
+    ? db
+        .prepare(
+          "SELECT 1 FROM safehouse_events WHERE message_id = ? AND direction = 'inbound' " +
+            "AND (target = ? OR room_id = ? OR room_id = ?) LIMIT 1",
+        )
+        .get(messageId, target, roomSpec, resolvedRoomId)
+    : db
+        .prepare(
+          "SELECT 1 FROM safehouse_events WHERE message_id = ? AND direction = 'inbound' " +
+            "AND (target = ? OR room_id = ?) LIMIT 1",
+        )
+        .get(messageId, target, roomSpec);
+  return row !== undefined;
 }
 
 const MESSAGE_ID_TAG_RE = /^\[squad\.message_id=(.*)\/(\d+)\]$/;
@@ -902,10 +975,13 @@ class SafehouseConnection {
   }
 
   /**
-   * Open one authenticated connection and verify its destination before
-   * returning it to the sender. Close the socket on any setup failure.
+   * Open one authenticated connection (`connect` + `hello`). Closes the socket
+   * on any setup failure. Shared by both outbound `send` and inbound `check`.
    */
-  static async open(config: SafehouseRelayConfig, signal?: AbortSignal) {
+  static async connect(
+    config: SafehouseRelayConfig,
+    signal?: AbortSignal,
+  ): Promise<SafehouseConnection> {
     let socket: Socket;
     try {
       socket = await connectUnixSocket(config.socket, config.timeoutMs, signal);
@@ -932,24 +1008,79 @@ class SafehouseConnection {
         `relay: safehoused rejected persona "${config.persona}": ${hello.error ?? "no reason given"}`,
       );
     }
+    return connection;
+  }
+
+  /**
+   * Resolve a configured room spec (id, name, or alias) to its immutable
+   * Matrix room id via the daemon's `members` op.
+   */
+  async resolveRoom(room: string, id: number): Promise<string> {
+    // list_rooms omits aliases. Let the daemon resolve the spec exactly as
+    // send does, then check and address the resulting immutable Matrix id.
+    const resolved = await this.request({ id, op: "members", room });
+    const roomId = resolved.room_id;
+    if (resolved.ok !== true || typeof roomId !== "string" || !/^!\S+$/.test(roomId))
+      throw new Error(`could not resolve room ${room}: ${resolved.error ?? "missing Matrix room id"}`);
+    return roomId;
+  }
+
+  /**
+   * Confirm that `roomId` has encryption enabled in `list_rooms`. Preserved on
+   * every outbound connection before any room body leaves this machine.
+   */
+  async confirmEncrypted(roomId: string, id: number): Promise<void> {
+    const listing = await this.request({ id, op: "list_rooms" });
+    if (listing.ok !== true || !Array.isArray(listing.rooms))
+      throw new Error(`could not check encryption for ${roomId}: ${listing.error ?? "missing room list"}`);
+    const matches = listing.rooms.filter((room) => room?.room_id === roomId);
+    if (matches.length !== 1 || matches[0].encrypted !== true)
+      throw new Error(`encryption is unconfirmed for ${roomId}`);
+  }
+
+  /**
+   * Open one authenticated connection and verify its outbound destination
+   * (room resolution + encryption confirmation) before returning it to the
+   * sender. Close the socket on any setup failure.
+   */
+  static async open(config: SafehouseRelayConfig, signal?: AbortSignal) {
+    const connection = await SafehouseConnection.connect(config, signal);
     try {
-      // list_rooms omits aliases. Let the daemon resolve the spec exactly as
-      // send does, then check and address the resulting immutable Matrix id.
-      const resolved = await connection.request({ id: 1, op: "members", room: config.room });
-      const roomId = resolved.room_id;
-      if (resolved.ok !== true || typeof roomId !== "string" || !/^!\S+$/.test(roomId))
-        throw new Error(`could not resolve room ${config.room}: ${resolved.error ?? "missing Matrix room id"}`);
-      const listing = await connection.request({ id: 2, op: "list_rooms" });
-      if (listing.ok !== true || !Array.isArray(listing.rooms))
-        throw new Error(`could not check encryption for ${roomId}: ${listing.error ?? "missing room list"}`);
-      const matches = listing.rooms.filter((room) => room?.room_id === roomId);
-      if (matches.length !== 1 || matches[0].encrypted !== true)
-        throw new Error(`encryption is unconfirmed for ${roomId}`);
+      const roomId = await connection.resolveRoom(config.room, 1);
+      await connection.confirmEncrypted(roomId, 2);
       return { connection, roomId };
     } catch (err) {
       connection.close();
       throw err;
     }
+  }
+
+  /**
+   * Open one authenticated connection and resolve the configured room id for
+   * scoping inbound `check` envelopes. Close the socket on any setup failure.
+   */
+  static async openForInbound(config: SafehouseRelayConfig, signal?: AbortSignal) {
+    const connection = await SafehouseConnection.connect(config, signal);
+    try {
+      const roomId = await connection.resolveRoom(config.room, 1);
+      return { connection, roomId };
+    } catch (err) {
+      connection.close();
+      throw err;
+    }
+  }
+
+  /** Peek without advancing, or consume at most a previously saved page. */
+  async check(id: number, mode: { peek: true } | { limit: number }) {
+    const reply = await this.request({ id, op: "check", ...mode });
+    if (reply.ok !== true) throw new Error(`refused check: ${reply.error ?? "no reason given"}`);
+    if (!Array.isArray(reply.messages) || reply.advanced !== ("limit" in mode)) {
+      throw new Error("invalid check reply: expected messages and the requested cursor mode");
+    }
+    return {
+      entries: reply.messages as unknown[],
+      remaining: reply.more_available === true ? Math.max(1, Number(reply.remaining) || 0) : 0,
+    };
   }
 
   /** Write one request line and resolve with the reply that echoes its `id`. */
@@ -1101,6 +1232,11 @@ function sendFailure(
  * filtered out by `kinds`), so a failure of any kind leaves that message and
  * everything after it to the next pass. Nothing is retried inside the pass:
  * a daemon that is down would only make it wait longer.
+ *
+ * A message that arrived *from* the target (`safehouse_events.direction` is
+ * `inbound`, #433) is never sent back into the room it came from; like a row
+ * filtered out by `kinds`, it still advances the cursor, so it neither blocks
+ * the outbox nor counts as lag.
  */
 async function safehousePass(
   db: DatabaseSync,
@@ -1128,11 +1264,19 @@ async function safehousePass(
       result.batches += 1;
       for (const row of rows) {
         if (signal?.aborted) break;
-        if (!config.kinds || config.kinds.includes(row.kind)) {
+        const eligibleKind = !config.kinds || config.kinds.includes(row.kind);
+        let shouldSend =
+          eligibleKind && !isInboundSafehouseRow(db, row.id, config.target, config.room, session?.roomId);
+        if (shouldSend) {
           if (!session) {
             const sourceId = relaySourceId(db, config.squadRoom);
             session = { sourceId, ...(await SafehouseConnection.open(config, signal)) };
           }
+          if (isInboundSafehouseRow(db, row.id, config.target, config.room, session.roomId)) {
+            shouldSend = false;
+          }
+        }
+        if (shouldSend && session) {
           let reply: SafehouseReply;
           try {
             reply = await session.connection.request(toSendRequest(row, session, nextId++));
@@ -1148,6 +1292,12 @@ async function safehousePass(
               `relay: ${config.target} rejected message #${row.id}: ${reply.error ?? "no reason given"}`;
             return result;
           }
+          const nowIso = new Date().toISOString();
+          const replyRoomId =
+            typeof reply.room_id === "string" && /^!\S+$/.test(reply.room_id.trim())
+              ? reply.room_id.trim()
+              : session.roomId;
+          recordOutboundEvent(db, row.id, replyRoomId, reply.event_id, config.target, nowIso);
           result.shipped += 1;
         }
         const renewed = advanceCursorRenewing(
@@ -1206,7 +1356,9 @@ export interface RelayTargetStatus {
  * Read-only status for `target`: where its cursor is, how far behind the
  * room it is, and why the last pass failed (if it did). Never writes, so a
  * target that has never shipped reports cursor 0 without creating a row.
- * `kinds` narrows the lag count to what a pass would actually send.
+ * `kinds` narrows the lag count to what a pass would actually send, and a
+ * safehouse target's lag leaves out the messages it pulled from its own room,
+ * which a pass skips.
  */
 export function relayStatus(
   db: DatabaseSync,
@@ -1228,14 +1380,21 @@ export function relayStatus(
       }
     | undefined;
   const cursor = row ? Number(row.last_message_id) : 0;
+  const isSafehouse = target.startsWith(SAFEHOUSE_TARGET_PREFIX);
+  const roomIdx = isSafehouse ? target.lastIndexOf(" room=") : -1;
+  const roomSpec = roomIdx >= 0 ? target.slice(roomIdx + " room=".length) : "";
+  const fromRoom = isSafehouse
+    ? " AND NOT EXISTS (SELECT 1 FROM safehouse_events e WHERE e.message_id = messages.id AND e.direction = 'inbound' AND (e.target = ? OR e.room_id = ?))"
+    : "";
+  const lagArgs: Array<string | number> = isSafehouse ? [cursor, target, roomSpec] : [cursor];
   const lagRow = (
     kinds && kinds.length
       ? db
           .prepare(
-            `SELECT COUNT(*) AS n FROM messages WHERE id>? AND kind IN (${kinds.map(() => "?").join(",")})`,
+            `SELECT COUNT(*) AS n FROM messages WHERE id>?${fromRoom} AND kind IN (${kinds.map(() => "?").join(",")})`,
           )
-          .get(cursor, ...kinds)
-      : db.prepare("SELECT COUNT(*) AS n FROM messages WHERE id>?").get(cursor)
+          .get(...lagArgs, ...kinds)
+      : db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE id>?${fromRoom}`).get(...lagArgs)
   ) as { n: number };
   return {
     target,
@@ -1255,6 +1414,406 @@ export function relayKnownTargets(db: DatabaseSync): string[] {
       target: string;
     }[]
   ).map((r) => r.target);
+}
+
+/** Overall budget for an opportunistic inbound pull, including setup and pagination. */
+const SAFEHOUSE_SYNC_TIMEOUT_MS = 3_000;
+/** Pulls per sync. The daemon caps one `check` reply and says whether more remain. */
+const SAFEHOUSE_SYNC_MAX_PAGES = 100;
+/** The envelope version this build inserts; any other is left alone. */
+const SAFEHOUSE_ENVELOPE_VERSION = 1;
+const SAFEHOUSE_SYNC_WARNING = "safehouse inbound sync skipped";
+const MATRIX_USER_ID_RE = /^@([^:\s@]+):(\S+)$/;
+const QUALIFIED_SENDER_RE = /^[^@\s]+@[^@\s]+$/;
+
+/** What one inbound pull did. Never throws; a pull that cannot reach the daemon is `failed` with a `warning`. */
+export interface SafehouseSyncOutcome {
+  /** `disabled`: the room has no safehouse target, so there is nothing to pull. */
+  status: "disabled" | "ok" | "failed";
+  target: string | null;
+  /** The Matrix room id the envelopes were scoped to, once the daemon resolved it. */
+  roomId: string | null;
+  /** Entries the daemon handed over, in scope or not. */
+  pulled: number;
+  inserted: number;
+  /** Pulled again, an echo of this room's own send, or already stored under its event id. */
+  deduped: number;
+  /** Another room's mail, an applied redaction notice, or not a usable envelope of the supported version. */
+  ignored: number;
+  /** Entries the daemon still holds because the pull stopped early. */
+  remaining: number;
+  error?: string;
+  /** Non-fatal warning when the pull stops early, including when the shared inbox fills up. */
+  warning?: string;
+}
+
+/** One envelope of a `check` reply, ready to insert or record as a suppressed outbound echo. */
+type ParsedInboundEntry =
+  | {
+      kind: "message";
+      eventId: string;
+      sender: string;
+      messageKind: MessageKind;
+      body: string;
+    }
+  | {
+      kind: "echo";
+      eventId: string;
+      localMessageId: number;
+    }
+  | {
+      /** A Matrix redaction: removes the inbound copy of `redacts` in this room. */
+      kind: "redact";
+      eventId: string;
+      redacts: string;
+    };
+
+/** Why a `check` entry is skipped without touching `safehouse_events`. */
+type IgnoredReason = "unsupported";
+type DeferredEntry = { kind: "defer"; roomId: string; eventId: string; redacts?: string };
+
+export interface SafehouseSyncOptions {
+  signal?: AbortSignal;
+  /** Receives the ids of the messages a pull inserted, after they are committed. */
+  onInserted?: (messageIds: number[]) => void;
+}
+
+const emptySync = (): SafehouseSyncOutcome => ({
+  status: "disabled",
+  target: null,
+  roomId: null,
+  pulled: 0,
+  inserted: 0,
+  deduped: 0,
+  ignored: 0,
+  remaining: 0,
+});
+
+function syncFailure(outcome: SafehouseSyncOutcome, target: string | null, err: unknown): SafehouseSyncOutcome {
+  outcome.status = "failed";
+  outcome.target = target;
+  const detail = err instanceof Error ? err.message : String(err);
+  outcome.error = detail.startsWith("relay: ") ? detail : `relay: ${target ?? "safehouse"}: inbound check failed: ${detail}`;
+  outcome.warning = `${SAFEHOUSE_SYNC_WARNING}: ${outcome.error.replace(/^relay: /, "")}`;
+  return outcome;
+}
+
+const tighten = (value: string): string => value.trim().replace(/\s+/g, "-");
+
+/**
+ * Qualified sender attribution for an inbound safehouse envelope (#433):
+ * `<from>@<host-or-matrix>`, matching `src/routing.ts`'s `<persona>@<label>`
+ * convention so a remote sender can never collide with a local persona
+ * (`PERSONA_PATTERN` forbids `@`) and `check()`'s self-suppression never hides
+ * remote replies.
+ */
+export function qualifySafehouseSender(from: unknown, sender: unknown): string {
+  const rawFrom = typeof from === "string" ? tighten(from) : "";
+  const rawSender = typeof sender === "string" ? tighten(sender) : "";
+
+  if (QUALIFIED_SENDER_RE.test(rawFrom)) return rawFrom;
+
+  const fromMxid = MATRIX_USER_ID_RE.exec(rawFrom);
+  if (fromMxid) {
+    if (!rawSender || rawSender === rawFrom) return `${fromMxid[1]}@${fromMxid[2]}`;
+    const host = rawSender.replace(/^@+|@+$/g, "");
+    return `${fromMxid[1]}@${host || fromMxid[2]}`;
+  }
+
+  if (!rawFrom) {
+    const senderMxid = MATRIX_USER_ID_RE.exec(rawSender);
+    if (senderMxid) return `${senderMxid[1]}@${senderMxid[2]}`;
+    const bare = rawSender.replace(/^@+|@+$/g, "");
+    if (!bare) return "unknown@matrix";
+    return QUALIFIED_SENDER_RE.test(bare) ? bare : `${bare}@matrix`;
+  }
+
+  const actor = rawFrom.replace(/^@+|@+$/g, "") || "unknown";
+  const qualifier = rawSender.replace(/^@+|@+$/g, "");
+  return `${actor}@${qualifier || "matrix"}`;
+}
+
+/** The squad `kind` an envelope `type` is stored as: the relay's mapping (`envelopeType`) read backwards. */
+function inboundKind(type: string): MessageKind {
+  return type === "handoff" ? "handoff" : type === "digest" ? "system" : "chat";
+}
+
+/**
+ * Read one `check` entry. The daemon files every room's mail into the
+ * persona's mailbox, so an entry of another room is deferred here; a
+ * redaction notice removes the stored copy of the event it redacts (a
+ * redaction of another room is deferred like any other mail). A body that ends in this
+ * room's own idempotency tag is an echo of a send the relay made, kept out
+ * whether or not its send reply was ever recorded (a reply can be lost while
+ * the event still reached the room); another room's tag is stripped from the
+ * body as transport metadata.
+ */
+function readInboundEntry(
+  raw: unknown,
+  roomId: string,
+  sourceId: string | null,
+): ParsedInboundEntry | DeferredEntry | IgnoredReason {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "unsupported";
+  const entry = raw as Record<string, unknown>;
+  const entryRoom = typeof entry.room_id === "string" ? entry.room_id.trim() : "";
+  if (!/^!\S+$/.test(entryRoom)) return "unsupported";
+  const eventId = typeof entry.event_id === "string" ? entry.event_id.trim() : "";
+  if (!eventId || eventId.length > 255 || hasControlCharacter(eventId)) return "unsupported";
+  if (entry.redaction != null) {
+    const redaction = entry.redaction;
+    const redacts =
+      redaction && typeof redaction === "object" && !Array.isArray(redaction)
+        ? (redaction as Record<string, unknown>).redacts
+        : null;
+    const target = typeof redacts === "string" ? redacts.trim() : "";
+    if (!target || target.length > 255 || hasControlCharacter(target)) return "unsupported";
+    if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId, redacts: target };
+    return { kind: "redact", eventId, redacts: target };
+  }
+  const envelope =
+    entry.envelope && typeof entry.envelope === "object" && !Array.isArray(entry.envelope)
+      ? (entry.envelope as Record<string, unknown>)
+      : null;
+  if (!envelope) return "unsupported";
+  if (envelope.v !== undefined && envelope.v !== SAFEHOUSE_ENVELOPE_VERSION) return "unsupported";
+  const body = typeof envelope.body === "string" ? envelope.body : null;
+  if (body === null || !body.trim()) return "unsupported";
+  if (entryRoom !== roomId) return { kind: "defer", roomId: entryRoom, eventId };
+
+  const tag = safehouseMessageId(body);
+  if (sourceId !== null && tag !== null && tag.room === sourceId) {
+    return { kind: "echo", eventId, localMessageId: tag.id };
+  }
+
+  const type = typeof envelope.type === "string" && envelope.type.trim() ? envelope.type.trim() : "chat";
+  const sender = qualifySafehouseSender(envelope.from, entry.sender);
+  let text = tag ? body.slice(0, body.lastIndexOf("\n")).replace(/\n+$/, "") : body;
+  if (!text.trim()) return "unsupported";
+  // The CLI text form of a system row omits `<sender>`, so a remote digest names its author in the body.
+  if (type === "digest") text = `${sender}: ${text}`;
+  return {
+    kind: "message",
+    eventId,
+    sender,
+    messageKind: inboundKind(type),
+    body: type === "handoff" ? formatHandoff(text) : text,
+  };
+}
+
+/**
+ * Store a page's envelopes, each with its `remote_event_id`, in one write
+ * transaction. The event-id check runs under `BEGIN IMMEDIATE`, so two
+ * processes pulling the same mailbox cannot both insert an envelope.
+ */
+function ingestInboundPage(
+  db: DatabaseSync,
+  seen: StatementSync,
+  insertMessage: StatementSync,
+  insertEvent: StatementSync,
+  markRedacted: StatementSync,
+  redactEvent: StatementSync,
+  batch: ParsedInboundEntry[],
+  roomId: string,
+  target: string,
+): { insertedIds: number[]; deduped: number } {
+  const insertedIds: number[] = [];
+  let deduped = 0;
+  if (!batch.length) return { insertedIds, deduped };
+  // A synchronous five-second SQLite lock wait would defeat the caller's
+  // socket deadline. A busy room can retry this same durable page later.
+  const busyMs = Number(db.prepare("PRAGMA busy_timeout").get()!.timeout);
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${busyMs}`);
+  }
+  try {
+    const ts = new Date().toISOString();
+    // Apply controls first so a page containing both a body and its redaction
+    // never inserts that body. Unknown targets still need a replay marker.
+    for (const item of batch) {
+      if (item.kind === "redact") {
+        markRedacted.run(roomId, item.redacts, target, ts);
+        redactEvent.run(roomId, item.redacts);
+      }
+    }
+    for (const item of batch) {
+      if (item.kind === "redact") continue;
+      if (seen.get(roomId, item.eventId)) {
+        deduped += 1;
+        continue;
+      }
+      if (item.kind === "echo") {
+        insertEvent.run(roomId, item.eventId, item.localMessageId, "outbound", target, ts);
+        deduped += 1;
+        continue;
+      }
+      const id = Number(insertMessage.run(item.sender, item.messageKind, item.body, ts).lastInsertRowid);
+      insertEvent.run(roomId, item.eventId, id, "inbound", target, ts);
+      insertedIds.push(id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return { insertedIds, deduped };
+}
+
+/**
+ * Pull the persona's pending envelopes from safehoused and insert the ones
+ * for the configured room (#433), oldest first. Reuses `SafehouseConnection`
+ * (`hello` + room resolution via `members`, then `check` pagination). Each
+ * page is committed before the next is requested, and `safehouse_events`
+ * deduplicates by `(room_id, remote_event_id)` so retries and outbound echoes
+ * insert at most once. Never throws.
+ */
+export async function syncSafehouseInbound(
+  db: DatabaseSync,
+  config: SafehouseRelayConfig,
+  options: SafehouseSyncOptions = {},
+): Promise<SafehouseSyncOutcome> {
+  const result: SafehouseSyncOutcome = { ...emptySync(), status: "ok", target: config.target };
+  let session: { connection: SafehouseConnection; roomId: string };
+  try {
+    session = await SafehouseConnection.openForInbound(config, options.signal);
+  } catch (err) {
+    return syncFailure(result, config.target, err);
+  }
+  result.roomId = session.roomId;
+  try {
+    const seen = db.prepare("SELECT 1 FROM safehouse_events WHERE room_id = ? AND remote_event_id = ?");
+    const insertMessage = db.prepare(
+      "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, NULL)",
+    );
+    const insertEvent = db.prepare(
+      "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const markRedacted = db.prepare(
+      `INSERT INTO safehouse_events (room_id, remote_event_id, direction, target, recorded_at, redacted)
+       VALUES (?, ?, 'inbound', ?, ?, 1)
+       ON CONFLICT (room_id, remote_event_id) DO UPDATE SET redacted = 1
+       WHERE safehouse_events.direction = 'inbound'`,
+    );
+    const redactEvent = db.prepare(
+      "DELETE FROM messages WHERE id IN (SELECT message_id FROM safehouse_events " +
+        "WHERE room_id = ? AND remote_event_id = ? AND direction = 'inbound' AND message_id IS NOT NULL)",
+    );
+    await withSafehouseInbox(config.socket, config.persona, config.timeoutMs, options.signal, async (inbox) => {
+      const receive = (entries: unknown[]) => {
+        // The first outbound send may have created the source while this page was in flight.
+        const sourceId = readRelaySourceId(db);
+        const batch: ParsedInboundEntry[] = [];
+        const deferred: DeferredEnvelope[] = [];
+        for (const [index, raw] of entries.entries()) {
+          const parsed = readInboundEntry(raw, session.roomId, sourceId);
+          if (typeof parsed === "string") {
+            result.ignored++;
+          } else if (parsed.kind === "defer") {
+            deferred.push({ ...parsed, raw, index });
+            result.ignored++;
+          } else {
+            if (parsed.kind === "redact") result.ignored++;
+            batch.push(parsed);
+          }
+        }
+        const blocked = queueDeferred(inbox, deferred);
+        const { insertedIds, deduped } = ingestInboundPage(
+          db, seen, insertMessage, insertEvent, markRedacted, redactEvent, batch, session.roomId, config.target,
+        );
+        result.inserted += insertedIds.length;
+        result.deduped += deduped;
+        if (insertedIds.length) {
+          try {
+            options.onInserted?.(insertedIds);
+          } catch {
+            // The observer runs after the room commit.
+          }
+        }
+        return blocked;
+      };
+
+      // A different room may already have advanced the daemon over our mail.
+      // Remove a queued row only after the room transaction has committed.
+      const queued = inbox.prepare("SELECT rowid, entry FROM pending WHERE room_id = ? ORDER BY rowid LIMIT 100");
+      const delivered = inbox.prepare("DELETE FROM pending WHERE room_id = ? AND rowid <= ?");
+      let nextId = 2; // hello and members take 0..1
+      for (let page = 0; page < SAFEHOUSE_SYNC_MAX_PAGES; page++) {
+        options.signal?.throwIfAborted();
+        const rows = queued.all(session.roomId);
+        if (rows.length) {
+          receive(rows.map(row => JSON.parse(String(row.entry))));
+          delivered.run(session.roomId, rows[rows.length - 1]!.rowid!);
+          // Allow the wait deadline to fire even for a wholly local backlog.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          continue;
+        }
+        const peek = await session.connection.check(nextId++, { peek: true });
+        result.pulled += peek.entries.length;
+        result.remaining = peek.remaining + peek.entries.length;
+        if (!peek.entries.length) break;
+        const blocked = receive(peek.entries);
+        // Every local entry on the page is durable, even beyond an overflowing foreign entry.
+        // Stop the shared cursor immediately before the first entry we could not save.
+        const saved = blocked ? peek.entries.slice(0, blocked.index) : peek.entries;
+        if (saved.length) {
+          const ack = await session.connection.check(nextId++, { limit: saved.length });
+          if (JSON.stringify(ack.entries) !== JSON.stringify(saved)) {
+            // An independent consumer moved the cursor. Recover the actual reply where possible.
+            const unsaved = receive(ack.entries);
+            const detail = unsaved ? `. The full shared inbox could not save mail for ${unsaved.roomId}` : "";
+            throw new Error(`safehouse mailbox changed between peek and acknowledgement${detail}`);
+          }
+          result.remaining = ack.remaining;
+        }
+        if (blocked) {
+          throw new Error(
+            `shared inbox is full. Mail for ${blocked.roomId} remains on the daemon. Poll that room to advance the mailbox`,
+          );
+        }
+        if (!result.remaining) break;
+      }
+    });
+  } catch (err) {
+    syncFailure(result, config.target, err);
+  } finally {
+    session.connection.close();
+  }
+  return result;
+}
+
+/**
+ * The read-path hook (#433): opportunistically pull pending envelopes from the
+ * room's configured safehouse target before reading local messages. A room
+ * with no safehouse config returns `status: "disabled"` immediately with no
+ * I/O. When the daemon is stopped, unreachable, or misconfigured, returns
+ * `status: "failed"` with a non-fatal `warning` and never throws.
+ */
+export async function opportunisticSafehouseSync(
+  db: DatabaseSync,
+  options: SafehouseSyncOptions & {
+    env?: NodeJS.ProcessEnv;
+    overrides?: Partial<SafehouseRelayConfig>;
+    /** Remaining time for the whole pull, including handshake and pagination. */
+    budgetMs?: number;
+  } = {},
+): Promise<SafehouseSyncOutcome> {
+  let config: SafehouseRelayConfig | null;
+  try {
+    config = safehouseConfigFromEnv(options.env ?? process.env, {
+      timeoutMs: SAFEHOUSE_SYNC_TIMEOUT_MS,
+      ...options.overrides,
+    });
+  } catch (err) {
+    return syncFailure(emptySync(), null, err);
+  }
+  if (!config) return emptySync();
+  const budgetMs = Math.min(config.timeoutMs, options.budgetMs ?? config.timeoutMs);
+  const timeout = AbortSignal.timeout(Math.max(0, Math.floor(budgetMs)));
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return syncSafehouseInbound(db, config, { ...options, signal });
 }
 
 /**

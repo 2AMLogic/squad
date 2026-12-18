@@ -26,16 +26,16 @@ import { pathToFileURL } from "node:url";
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
  *
- * A SCHEMA table deliberately kept *out* of ROOM_TABLES (relay_cursors, #112)
- * is invisible to clear()/exportRoom()/importRoom() and therefore does not
- * move this number: bumping it for such a table would reject every previously
- * produced export for no compatibility gain.
+ * 11 -> 12 (#433): backups carry Safehouse event IDs for replay suppression
+ * and redaction. A v11 importer would silently lose them. The room tables
+ * have the same shape, so this build can still read v11 backups and rooms.
  *
  * 10 -> 11 (#144): the cross-room routing tables message_routes and
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
  * export; a v10 export is refused by import like any other version mismatch.
  */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
+export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, SCHEMA_VERSION];
 
 /**
  * Parses an env var as a non-negative minute count, falling back to
@@ -446,6 +446,38 @@ CREATE TABLE IF NOT EXISTS relay_source (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   source_id TEXT NOT NULL
 );
+-- Matrix event ids of the messages that crossed a Safehouse target (#433):
+-- 'outbound' for a message this room relayed (the event id the daemon's send
+-- reply named, or an echo recognized by this room's relay_source tag) and
+-- 'inbound' for one pulled from the daemon's check RPC. (room_id,
+-- remote_event_id) is the primary key and remote_event_id is indexed, which
+-- is the dedup record: an envelope is inserted at most once and an outbound
+-- echo is never re-inserted. Outside ROOM_TABLES: rows outlive clear and
+-- prune so a redelivered event never resurrects deleted history. A backup
+-- can also establish the Safehouse provenance of imported messages.
+CREATE TABLE IF NOT EXISTS safehouse_events (
+  room_id TEXT NOT NULL,
+  remote_event_id TEXT NOT NULL,
+  message_id INTEGER,
+  direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+  target TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
+  PRIMARY KEY (room_id, remote_event_id)
+);
+CREATE INDEX IF NOT EXISTS safehouse_events_remote_event_id ON safehouse_events (remote_event_id);
+CREATE INDEX IF NOT EXISTS safehouse_events_message_id ON safehouse_events (message_id);
+-- Imports can reuse a deleted message's integer id. Keep the Matrix replay
+-- record, but end its association with the local row at deletion.
+CREATE TRIGGER IF NOT EXISTS safehouse_events_detach_message AFTER DELETE ON messages
+BEGIN
+  UPDATE safehouse_events SET message_id = NULL WHERE message_id = OLD.id;
+END;
+-- Also detach an orphan left by an older build when import reuses its id.
+CREATE TRIGGER IF NOT EXISTS safehouse_events_reused_id AFTER INSERT ON messages
+BEGIN
+  UPDATE safehouse_events SET message_id = NULL WHERE message_id = NEW.id;
+END;
 -- Local to this database. Copies inherit the same origin even when their
 -- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
 CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;
@@ -1054,6 +1086,21 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
 }
 
+function ensureSafehouseRedactionColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(safehouse_events)");
+  if (columns.all().some(c => c.name === "redacted")) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!columns.all().some(c => c.name === "redacted")) {
+      db.exec("ALTER TABLE safehouse_events ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1))");
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 /**
  * `wake_handles.runtime` gained 'opencode' (#233) and 'antigravity' (#398).
  * SQLite cannot ALTER a CHECK and CREATE TABLE IF NOT EXISTS leaves an
@@ -1301,6 +1348,7 @@ function migrateDb(db: DatabaseSync): void {
   ensureMessagesOccurrencesColumn(db);
   ensureMessagesSessionIdColumn(db);
   ensureRelayErrorColumns(db);
+  ensureSafehouseRedactionColumn(db);
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
   db.exec(SEARCH_SCHEMA);
@@ -1399,8 +1447,8 @@ export function openDbReadOnly(): DatabaseSync {
   const db = new DatabaseSync(dbPath(), { readOnly: true });
   try {
     const version = db.prepare("PRAGMA user_version").get() as { user_version: number };
-    if (version.user_version !== SCHEMA_VERSION)
-      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${SCHEMA_VERSION}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
+    if (!READABLE_SCHEMA_VERSIONS.includes(version.user_version))
+      throw new Error(`Room schema ${version.user_version} cannot be inspected by this build (expected ${READABLE_SCHEMA_VERSIONS.join(" or ")}). Use a compatible Squad build or upgrade the room explicitly before retrying.`);
     db.exec("PRAGMA busy_timeout = 5000");
     return db;
   } catch (error) {

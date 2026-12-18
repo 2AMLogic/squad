@@ -1211,35 +1211,37 @@ LIMIT 1 BY attributes_number['squad.message_id']
 LIMIT 500
 ```
 
-### Relaying room messages to a safehouse room (opt-in)
+### Bridging a room with a safehouse daemon (opt-in)
 
-The second kind of relay target is the sibling [safehouse](https://github.com/rjwalters/safehouse) daemon. When a room names a local `safehoused` socket, the relay ships each message to that daemon over its Unix socket as one `envelope-v1` `send` request, and the daemon posts it into the end-to-end-encrypted Matrix room it owns. Squad still holds no key and speaks no Matrix: the daemon is the only thing with credentials, and reaching it is gated by its socket's file permissions. Like the OTLP relay this is **off unless configured** and **one-way** — pulling remote replies back into the room, offloading attachments and reading pruned history are later steps.
+The second kind of relay target is the sibling [safehouse](https://github.com/rjwalters/safehouse) daemon. When a room names a local `safehoused` socket, Squad both **ships outbound messages** over that Unix socket as `envelope-v1` `send` requests (so the daemon posts them into the end-to-end-encrypted Matrix room it owns) and **pulls inbound envelopes** back through the daemon's `check` RPC before `squad_join`, `squad_check`, `squad read`, and `squad wait` read local messages. Squad still holds no key and speaks no Matrix: the daemon is the only thing with credentials, and reaching it is gated by its socket's file permissions. Like the OTLP relay this is **off unless configured** — offloading large attachments and reading pruned remote history are later steps.
 
-> **Enabling it sends message bodies off this machine.** They leave encrypted, but they leave: only configure it for rooms whose history you are comfortable storing on the homeserver safehouse is set up with, and use `SQUAD_RELAY_KINDS` to narrow what goes.
+> **Enabling it sends message bodies off this machine.** They leave encrypted, but they leave: only configure it for rooms whose history you are comfortable storing on the homeserver safehouse is set up with, and use `SQUAD_RELAY_KINDS` to narrow what goes outbound.
 
-Configure the target through the environment, or through `<room>/safehouse.json` (the room's `.squad` directory, next to `squad.db`). Each key resolves from the environment first, then from the file:
+Configure the bridge through the environment, or through `<room>/safehouse.json` (the room's `.squad` directory, next to `squad.db`). Each key resolves from the environment first, then from the file:
 
 | Key | Environment variable | Meaning |
 |---|---|---|
 | `socket` | `SQUAD_RELAY_SAFEHOUSE_SOCKET` | Path of the daemon's Unix socket, e.g. `/run/user/1000/safehoused.sock`. Must be absolute. |
-| `room` | `SQUAD_RELAY_SAFEHOUSE_ROOM` | The Matrix room to relay into: an id, a name or an alias, whichever way safehoused resolves it. |
+| `room` | `SQUAD_RELAY_SAFEHOUSE_ROOM` | The Matrix room to bridge with: an id, a name or an alias, whichever way safehoused resolves it. |
 | `persona` | `SQUAD_RELAY_SAFEHOUSE_PERSONA` | The persona squad says `hello` as (default `squad`). safehoused accepts only the personas in its `personas` allowlist, which it reads once at boot. |
 
 ```json
 { "socket": "/run/user/1000/safehoused.sock", "room": "#fleet:example.org", "persona": "squad" }
 ```
 
-Configure both a socket and a room to enable the target. A partial or malformed configuration makes `squad relay` exit non-zero. A live MCP server reports the configuration error once on stderr. `SQUAD_RELAY_KINDS` selects which messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, and the last delivery error.
+Configure both a socket and a room to enable the bridge. A partial or malformed configuration makes `squad relay` exit non-zero; a live MCP server reports outbound configuration errors once on stderr, and read paths degrade with a non-fatal warning. `SQUAD_RELAY_KINDS` selects which outbound messages to archive. The installer keeps this configuration out of `.mcp.json`. The room database stores the source identity, the destination cursor keyed by `safehouse:<socket> room=<room>`, the last delivery error, and seen Matrix event IDs (`remote_event_id`) in `safehouse_events`.
 
-What reaches the room, per message:
+Room backups use schema v12. Import restores Matrix event IDs for received messages and acknowledged sends, so a replay after restore is suppressed and a known deletion still applies. Squad 0.19.70 also reads v11 rooms and backups. Older Squad versions reject v12 backups.
+
+What crosses the room, per message:
 
 | squad message | envelope `type` |
 |---|---|
-| `chat` | `chat` |
+| `chat` | `chat` (inbound `task`, `ack`, `completion`, and unknown types also land as `chat`) |
 | `handoff` | `handoff` |
-| `system` — goal and review transitions, claims, Science Card and node events, and the rest | `digest`: narration nobody is expected to answer |
+| `system` — goal and review transitions, claims, Science Card and node events, and the rest | `digest`: narration nobody is expected to answer (inbound `digest` lands as `system` prefixed with its qualified sender) |
 
-Every message is addressed to everyone (`to: "*"`): a low-priority broadcast that wakes no agent. safehoused stamps `from` with the hello persona for all of them, so the body leads with the squad sender, and ends with the message's idempotency key as a paragraph of its own:
+Every outbound message is addressed to everyone (`to: "*"`): a low-priority broadcast that wakes no agent. safehoused stamps `from` with the hello persona for all of them, so the body leads with the squad sender, and ends with the message's idempotency key as a paragraph of its own:
 
 ```
 claude: landed the fix, running the suite
@@ -1247,21 +1249,27 @@ claude: landed the fix, running the suite
 [squad.message_id=my-repo@d84f5f7f-b307-45a2-be33-60bde37afb2b/42]
 ```
 
-The first eligible message gives the source database a persistent identity. Its prefix comes from `SQUAD_RELAY_ROOM_NAME` or the repository directory name, and its UUID distinguishes databases with the same name. Moving the database or changing the label preserves the identity. Readers can deduplicate on the full source identity and message number.
+The first eligible outbound message gives the source database a persistent identity. Its prefix comes from `SQUAD_RELAY_ROOM_NAME` or the repository directory name, and its UUID distinguishes databases with the same name. Moving the database or changing the label preserves the identity. Readers can deduplicate on the full source identity and message number.
+
+**Inbound mailbox sync, deduplication, and echo suppression.** Before `squad_join`, `squad_check`, `squad read`, and `squad wait` (and CLI `squad join`) read local messages, Squad opportunistically connects to the configured safehouse socket, completes `hello`, resolves the configured room via `members`, and drains pending envelopes via `check`. Squad peeks at each page and commits this room’s messages before advancing the daemon cursor. Envelopes for other Matrix rooms wait in a private SQLite inbox under `$XDG_STATE_HOME/squad/safehouse` (default `~/.local/state/squad/safehouse`) until those rooms poll. Each socket and persona can queue up to 1,024 envelopes totaling at most 4 MiB of serialized data. If another room’s next envelope would exceed either limit, Squad warns and leaves that envelope on the daemon. Messages for the current room on the same page are still delivered. Polling the room named in the warning lets the shared cursor advance to later pages. Squad readers sharing a socket and persona must share this state directory. Reserve that persona’s consuming checks for Squad so another client cannot advance its cursor independently. A redaction removes the stored copy of the Matrix event it names, whether that message was already imported or is still waiting in the private inbox for its room; the event id stays recorded, so a replay never brings it back. Unsupported envelope versions are skipped. Two separate Squad databases that need their own copy of the same Matrix room must use distinct Safehouse personas: databases sharing a socket, persona and room split one subscription, so only the first to poll receives each event.
+
+- **Deduplication and echo suppression:** Every acknowledged outbound `send` records its Matrix `event_id` in `safehouse_events` (indexed by `remote_event_id`), and every inserted inbound envelope records its `event_id` in the same table. An envelope pulled twice, or one echoing a message this room already relayed outbound (recognized by `remote_event_id` or, if the send reply was lost, by this database's `squad.message_id` source identity), is inserted at most once. Messages pulled inbound from a safehouse room are never re-relayed back out to that same room (and do not count toward its outbound `lag`).
+- **Qualified sender attribution:** Inbound messages are stored with `<from>@<host-or-matrix>` senders (for example `alice@example.org` for a human Matrix user or `claude@studio:example.org` for a remote peer daemon's persona), matching cross-room routing so a remote sender never collides with a local persona and self-suppression in `squad_check` / `squad wait` never hides remote replies.
 
 The broadcast has one consequence worth knowing before pointing a room at a shared daemon: safehoused files each relayed message into the mailbox of every *other* persona in its `personas` allowlist, so agents on that host which read a safehouse mailbox will see the room's traffic. Give squad a daemon of its own, or leave a shared one out of its target, if that is not wanted.
 
-Run it exactly like the OTLP relay — `squad relay --once`, `squad relay --follow`, or nothing at all when a live MCP server has the target configured. Every pass drains every configured target, each with its own cursor and lease, and `squad relay status` shows each one.
+Run outbound relay exactly like the OTLP relay — `squad relay --once`, `squad relay --follow`, or nothing at all when a live MCP server has the target configured. Every pass drains every configured target, each with its own cursor and lease, and `squad relay status` shows each one.
 
-**Delivery and failure.** Before contacting either destination, Squad registers both cursors so that pruning respects the slower destination from the first backfill. Excluded rows advance the cursor even while the daemon is offline. At the first eligible row of each pass, Squad connects, completes `hello`, and asks `members` to resolve the configured room. It checks that `list_rooms` reports encryption enabled for that exact room ID and addresses every send on the connection to that ID. A lookup failure, missing encryption status, or unencrypted destination stops the pass before the first body leaves Squad.
+**Delivery and failure.** Before contacting either destination, Squad registers both cursors so that pruning respects the slower destination from the first backfill. Excluded rows advance the cursor even while the daemon is offline. At the first eligible row of each outbound pass, Squad connects, completes `hello`, and asks `members` to resolve the configured room. It checks that `list_rooms` reports encryption enabled for that exact room ID and addresses every send on the connection to that ID. A lookup failure, missing encryption status, or unencrypted destination stops the pass before the first body leaves Squad.
 
-Each eligible message advances the cursor only after the daemon answers `ok`. A missing socket, a refused handshake or send, or a timeout (10 s per request by default) also stops delivery.
+Each eligible outbound message advances the cursor only after the daemon answers `ok`. A missing socket, a refused handshake or send, or a timeout (10 s per request by default) also stops delivery.
 
 - The cursor stays before the first unacknowledged eligible message. The next pass resumes there.
 - `squad relay status` shows the reason under `last error` and the backlog as `lag`, until a pass catches up and clears it.
 - `squad prune` keeps every message above the lowest relay cursor, so an archive that is behind holds its messages on disk — the same rule as for the OTLP target, in force from the target's first pass on.
+- **Inbound daemon-down degradation:** When `safehoused` is stopped, unreachable, rejects the persona, times out (3 s for the whole pull, capped by the remaining time in a positive wait), or has an invalid config, `squad_join`, `squad_check`, `squad read`, and `squad wait` never fail. They surface a non-fatal status warning (`safehouse_warning` in MCP/JSON output, a `warning:` line in `squad wait` / `squad join`, or `squad: warning: ...` on stderr for `squad read`) and return local room state normally.
 
-A message the daemon will never take — one larger than the homeserver's event limit, for instance — stops that target until it is dealt with. That is deliberate: the alternative is dropping it from the archive. Delivery is at-least-once, so when a send reaches the room but its reply is lost the retry puts the same `squad.message_id` there twice, and a reader of the room de-duplicates on it.
+A message the daemon will never take — one larger than the homeserver's event limit, for instance — stops that target until it is dealt with. That is deliberate: the alternative is dropping it from the archive. Delivery is at-least-once, so when a send reaches the room but its reply is lost the retry puts the same `squad.message_id` there twice, so a reader that de-duplicates on that key can drop the repeat. Squad's own inbound reader de-duplicates per Matrix event id, not on `squad.message_id`, so it stores both events.
 
 Because the prune gate respects this target, a room backed by safehouse can lower `SQUAD_RETENTION_DAYS` — but only once a pass has caught up, because a message pruned before it was relayed is gone for good.
 

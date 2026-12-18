@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { envMinutes } from "./db.js";
 import { messageProse } from "./handoff.js";
+import { opportunisticSafehouseSync, type SafehouseRelayConfig } from "./relay.js";
 import type { Backlog } from "./retention.js";
 import {
   type ClaimView,
@@ -351,6 +352,10 @@ export interface WaitOptions {
   clock?: WaitClock;
   /** Logical session the backoff belongs to (default: SQUAD_SESSION_ID). */
   sessionKey?: string;
+  /** Environment for reading optional safehouse inbound config (default: process.env). */
+  env?: NodeJS.ProcessEnv;
+  /** Overrides for safehouse inbound sync (for tests). */
+  safehouseOverrides?: Partial<SafehouseRelayConfig>;
 }
 
 export interface WaitBoard {
@@ -375,6 +380,8 @@ export interface WaitResult {
   board: WaitBoard;
   /** Rows older than the retention window awaiting `squad prune` (#404), or null. */
   backlog: Backlog | null;
+  /** Non-fatal warning when configured safehouse inbound sync failed (#433). */
+  safehouse_warning?: string;
   next: NextAction;
 }
 
@@ -462,7 +469,17 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   const deadline = start + waitMs;
   let lastLease = start;
   let reasons: WakeReason[] = [];
+  let safehouseWarning: string | undefined;
   for (;;) {
+    const remainingMs = deadline - clock.now();
+    if (waitMs === 0 || remainingMs > 0) {
+      const sync = await opportunisticSafehouseSync(db, {
+        env: opts.env,
+        overrides: opts.safehouseOverrides,
+        budgetMs: waitMs > 0 ? remainingMs : undefined,
+      });
+      safehouseWarning = sync.warning;
+    }
     reasons = wakeReasons({
       persona,
       unread: squad.peekUnread(),
@@ -559,6 +576,7 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
       })),
     },
     backlog: squad.backlog(end),
+    ...(safehouseWarning ? { safehouse_warning: safehouseWarning } : {}),
     next,
   };
 }
@@ -600,6 +618,7 @@ export function formatWait(r: WaitResult, fmtMessage: (m: Message) => string): s
   ].filter(Boolean);
   lines.push(`peers: ${peers}${extra.length ? ` | ${extra.join(" | ")}` : ""}`);
   if (r.backlog) lines.push(`backlog: ${r.backlog.hint}`);
+  if (r.safehouse_warning) lines.push(`warning: ${r.safehouse_warning}`);
   lines.push(`next: ${r.next.text}`);
   return lines.join("\n") + "\n";
 }

@@ -63,6 +63,7 @@ import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs } from "./prompt.js";
 import {
   isSafehouseConfig,
+  opportunisticSafehouseSync,
   relayConfigsFromEnv,
   registerRelayTargets,
   relayKnownTargets,
@@ -793,8 +794,10 @@ Environment:
                   (default: every kind; applies to every relay target)
   SQUAD_RELAY_SAFEHOUSE_SOCKET  Path of the local safehouse daemon's Unix
                   socket, e.g. /run/user/1000/safehoused.sock. Together with
-                  the room below this adds a safehouse relay target that sends
-                  message bodies into that daemon's encrypted Matrix room.
+                  the room below this enables the safehouse bridge: outbound
+                  relay sends message bodies into that daemon's encrypted
+                  Matrix room, and squad_join / squad_check / squad read /
+                  squad wait opportunistically pull inbound envelopes from it.
                   The same three keys can go in .squad/safehouse.json instead
   SQUAD_RELAY_SAFEHOUSE_ROOM  Matrix room to relay to (id, name or alias)
   SQUAD_RELAY_SAFEHOUSE_PERSONA  Persona announced to safehoused (default
@@ -1483,9 +1486,19 @@ async function runJoinCommand(rest: string[]): Promise<void> {
     const row = db.prepare("SELECT identity_id FROM agent_identities WHERE persona = ?").get(reserved.persona) as unknown as { identity_id: string };
     const identityId = row.identity_id;
     const squad = new Squad(db, reserved.persona, { ...env, sessionId: identityId });
+    const sync = await opportunisticSafehouseSync(db);
     const joined = squad.join();
     if (json) {
-      process.stdout.write(`${JSON.stringify({ persona: squad.persona, identity_id: identityId, session_id: joined.session_id, lease_expires_at: joined.lease_expires_at, join: joined })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({
+          persona: squad.persona,
+          identity_id: identityId,
+          session_id: joined.session_id,
+          lease_expires_at: joined.lease_expires_at,
+          ...(sync.warning ? { safehouse_warning: sync.warning } : {}),
+          join: joined,
+        })}\n`,
+      );
       return;
     }
     const out = [`joined as ${squad.persona} (lease until ${joined.lease_expires_at})`];
@@ -1506,6 +1519,7 @@ async function runJoinCommand(rest: string[]): Promise<void> {
       }
     }
     if (joined.backlog) out.push(`backlog: ${joined.backlog.hint}`);
+    if (sync.warning) out.push(`warning: ${sync.warning}`);
     out.push("", "Use this identity for later calls:", `export SQUAD_PERSONA=${squad.persona} SQUAD_SESSION_ID=${identityId}`);
     process.stdout.write(`${out.join("\n")}\n`);
   } finally {
@@ -2125,6 +2139,8 @@ export async function runCli(argv: string[]): Promise<void> {
     }
     case "read": {
       warnReplyGap();
+      const sync = await opportunisticSafehouseSync(db);
+      if (sync.warning) process.stderr.write(`squad: warning: ${sync.warning}\n`);
       if (rest.includes("--unread")) {
         for (const m of squad.check()) console.log(fmt(m));
         break;

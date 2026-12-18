@@ -15,7 +15,7 @@ import {
   squadDir,
   type DbHandle,
 } from "./db.js";
-import { opportunisticRelay } from "./relay.js";
+import { opportunisticRelay, opportunisticSafehouseSync } from "./relay.js";
 import {
   readExternalRoom,
   resolveContextRoom,
@@ -194,7 +194,7 @@ export async function runMcpServer(): Promise<void> {
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.69" });
+  const server = new McpServer({ name: "squad", version: "0.19.70" });
   const registerToolBase = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
@@ -534,7 +534,10 @@ export async function runMcpServer(): Promise<void> {
         "join under already has another live session, the result says so. A repeated identical " +
         "'system' message from the same sender (e.g. a recurring startup-failure notice) occupies " +
         "one slot in the returned history, not one per occurrence — check its occurrences field " +
-        "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event.",
+        "(> 1) and ts (the most recent occurrence) rather than assuming one row is one event. " +
+        "When a local safehouse socket and room are configured, opportunistically pulls pending " +
+        "inbound envelopes before reading history (degrading cleanly with safehouse_warning if " +
+        "the daemon is unreachable).",
       inputSchema: {
         expected_room: z.string().min(1).optional().describe(
           "Canonical room directory from squad prompt. A mismatch refuses to join before opening presence.",
@@ -574,27 +577,33 @@ export async function runMcpServer(): Promise<void> {
           `Connect to ${JSON.stringify(expected_room)} before joining.`,
         );
       }
+      const room = squad;
+      const sync = await opportunisticSafehouseSync(handle!.db, {
+        onInserted: room.onMessageInserted ?? undefined,
+      });
       const notes: string[] = [];
-      if (requested && requested !== squad.persona) {
-        const outcome = squad.requestPersona(requested, pinned ?? null);
+      if (requested && requested !== room.persona) {
+        const outcome = room.requestPersona(requested, pinned ?? null);
         if (outcome.note) notes.push(outcome.note);
       } else if (model) {
-        const outcome = squad.requestModelLabel(model);
+        const outcome = room.requestModelLabel(model);
         if (outcome.note) notes.push(outcome.note);
       }
       // join() reports an identity collision — another live session already
       // holding this name — which is only actionable if the agent sees it, so
       // it rides in the same `note` field as the rename decision.
-      if (!squad.identityId) notes.push(
+      if (!room.identityId) notes.push(
         "Explicit persona: identity_id is null. Use the returned persona as SQUAD_PERSONA " +
         "for CLI calls and reconnects; any previous automatic token still identifies the old name.",
       );
-      const joined = squad.join(30, handoff_limit ?? DEFAULT_JOIN_HANDOFFS);
+      if (sync.warning) notes.push(sync.warning);
+      const joined = room.join(30, handoff_limit ?? DEFAULT_JOIN_HANDOFFS);
       if (joined.identity_collision) notes.push(joined.identity_collision.note);
       return json({
-        persona: squad.persona,
-        identity_id: squad.identityId,
+        persona: room.persona,
+        identity_id: room.identityId,
         ...(notes.length ? { note: notes.join(" ") } : {}),
+        ...(sync.warning ? { safehouse_warning: sync.warning } : {}),
         db: dbPath(),
         ...joined,
       });
@@ -696,7 +705,9 @@ export async function runMcpServer(): Promise<void> {
         "polling. Keep wait_seconds at 25 or below unless the MCP tool timeout has been raised. " +
         "A repeated identical 'system' message from the same sender collapses into a single " +
         "returned message with an occurrences count (> 1) and ts refreshed to the most recent " +
-        "occurrence, instead of one entry per repeat.",
+        "occurrence, instead of one entry per repeat. When a local safehouse socket and room " +
+        "are configured, opportunistically pulls pending inbound envelopes before reading local " +
+        "messages (degrading cleanly with safehouse_warning if the daemon is unreachable).",
       inputSchema: {
         wait_seconds: z
           .number()
@@ -712,7 +723,10 @@ export async function runMcpServer(): Promise<void> {
       },
     },
     async ({ wait_seconds, peek }) => {
-      const messages = await squad.checkWait(wait_seconds ?? 0, {
+      const waitSec = wait_seconds ?? 0;
+      let room = squad;
+      let safehouseWarning: string | undefined;
+      const messages = await room.checkWait(waitSec, {
         peek,
         onPoll: () => {
           reopenIfReplaced();
@@ -721,10 +735,23 @@ export async function runMcpServer(): Promise<void> {
             release(hold);
             acquire(hold);
           }
-          return squad;
+          room = squad;
+          return room;
+        },
+        beforeCheck: async (remainingMs) => {
+          if (waitSec > 0 && remainingMs <= 0) return;
+          const sync = await opportunisticSafehouseSync(handle!.db, {
+            budgetMs: waitSec > 0 ? remainingMs : undefined,
+            onInserted: room.onMessageInserted ?? undefined,
+          });
+          safehouseWarning = sync.warning;
         },
       });
-      return json({ messages, ...squad.checkSummary() });
+      return json({
+        messages,
+        ...room.checkSummary(),
+        ...(safehouseWarning ? { safehouse_warning: safehouseWarning } : {}),
+      });
     },
   );
 

@@ -579,7 +579,7 @@ test("mcp.ts registers squad_leave and returns the check summary from squad_chec
   const mcpSrc = readFileSync(new URL("../src/mcp.ts", import.meta.url), "utf8");
   assert.match(mcpSrc, /registerTool\(\s*"squad_leave"/, "squad_leave must be registered");
   const check = mcpSrc.slice(mcpSrc.indexOf('"squad_check"'), mcpSrc.indexOf('"squad_leave"'));
-  assert.match(check, /squad\.checkSummary\(\)/, "squad_check must return the room-state summary");
+  assert.match(check, /\.\.\.\w+\.checkSummary\(\)/, "squad_check must return the room-state summary");
   // ...and that summary is what carries peer presence and the renewed lease.
   const summary = claude.checkSummary();
   assert.ok(Array.isArray(summary.peers), "squad_check must return peer presence");

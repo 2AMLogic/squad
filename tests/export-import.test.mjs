@@ -240,8 +240,7 @@ test("import rejects a source with an incompatible schema version", async () => 
   }
 });
 
-test("SCHEMA_VERSION is 11: cross-room routing tables (#144) moved it past 10", () => {
-  assert.equal(SCHEMA_VERSION, 11);
+test("current exports include routing tables and preserve the messages column order", () => {
   assert.ok(ROOM_TABLES.includes("message_routes"));
   assert.ok(ROOM_TABLES.includes("route_deliveries"));
   const { db } = freshRoom("claude");
@@ -282,10 +281,33 @@ test("import rejects a schema-9 export (pre-session_id messages) with the clear 
   const dest = freshRoom("claude");
   assert.throws(
     () => dest.squad.importRoom(exportPath),
-    /schema version mismatch \(export is v9, this squad build expects v11\)/,
+    /schema version mismatch \(export is v9, this squad build expects v11 or v12\)/,
   );
   for (const t of ROOM_TABLES) {
     assert.equal(dest.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n, 0, `${t} untouched after rejected import`);
+  }
+});
+
+test("Safehouse provenance is required for v12 exports and optional for legacy v11 exports", async () => {
+  const source = freshRoom();
+  source.squad.send("before Safehouse");
+  const path = join(source.dir, "backup.db");
+  await source.squad.exportRoom(path);
+  const backup = new DatabaseSync(path);
+  const dest = freshRoom();
+  try {
+    backup.exec(`
+      DROP TRIGGER safehouse_events_detach_message;
+      DROP TRIGGER safehouse_events_reused_id;
+      DROP TABLE safehouse_events;
+    `);
+    assert.throws(() => dest.squad.importRoom(path), /missing table\(s\): safehouse_events/);
+    assert.equal(dest.db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+    backup.exec("PRAGMA user_version = 11");
+    assert.equal(dest.squad.importRoom(path).messages, 1);
+    assert.equal(dest.db.prepare("SELECT body FROM messages").get().body, "before Safehouse");
+  } finally {
+    backup.close();
   }
 });
 
