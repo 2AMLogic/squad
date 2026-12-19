@@ -40,6 +40,14 @@ const RELAY_VARS = [
   "SQUAD_RELAY_SAFEHOUSE_PERSONA",
 ];
 const SAFEHOUSE_ROOM = "#fleet:example.org";
+const HARNESS_MARKERS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "OPENCODE",
+  "OPENCODE_SESSION_ID",
+];
 
 /** A mock OTLP/HTTP+JSON logs receiver (same shape as relay.test.mjs's). */
 async function mockOtlp(t, onRequest) {
@@ -91,10 +99,10 @@ function freshRoom(t) {
   return join(root, ".squad");
 }
 
-/** process.env minus every relay var and persona pin, plus `extra`. */
+/** process.env minus every relay var, persona pin, and agent-harness marker, plus `extra`. */
 function envWith(extra) {
   const env = { ...process.env };
-  for (const k of [...RELAY_VARS, "SQUAD_PERSONA", "SQUAD_SESSION_ID"]) delete env[k];
+  for (const k of [...RELAY_VARS, ...HARNESS_MARKERS, "SQUAD_PERSONA", "SQUAD_SESSION_ID"]) delete env[k];
   return { ...env, ...extra };
 }
 
@@ -132,6 +140,23 @@ function seed(dir, bodies) {
     else process.env.SQUAD_DIR = saved;
   }
 }
+
+test("envWith strips inherited agent-harness markers unless a test sets them", () => {
+  const inherited = Object.fromEntries(HARNESS_MARKERS.map((k) => [k, "inherited"]));
+  const saved = Object.fromEntries(HARNESS_MARKERS.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, inherited);
+  try {
+    const env = envWith({ SQUAD_DIR: "/tmp/unused" });
+    for (const k of HARNESS_MARKERS) assert.equal(k in env, false, `${k} is not passed to a spawned CLI`);
+    assert.equal(env.SQUAD_DIR, "/tmp/unused");
+    assert.equal(envWith({ CLAUDECODE: "1" }).CLAUDECODE, "1", "an explicit override reaches the child");
+  } finally {
+    for (const k of HARNESS_MARKERS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
 
 // --- argument parsing ------------------------------------------------------
 

@@ -1539,6 +1539,39 @@ test("a failed room write leaves the daemon page unread until the successful ret
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 1);
 });
 
+test("a failed insert reports its own error whether or not SQLite already rolled the transaction back", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$rejected" }));
+
+  db.exec(
+    "CREATE TRIGGER reject_insert BEFORE INSERT ON messages " +
+      "BEGIN SELECT RAISE(ROLLBACK, 'original insert error'); END",
+  );
+  const rolledBack = await syncSafehouseInbound(db, config);
+  assert.equal(rolledBack.status, "failed");
+  assert.match(rolledBack.error, /original insert error/);
+  assert.match(rolledBack.warning, /original insert error/);
+  assert.equal(db.isTransaction, false, "RAISE(ROLLBACK) has already ended the transaction");
+
+  db.exec("DROP TRIGGER reject_insert");
+  db.exec(
+    "CREATE TRIGGER reject_insert BEFORE INSERT ON messages " +
+      "BEGIN SELECT RAISE(ABORT, 'statement aborted'); END",
+  );
+  const aborted = await syncSafehouseInbound(db, config);
+  assert.equal(aborted.status, "failed");
+  assert.match(aborted.error, /statement aborted/);
+  assert.equal(db.isTransaction, false, "the transaction RAISE(ABORT) left open is rolled back");
+
+  assert.deepEqual(db.prepare("SELECT body FROM messages").all(), []);
+  assert.deepEqual(daemon.checks().map((r) => r.peek), [true, true]);
+  assert.equal(daemon.state.inbox.length, 1, "the unread page stays on the daemon for a retry");
+  db.exec("DROP TRIGGER reject_insert");
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+});
+
 test("deduplicates by remote_event_id across repeated pulls and duplicate entries in one batch", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
@@ -1670,7 +1703,29 @@ test("outbound echo with lost send reply is still suppressed by this room's sour
   const rows = db.prepare("SELECT sender, body FROM messages ORDER BY id ASC").all();
   assert.equal(rows.length, 2);
   assert.equal(rows[1].sender, "squad@otherhost:example.org");
-  assert.ok(rows[1].body.includes("hello from another repo"));
+  assert.equal(rows[1].body, "codex: hello from another repo", "the other room's tag line is stripped");
+});
+
+test("a body that is only another room's idempotency tag, with no newline, is stored verbatim", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const bare = "[squad.message_id=other-repo@00000000-0000-4000-8000-000000000001/5]";
+  daemon.state.inbox.push(
+    mailboxEntry({
+      event_id: "$bare_foreign_tag",
+      sender: "@otherhost:example.org",
+      envelope: { from: "squad", type: "chat", body: bare },
+    }),
+  );
+
+  const synced = await syncSafehouseInbound(db, configFor(daemon));
+  assert.equal(synced.status, "ok", synced.error);
+  assert.equal(synced.inserted, 1);
+  assert.equal(synced.ignored, 0);
+  assert.deepEqual(
+    db.prepare("SELECT sender, body FROM messages").all().map((r) => ({ ...r })),
+    [{ sender: "squad@otherhost:example.org", body: bare }],
+  );
 });
 
 test("opportunisticSafehouseSync is inert when unconfigured and degrades cleanly when daemon is down", async (t) => {

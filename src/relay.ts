@@ -1546,7 +1546,8 @@ function inboundKind(type: string): MessageKind {
  * room's own idempotency tag is an echo of a send the relay made, kept out
  * whether or not its send reply was ever recorded (a reply can be lost while
  * the event still reached the room); another room's tag is stripped from the
- * body as transport metadata.
+ * body as transport metadata when it is the body's last line, and kept when
+ * it is the body's only line.
  */
 function readInboundEntry(
   raw: unknown,
@@ -1587,7 +1588,8 @@ function readInboundEntry(
 
   const type = typeof envelope.type === "string" && envelope.type.trim() ? envelope.type.trim() : "chat";
   const sender = qualifySafehouseSender(envelope.from, entry.sender);
-  let text = tag ? body.slice(0, body.lastIndexOf("\n")).replace(/\n+$/, "") : body;
+  const lastNewline = body.lastIndexOf("\n");
+  let text = tag && lastNewline !== -1 ? body.slice(0, lastNewline).replace(/\n+$/, "") : body;
   if (!text.trim()) return "unsupported";
   // The CLI text form of a system row omits `<sender>`, so a remote digest names its author in the body.
   if (type === "digest") text = `${sender}: ${text}`;
@@ -1655,7 +1657,7 @@ function ingestInboundPage(
     }
     db.exec("COMMIT");
   } catch (err) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw err;
   }
   return { insertedIds, deduped };

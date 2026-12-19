@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.71
+
+- Inbound [safehouse](https://github.com/rjwalters/safehouse) sync stores a single-line body that only looks like another
+  room's `[squad.message_id=...]` tag verbatim, instead of dropping its last character (#444). A tag on its own last line
+  is still stripped as transport metadata, and this room's own tag still suppresses an echo.
+- A failed inbound page write now reports its own cause. When SQLite has already rolled the transaction back, the relay
+  no longer replaces the error with `cannot rollback - no transaction is active` in the `safehouse_warning`.
+- `tests/relay-cli.test.mjs` no longer inherits agent-harness environment markers (`CLAUDECODE`,
+  `CLAUDE_CODE_ENTRYPOINT`, `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `OPENCODE`, `OPENCODE_SESSION_ID`), so the
+  suite passes from inside an agent session as well as from a plain terminal.
+
 ## 0.19.70
 
 - Inbound [safehouse](https://github.com/rjwalters/safehouse) mailbox sync with `remote_event_id`
