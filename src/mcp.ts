@@ -1302,15 +1302,15 @@ export async function runMcpServer(): Promise<void> {
     "squad_blob_put",
     {
       description:
-        "Upload one image to this room's configured encrypted Safehouse room and return its " +
-        "content-addressed reference (sha256, size, content_type, filename, room_id, event_id). " +
-        "Explicit opt-in only: call it when the user asked for this image to be stored in the room. " +
-        "Accepts a PNG, JPEG, WebP or GIF recognized by its bytes, never by its extension, from 1 " +
-        "byte to 10 MiB. The same content is uploaded once per room: a repeated put returns the " +
-        "stored reference with deduplicated true. Cite the returned sha256 in evidence (for example " +
-        "as the provenance of squad_card_evidence_add) or in a handoff, and fetch it later with " +
-        "squad_blob_get. Posts no message and never stores image bytes in squad.db. Fails, recording " +
-        "nothing, when the room has no Safehouse target, the daemon is unreachable or refuses the " +
+        "Share an image in this room's configured encrypted Matrix room through Safehouse. Each new " +
+        "upload posts an attachment visible to room members. Call only when the user asks to share " +
+        "the image there. Accepts a PNG, JPEG, WebP or GIF recognized by its bytes, from 1 byte to " +
+        "10 MiB. A put that finds a local reference for this hash and room returns it with deduplicated " +
+        "true without uploading again. Concurrent first puts can post multiple attachments. " +
+        "The put adds no local Squad message. It returns a reference (sha256, size, content_type, " +
+        "filename, room_id, event_id) and stores no image bytes in squad.db. Cite the sha256 in evidence " +
+        "or a handoff and fetch the image with squad_blob_get. It records no reference when the room " +
+        "has no Safehouse target, the daemon is unreachable or refuses the " +
         "persona or the upload, the room is not confirmed encrypted, or the acknowledgement does not " +
         "name the resolved room.",
       inputSchema: z

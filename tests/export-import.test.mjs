@@ -372,6 +372,24 @@ test("image references are required of v13 exports, and a v11 or v12 export impo
   }
 });
 
+for (const version of [11, 12]) {
+  test(`a v${version} backup with a leftover blob_refs table imports no image references`, async () => {
+    const source = freshRoom();
+    source.squad.send("keep this message");
+    insertRef(source.db, "$stale", "a".repeat(64));
+    // Model an older CLI reopening a newer database. Its backup retains tables the older CLI never managed.
+    source.db.exec(`PRAGMA user_version = ${version}`);
+    const path = join(source.dir, "backup.db");
+    await source.squad.exportRoom(path);
+
+    const dest = freshRoom();
+    const counts = dest.squad.importRoom(path);
+    assert.equal(counts.messages, 1);
+    assert.equal(counts.blob_refs, 0);
+    assert.deepEqual(readRefs(dest.db), []);
+  });
+}
+
 test("image references are room state: clear empties them, they travel alone, and a room holding only them is not empty", async () => {
   const src = freshRoom("claude");
   const only = insertRef(src.db, "$only", "b".repeat(64));

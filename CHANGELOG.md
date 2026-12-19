@@ -10,16 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WebP or GIF (recognized by its bytes, at most 10 MiB) to the room's configured encrypted Matrix room through
   safehoused's `send_image` RPC and prints its reference; `squad blob get <sha256>` fetches a stored image back
   through `fetch_media` into a private temporary file and prints its path. On MCP the same operations are
-  `squad_blob_put` and `squad_blob_get`. Each call is explicit opt-in and posts no message; a room with no Safehouse
-  target reports that none is configured.
+  `squad_blob_put` and `squad_blob_get`. Each new upload posts an image attachment visible to Matrix room members.
+  Both calls are opt-in and add no local Squad message. A room with no Safehouse target reports that none is configured.
 - The room database stores only each image's SHA-256, byte length, media type, original name and Matrix room and event
   IDs in `blob_refs`, a room table: schema v13 exports carry the references, `squad clear` empties them, and v11 and
   v12 rooms and backups remain readable with no references. No image byte is stored in `squad.db`.
 - Every transfer authenticates, resolves the configured room and confirms encryption before any byte crosses the
-  socket. A reference is recorded only after an acknowledgement naming the resolved room and an event ID, a repeated
-  put of the same content is deduplicated per destination, and concurrent puts return the reference that committed
-  first. A fetched image is staged only after matching the stored event ID, media type, length and SHA-256. Failures
-  record or stage nothing; an upload whose acknowledgement is lost remains in the room as an orphan.
+  socket. A reference is recorded only after an acknowledgement naming the resolved room and an event ID. A put that
+  finds an existing reference for the same hash and room skips the upload. Concurrent first puts can both post the
+  image and return the reference that committed first. A fetched image is staged only after matching the stored
+  event ID, media type, length and SHA-256. Failures record or stage nothing. An upload whose acknowledgement is
+  lost remains in the room as an orphan.
 
 ## 0.19.70
 
