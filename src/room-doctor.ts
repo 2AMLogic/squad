@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
 import { liveNodeReviewRequests } from "./steward.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
-import { formatDuration, prunableMessageSql, retentionMs } from "./retention.js";
+import { formatDuration, keptMessageCounts, prunableMessageSql, relayFloor, retentionMs } from "./retention.js";
 
 /**
  * `squad doctor --room`: a read-only, evidence-first drift report over the
@@ -467,12 +467,7 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
     };
   }
   const cutoff = new Date(nowMs - windowMs).toISOString();
-  const relayFloor = (
-    db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
-  ).m;
-  const floor = relayFloor ?? Number.MAX_SAFE_INTEGER;
-  const old = "m.ts < ?";
-  const pending = "m.id IN (SELECT message_id FROM route_deliveries WHERE status = 'pending')";
+  const floor = relayFloor(db);
   const prunable = prunableMessageSql(false);
   const rowBytes =
     "LENGTH(CAST(m.sender AS BLOB)) + LENGTH(CAST(m.kind AS BLOB)) + LENGTH(CAST(m.body AS BLOB)) + " +
@@ -505,26 +500,16 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
         WHERE r.direction != 'delivered' AND ${prunable}`,
     )
     .get(cutoff, floor) as { bytes: number };
-  const keptPending = db
-    .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND ${pending}`)
-    .get(cutoff) as { n: number };
-  const keptUnshipped = db
-    .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id > ?`)
-    .get(cutoff, floor) as { n: number };
-  const keptHandoffs = db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM messages m WHERE ${old} AND NOT (${pending}) AND m.id <= ? AND m.kind = 'handoff'`,
-    )
-    .get(cutoff, floor) as { n: number };
+  const kept = keptMessageCounts(db, cutoff, floor);
 
   return {
     older_than: formatDuration(windowMs),
     cutoff,
     count: Number(stats.count),
     estimated_bytes: Number(stats.bytes) + Number(routeBytes.bytes),
-    kept_handoffs: Number(keptHandoffs.n),
-    kept_pending_deliveries: Number(keptPending.n),
-    kept_unshipped: Number(keptUnshipped.n),
+    kept_handoffs: kept.handoffs,
+    kept_pending_deliveries: kept.pending_deliveries,
+    kept_unshipped: kept.unshipped,
     oldest_ts: stats.oldest_ts ?? null,
   };
 }
