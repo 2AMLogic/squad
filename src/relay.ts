@@ -53,6 +53,11 @@ import { queueDeferred, withSafehouseInbox, type DeferredEnvelope } from "./safe
  * echoing a message this room relayed, is inserted at most once, and a
  * message that arrived from the room is never relayed back into it.
  *
+ * Image artifacts (#454) ride the same socket without the outbox: src/blobs.ts
+ * opens a `SafehouseConnection` itself, puts the same authentication, room
+ * resolution and encryption check in front of every transfer, and then speaks
+ * `send_image` / `fetch_media` to that resolved room id.
+ *
  * Credential hygiene: `SQUAD_RELAY_HEADERS` is read from the environment on
  * every call and held only in the in-memory config. Nothing here writes it to
  * squad.db (and `target` below strips any query string, so a key smuggled
@@ -913,7 +918,7 @@ async function relayPass(
 }
 
 /** One reply line from safehoused. A reply echoes the request `id`. */
-interface SafehouseReply {
+export interface SafehouseReply {
   id?: number;
   ok?: boolean;
   error?: string;
@@ -922,12 +927,12 @@ interface SafehouseReply {
 }
 
 /** Anything written to the daemon as one request line, identified by `id`. */
-type SafehouseRequest = { id: number } & Record<string, unknown>;
+export type SafehouseRequest = { id: number } & Record<string, unknown>;
 
 /** Why a request on a safehouse connection failed. */
-type SendFailureKind = "timeout" | "closed" | "transport";
+export type SendFailureKind = "timeout" | "closed" | "transport";
 
-class SafehouseRequestError extends Error {
+export class SafehouseRequestError extends Error {
   constructor(
     message: string,
     readonly kind: SendFailureKind,
@@ -937,6 +942,19 @@ class SafehouseRequestError extends Error {
 }
 
 /**
+ * Largest reply line a connection buffers, in characters. `fetch_media`
+ * answers with the whole image as base64: 4/3 the decoded size, so about
+ * 14 MiB for the daemon's 10 MiB cap, plus the JSON envelope around it.
+ */
+export const SAFEHOUSE_MAX_REPLY_LINE_CHARS = 16 * 1024 * 1024;
+
+const overlongReplyLine = (): SafehouseRequestError =>
+  new SafehouseRequestError(
+    `safehoused sent a reply line longer than ${SAFEHOUSE_MAX_REPLY_LINE_CHARS} characters`,
+    "transport",
+  );
+
+/**
  * One connection to the local safehoused: newline-delimited JSON, one request
  * in flight at a time. The daemon interleaves async push lines (`event` key,
  * no `id`) with its replies, so a push is skipped and a reply is matched by
@@ -944,8 +962,14 @@ class SafehouseRequestError extends Error {
  * match, an aborted pass -- fails the request in flight and takes the
  * connection down with it: a stream the relay can no longer line up with its
  * requests is not reused.
+ *
+ * One reply line can be large: `fetch_media` returns an image as base64, 4/3
+ * the decoded size of the daemon's 10 MiB cap (#454). A line is therefore
+ * assembled without rescanning what is already buffered, and bounded by
+ * `SAFEHOUSE_MAX_REPLY_LINE_CHARS` so a daemon that never ends a line cannot
+ * grow this process without limit.
  */
-class SafehouseConnection {
+export class SafehouseConnection {
   private readonly socket: Socket;
   private buffer = "";
   /** The first thing that went wrong; every later request reports it. */
@@ -1107,11 +1131,22 @@ class SafehouseConnection {
   }
 
   private onData(chunk: string): void {
-    this.buffer += chunk;
-    for (let nl = this.buffer.indexOf("\n"); nl >= 0; nl = this.buffer.indexOf("\n")) {
-      const line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
+    for (;;) {
+      const nl = chunk.indexOf("\n");
+      if (nl < 0) {
+        this.buffer += chunk;
+        if (this.buffer.length > SAFEHOUSE_MAX_REPLY_LINE_CHARS) this.fail(overlongReplyLine());
+        return;
+      }
+      const line = this.buffer + chunk.slice(0, nl);
+      this.buffer = "";
+      if (line.length > SAFEHOUSE_MAX_REPLY_LINE_CHARS) {
+        this.fail(overlongReplyLine());
+        return;
+      }
+      chunk = chunk.slice(nl + 1);
       this.onLine(line);
+      if (this.failure) return;
     }
   }
 

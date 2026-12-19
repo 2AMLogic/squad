@@ -16,6 +16,7 @@ import {
   type DbHandle,
 } from "./db.js";
 import { opportunisticRelay, opportunisticSafehouseSync } from "./relay.js";
+import { blobConfigFromEnv, getBlob, putBlob } from "./blobs.js";
 import {
   readExternalRoom,
   resolveContextRoom,
@@ -194,7 +195,7 @@ export async function runMcpServer(): Promise<void> {
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.70" });
+  const server = new McpServer({ name: "squad", version: "0.19.71" });
   const registerToolBase = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
@@ -1292,6 +1293,60 @@ export async function runMcpServer(): Promise<void> {
       squad.clear();
       return json({ cleared: true });
     },
+  );
+
+  // No squad.touch() for either transfer: like a search, they are not a
+  // persona acting in the room. Both are explicit and opt-in per call --
+  // nothing is uploaded as a side effect of another tool.
+  server.registerTool(
+    "squad_blob_put",
+    {
+      description:
+        "Share an image in this room's configured encrypted Matrix room through Safehouse. Each new " +
+        "upload posts an attachment visible to room members. Call only when the user asks to share " +
+        "the image there. Accepts a PNG, JPEG, WebP or GIF recognized by its bytes, from 1 byte to " +
+        "10 MiB. A put that finds a local reference for this hash and room returns it with deduplicated " +
+        "true without uploading again. Concurrent first puts can post multiple attachments. " +
+        "The put adds no local Squad message. It returns a reference (sha256, size, content_type, " +
+        "filename, room_id, event_id) and stores no image bytes in squad.db. Cite the sha256 in evidence " +
+        "or a handoff and fetch the image with squad_blob_get. It records no reference when the room " +
+        "has no Safehouse target, the daemon is unreachable or refuses the " +
+        "persona or the upload, the room is not confirmed encrypted, or the acknowledgement does not " +
+        "name the resolved room.",
+      inputSchema: z
+        .object({
+          path: z
+            .string()
+            .regex(/\S/, "Image path cannot be blank")
+            .describe("Path of the image file on this machine to upload"),
+        })
+        .strict(),
+    },
+    async ({ path }, extra) => json(await putBlob(handle!.db, blobConfigFromEnv(), path, { signal: extra.signal })),
+  );
+
+  server.registerTool(
+    "squad_blob_get",
+    {
+      description:
+        "Fetch a stored image back from this room's configured encrypted Safehouse room into a " +
+        "private temporary file and return its reference with the file's path. sha256 is the digest " +
+        "squad_blob_put returned. The file appears only after the fetched bytes matched the stored " +
+        "event id, media type, byte length and SHA-256; a stored or fetched file name is never used " +
+        "as a path, and a failed fetch stages nothing. Fails when the room has no Safehouse target, " +
+        "the hash is not referenced in the configured room, the daemon is unreachable, or the stored " +
+        "image no longer matches its reference.",
+      inputSchema: z
+        .object({
+          sha256: z
+            .string()
+            .trim()
+            .regex(/^[0-9a-fA-F]{64}$/)
+            .describe("The SHA-256 digest squad_blob_put returned"),
+        })
+        .strict(),
+    },
+    async ({ sha256 }, extra) => json(await getBlob(handle!.db, blobConfigFromEnv(), sha256, { signal: extra.signal })),
   );
 
   const transport = new StdioServerTransport();

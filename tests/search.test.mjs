@@ -849,7 +849,8 @@ test("prune, update and clear work cleanly on a room that has not been backfille
 });
 
 test("the index stays outside ROOM_TABLES and does not move SCHEMA_VERSION", () => {
-  assert.equal(SCHEMA_VERSION, 12);
+  // 13 since blob_refs joined ROOM_TABLES (#454); the index itself has never moved it.
+  assert.equal(SCHEMA_VERSION, 13);
   for (const t of FTS_TABLES) assert.ok(!ROOM_TABLES.includes(t), `${t} must not travel as room content`);
   const names = freshRoom()
     .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")
