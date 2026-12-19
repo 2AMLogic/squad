@@ -1,15 +1,29 @@
 import { test, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { envCount, parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "../dist/agent-args.js";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  envCount,
+  parseAgentArgs,
+  parseJsonRecord,
+  probeHelpFlag,
+  recordWakeHandleBestEffort,
+  spawnSupervised,
+  spawnSupervisedCapturing,
+} from "../dist/agent-args.js";
 import { openDb } from "../dist/db.js";
 import { getWakeHandle } from "../dist/wake-handles.js";
 import { parseOpencodeAgentArgs } from "../dist/opencode-agent.js";
 import { parseClaudeArgs } from "../dist/claude-reentry-driver.js";
 import { parseCodexReentryArgs } from "../dist/codex-reentry-driver.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "../dist/reentry.js";
+
+const driverUrl = pathToFileURL(
+  join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "agent-args.js"),
+).href;
 
 const ENV_KEYS = [
   "SQUAD_PERSONA",
@@ -224,6 +238,21 @@ function writeShim(dir, body) {
   return shim;
 }
 
+// Run the capturing launcher in a plain node process, whose stdout is not
+// shared with node:test's own reporter: `forwarded` is exactly what that
+// process wrote, and `seen` is what the launcher resolved with.
+function capturingRun(shim) {
+  const script =
+    `import { spawnSupervisedCapturing } from ${JSON.stringify(driverUrl)};\n` +
+    `const { code, captured } = await spawnSupervisedCapturing("squad agent fake", ${JSON.stringify(shim)}, []);\n` +
+    "process.stderr.write('\\nSQUAD_CAPTURE ' + JSON.stringify({ code, length: captured.length, tail: captured.slice(-64) }) + '\\n');\n";
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(r.status, 0, r.stderr.toString());
+  const summary = r.stderr.toString().split("\n").findLast((line) => line.startsWith("SQUAD_CAPTURE "));
+  assert.ok(summary, r.stderr.toString());
+  return { forwarded: r.stdout, seen: JSON.parse(summary.slice("SQUAD_CAPTURE ".length)) };
+}
+
 test("spawnSupervised: resolves the exit code and the child always sees SQUAD_REENTRY_SUPERVISOR=1", async () => {
   const dir = mkdtempSync(join(tmpdir(), "squad-spawn-supervised-"));
   const prev = process.env.SQUAD_REENTRY_SUPERVISOR;
@@ -291,6 +320,77 @@ test("spawnSupervised: a throwing onSpawnError is swallowed and the run still re
     process.stderr.write = stderr;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("spawnSupervisedCapturing: forwards the stdout and resolves the exit code with what was captured", () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-capturing-"));
+  try {
+    const { forwarded, seen } = capturingRun(writeShim(dir, "printf hello\nexit 4"));
+    assert.equal(forwarded.toString(), "hello");
+    assert.deepEqual(seen, { code: 4, length: 5, tail: "hello" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnSupervisedCapturing: output past the cap is all forwarded, and the captured tail still holds the final JSON record", () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-capturing-"));
+  const record = JSON.stringify({ type: "result", session_id: "sess-tail" });
+  const cap = 16 * 1024 * 1024;
+  const noise = cap + 64 * 1024;
+  const out = join(dir, "out.json");
+  try {
+    writeFileSync(out, `\n${record}\n`);
+    const { forwarded, seen } = capturingRun(
+      writeShim(dir, `head -c ${noise} /dev/zero | tr '\\000' x\ncat "${out}"\nexit 0`),
+    );
+    const emitted = Buffer.concat([Buffer.alloc(noise, "x"), Buffer.from(`\n${record}\n`)]);
+    assert.ok(forwarded.equals(emitted), "the child's stdout was not forwarded byte for byte");
+    assert.deepEqual(seen, { code: 0, length: cap, tail: emitted.subarray(-64).toString() });
+    assert.ok(seen.tail.endsWith(`\n${record}\n`));
+    assert.deepEqual(parseJsonRecord(seen.tail), { type: "result", session_id: "sess-tail" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnSupervisedCapturing: a missing binary resolves code null with nothing captured and hands the error over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-spawn-capturing-"));
+  const bin = join(dir, "no-such-agent");
+  const lines = [];
+  const seen = [];
+  const stderr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => {
+    lines.push(String(chunk));
+    return true;
+  };
+  try {
+    assert.deepEqual(await spawnSupervisedCapturing("squad agent fake", bin, ["--x"], (err) => seen.push(err.code)), {
+      code: null,
+      captured: "",
+    });
+  } finally {
+    process.stderr.write = stderr;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(lines, [`squad agent fake: failed to launch ${bin}: spawn ${bin} ENOENT\n`]);
+  assert.deepEqual(seen, ["ENOENT"]);
+});
+
+test("parseJsonRecord: the whole trimmed output, else its last non-empty line, else undefined", () => {
+  const record = { type: "result", session_id: "sess-1" };
+  const line = JSON.stringify(record);
+  assert.deepEqual(parseJsonRecord(line), record);
+  assert.deepEqual(parseJsonRecord(`  \n${line}\n\n`), record);
+  assert.deepEqual(parseJsonRecord(`banner noise\n{"type":"system"}\n${line}\n`), record);
+  assert.deepEqual(parseJsonRecord(`{"type":"system"}\n${line}\n   \n`), record);
+  assert.equal(parseJsonRecord(""), undefined);
+  assert.equal(parseJsonRecord(" \n "), undefined);
+  assert.equal(parseJsonRecord("not json"), undefined);
+  assert.equal(parseJsonRecord('{"broken":\nnope'), undefined);
+  assert.equal(parseJsonRecord("null"), null);
+  assert.deepEqual(parseJsonRecord("[1, 2]"), [1, 2]);
+  assert.equal(parseJsonRecord("5"), 5);
 });
 
 test("probeHelpFlag: true only when `<bin> --help` exits 0 and lists the flag as a whole word", async () => {

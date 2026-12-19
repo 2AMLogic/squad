@@ -13,15 +13,18 @@
  */
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { FALLBACK_JOIN_PROMPT, resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
-import { parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "./agent-args.js";
+import {
+  parseAgentArgs,
+  parseJsonRecord,
+  probeHelpFlag,
+  recordWakeHandleBestEffort,
+  spawnSupervisedCapturing,
+} from "./agent-args.js";
 
 export const CLAUDE_REENTRY_USAGE =
   "usage: squad agent claude [--persona <name>] [--claude <bin>] [--prompt <text>]\n" +
   "                          [--ttl-minutes <n>] [--max-attempts <n>] [--no-resume]\n" +
   "                          [-- <extra args passed to `claude -p`>]";
-
-/** Cap on captured stdout so a chatty run cannot grow the supervisor without bound. */
-const MAX_CAPTURE_CHARS = 16 * 1024 * 1024;
 
 export interface ClaudeResult {
   outcome: RolloutOutcome;
@@ -37,19 +40,7 @@ export interface ClaudeResult {
  */
 export function parseClaudeResult(stdout: string): ClaudeResult {
   const none: ClaudeResult = { outcome: "missing", sessionId: null };
-  const text = stdout.trim();
-  if (!text) return none;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const lines = text.split("\n").filter((l) => l.trim().length > 0);
-    try {
-      parsed = JSON.parse(lines[lines.length - 1]!);
-    } catch {
-      return none;
-    }
-  }
+  let parsed = parseJsonRecord(stdout);
   if (Array.isArray(parsed)) {
     const results = parsed.filter(
       (e) => typeof e === "object" && e !== null && (e as Record<string, unknown>).type === "result",
@@ -111,14 +102,7 @@ function runClaudeProcess(
   onSpawnError?: (err: NodeJS.ErrnoException) => void,
 ): Promise<number | null> {
   lastResult = { outcome: "missing", sessionId: null };
-  let captured = "";
-  return spawnSupervised("squad agent claude", bin, args, onSpawnError, {
-    onStdout: (chunk) => {
-      process.stdout.write(chunk);
-      captured += chunk.toString("utf8");
-      if (captured.length > MAX_CAPTURE_CHARS) captured = captured.slice(-MAX_CAPTURE_CHARS);
-    },
-  }).then((code) => {
+  return spawnSupervisedCapturing("squad agent claude", bin, args, onSpawnError).then(({ code, captured }) => {
     lastResult = parseClaudeResult(captured);
     if (lastResult.sessionId) resumeSessionId = lastResult.sessionId;
     return code;

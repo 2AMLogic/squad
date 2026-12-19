@@ -3,22 +3,25 @@
  *
  * Covers headless `agy -p <prompt> --output-format json` runs under the shared
  * `supervise()` loop. Like `claude-reentry-driver.ts`, this file supplies only
- * the runtime-specific edge: argv construction, spawning via `spawnSupervised`
- * with stdout captured, reading the JSON envelope (`conversation_id` +
- * `status`) for deterministic `--conversation <id>` resumption and verified
- * wake-handle registration.
+ * the runtime-specific edge: argv construction, spawning via
+ * `spawnSupervisedCapturing` with stdout forwarded and captured, reading the
+ * JSON envelope (`conversation_id` + `status`) for deterministic
+ * `--conversation <id>` resumption and verified wake-handle registration.
  */
 import type { AgentAdapter, AgentOptions } from "./agent.js";
 import { resumePrompt, type RolloutOutcome } from "./codex-reentry.js";
-import { parseAgentArgs, probeHelpFlag, recordWakeHandleBestEffort, spawnSupervised } from "./agent-args.js";
+import {
+  parseAgentArgs,
+  parseJsonRecord,
+  probeHelpFlag,
+  recordWakeHandleBestEffort,
+  spawnSupervisedCapturing,
+} from "./agent-args.js";
 
 export const ANTIGRAVITY_AGENT_USAGE =
   "usage: squad agent antigravity [--persona <name>] [--agy <bin>] [--prompt <text>]\n" +
   "                               [--ttl-minutes <n>] [--max-attempts <n>] [--no-resume]\n" +
   "                               [-- <extra args passed to `agy -p`>]";
-
-/** Cap on captured stdout so a chatty run cannot grow the supervisor without bound. */
-const MAX_CAPTURE_CHARS = 16 * 1024 * 1024;
 
 export interface AntigravityResult {
   outcome: RolloutOutcome;
@@ -38,25 +41,14 @@ export function antigravityJoinPrompt(persona: string): string {
 }
 
 /**
- * Read an `agy -p --output-format json` envelope. Parses the full trimmed JSON
- * first, falling back to the last non-empty line (tolerating NDJSON /
- * `stream-json` or banner noise) and never guessing on invalid JSON.
+ * Read an `agy -p --output-format json` envelope from a run's captured stdout
+ * (decoded by `parseJsonRecord`: the whole trimmed output, else its last
+ * non-empty line). Only a plain object counts, and nothing is guessed on
+ * invalid JSON.
  */
 export function parseAntigravityResult(stdout: string): AntigravityResult {
   const none: AntigravityResult = { outcome: "missing", conversationId: null };
-  const text = stdout.trim();
-  if (!text) return none;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const lines = text.split("\n").filter((l) => l.trim().length > 0);
-    try {
-      parsed = JSON.parse(lines[lines.length - 1]!);
-    } catch {
-      return none;
-    }
-  }
+  const parsed = parseJsonRecord(stdout);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return none;
   const rec = parsed as Record<string, unknown>;
   const conversationId =
@@ -115,14 +107,7 @@ function runAntigravityProcess(
   onSpawnError?: (err: NodeJS.ErrnoException) => void,
 ): Promise<number | null> {
   lastResult = { outcome: "missing", conversationId: null };
-  let captured = "";
-  return spawnSupervised("squad agent antigravity", bin, args, onSpawnError, {
-    onStdout: (chunk) => {
-      process.stdout.write(chunk);
-      captured += chunk.toString("utf8");
-      if (captured.length > MAX_CAPTURE_CHARS) captured = captured.slice(-MAX_CAPTURE_CHARS);
-    },
-  }).then((code) => {
+  return spawnSupervisedCapturing("squad agent antigravity", bin, args, onSpawnError).then(({ code, captured }) => {
     lastResult = parseAntigravityResult(captured);
     if (lastResult.conversationId) resumeConversationId = lastResult.conversationId;
     return code;

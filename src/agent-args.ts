@@ -1,6 +1,7 @@
 /**
  * The code every `squad agent <runtime>` adapter shares (#261): the one
- * flag/env parser, the supervised child-process launcher (#391), the
+ * flag/env parser, the supervised child-process launcher (#391), its
+ * stdout-capturing form and the result-record JSON decoder (#461), the
  * `--help` resume-flag probe and the best-effort wake-handle recorder (#443).
  *
  * An adapter supplies only what differs — default persona, the bin env var,
@@ -123,6 +124,64 @@ export function spawnSupervised(
     });
     child.on("close", (code) => resolve(code));
   });
+}
+
+/** Cap on captured stdout so a chatty run cannot grow the supervisor without bound. */
+const MAX_CAPTURE_CHARS = 16 * 1024 * 1024;
+
+/** What a capturing launch resolves with. */
+export interface CapturedRun {
+  /** The child's exit code; `null` when it could not be spawned. */
+  code: number | null;
+  /** At most the trailing `MAX_CAPTURE_CHARS` characters of the child's stdout. */
+  captured: string;
+}
+
+/**
+ * One supervised launch whose stdout is forwarded and captured — for the
+ * adapters that read a result record from the child's output (`claude`,
+ * `antigravity`). Every chunk is written through to stdout and appended to a
+ * buffer that keeps only its trailing `MAX_CAPTURE_CHARS` characters, so the
+ * buffer stays bounded and the final record survives. The exit code, the
+ * spawn-error reporting and `onSpawnError` hand-off are `spawnSupervised`'s.
+ */
+export function spawnSupervisedCapturing(
+  label: string,
+  bin: string,
+  args: string[],
+  onSpawnError?: (err: NodeJS.ErrnoException) => void,
+): Promise<CapturedRun> {
+  let captured = "";
+  return spawnSupervised(label, bin, args, onSpawnError, {
+    onStdout: (chunk) => {
+      process.stdout.write(chunk);
+      captured += chunk.toString("utf8");
+      if (captured.length > MAX_CAPTURE_CHARS) captured = captured.slice(-MAX_CAPTURE_CHARS);
+    },
+  }).then((code) => ({ code, captured }));
+}
+
+/**
+ * Decode the result record from captured stdout: the whole trimmed output
+ * when it is one JSON value, else its last non-empty line (NDJSON,
+ * `stream-json` or banner noise). `undefined` when neither parses, so a
+ * caller degrades to its own `missing` outcome rather than guessing. Any
+ * other value, including `null`, is what the JSON said; what counts as a
+ * usable record is the caller's rule.
+ */
+export function parseJsonRecord(stdout: string): unknown | undefined {
+  const text = stdout.trim();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const lines = text.split("\n").filter((l) => l.trim().length > 0);
+    try {
+      return JSON.parse(lines[lines.length - 1]!);
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 /**
