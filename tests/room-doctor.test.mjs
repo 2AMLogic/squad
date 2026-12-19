@@ -489,6 +489,65 @@ test("storage diagnostics flag uncompacted pre-0.19.50 node_revisions and recomm
   );
 });
 
+test("storage diagnostics ignore malformed and wrong-shape node_revisions when counting legacy snapshots", (t) => {
+  const { db, squad } = bareRoom(t);
+  const node = squad.nodeCreate({ title: "Damaged card", question: "Which snapshots are legacy?" });
+  squad.cardEvidenceAdd(node.id, "observation", "nøte-✓", "e".repeat(1024));
+  squad.cardEvidenceAdd(node.id, "observation", "plain-note", "f".repeat(1024));
+  squad.cardEvidenceAdd(node.id, "observation", "last-note", "g".repeat(1024));
+  const rows = db
+    .prepare("SELECT revision, content_json, ts FROM node_revisions WHERE card_id = ? ORDER BY revision")
+    .all(node.id);
+  assert.equal(rows.length, 4, "one revision per content change");
+
+  const legacySnapshot = ({ content_json }) => {
+    const stored = JSON.parse(content_json);
+    const evidence = db
+      .prepare("SELECT * FROM science_card_evidence WHERE card_id = ? AND id <= ? ORDER BY id")
+      .all(node.id, stored.evidence_cutoff);
+    const transitions = db
+      .prepare("SELECT * FROM science_card_transitions WHERE card_id = ? AND id <= ? ORDER BY id")
+      .all(node.id, stored.transition_cutoff);
+    return JSON.stringify({
+      card: stored.card,
+      dependencies: stored.dependencies,
+      artifacts: stored.artifacts,
+      evidence,
+      transitions,
+    });
+  };
+  const firstLegacy = legacySnapshot(rows[0]);
+  const utf8Legacy = legacySnapshot(rows[2]);
+  assert.ok(
+    Buffer.byteLength(utf8Legacy) > utf8Legacy.length,
+    "fixture must hold multi-byte UTF-8 so payload_bytes cannot pass as a character count",
+  );
+  const rewrite = db.prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ?");
+  rewrite.run(firstLegacy, node.id, rows[0].revision);
+  rewrite.run("{not json", node.id, rows[1].revision);
+  rewrite.run(utf8Legacy, node.id, rows[2].revision);
+  rewrite.run(JSON.stringify({ evidence: "not a list", transitions: [1] }), node.id, rows[3].revision);
+
+  const report = squad.roomDoctor();
+  assert.deepEqual(report.storage.uncompacted_revisions, {
+    count: 2,
+    total_revisions: 4,
+    payload_bytes: Buffer.byteLength(firstLegacy) + Buffer.byteLength(utf8Legacy),
+    oldest_ts: rows[0].ts,
+  });
+});
+
+test("storage diagnostics keep the empty-room report when no node revisions exist", (t) => {
+  const { squad } = bareRoom(t);
+  const report = squad.roomDoctor();
+  assert.deepEqual(report.storage.uncompacted_revisions, {
+    count: 0,
+    total_revisions: 0,
+    payload_bytes: 0,
+    oldest_ts: null,
+  });
+});
+
 test("storage diagnostics report prunable-message byte estimate and recommend squad prune", (t) => {
   const { db, squad } = bareRoom(t);
   const oldTs = new Date(Date.now() - 10 * 86_400_000).toISOString();
