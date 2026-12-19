@@ -9,6 +9,11 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-18
+
+- **PR #436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup
+- **Issue #433** (closed): [Epic #416] Phase 3: Add inbound safehouse mailbox sync with remote_event_id dedup
+
 ### 2026-12-17
 
 - **PR #450**: test: make concurrent search backfill sharing deterministic
