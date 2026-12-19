@@ -440,11 +440,11 @@ export function parseQueryArgs(args: string[]): ParsedQueryArgs {
   };
 }
 
-/** claim/release take exactly one path token; flags and stray words are usage errors. */
-function singlePathArg(args: string[], usage: string): string {
+/** Accept one nonblank positional argument. Uploads need the exact on-disk path. */
+function singlePathArg(args: string[], usage: string, { preserveWhitespace = false } = {}): string {
   if (args.length !== 1) throw new Error(usage);
-  const path = args[0].trim();
-  if (!path || path.startsWith("-")) throw new Error(usage);
+  const path = preserveWhitespace ? args[0] : args[0].trim();
+  if (!path.trim() || path.startsWith("-")) throw new Error(usage);
   return path;
 }
 
@@ -1851,7 +1851,7 @@ export async function runCli(argv: string[]): Promise<void> {
     // the room is opened, so a room with no safehouse config is left as is.
     const [action, ...args] = rest;
     if (action !== "put" && action !== "get") throw new Error(COMMAND_USAGE.blob);
-    const arg = singlePathArg(args, SUB_USAGE[`blob ${action}`]);
+    const arg = singlePathArg(args, SUB_USAGE[`blob ${action}`], { preserveWhitespace: action === "put" });
     const config = requireBlobTarget(blobConfigFromEnv(), action);
     const db = openDb();
     try {

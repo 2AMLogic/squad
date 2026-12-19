@@ -1315,7 +1315,10 @@ export async function runMcpServer(): Promise<void> {
         "name the resolved room.",
       inputSchema: z
         .object({
-          path: z.string().trim().min(1).describe("Path of the image file on this machine to upload"),
+          path: z
+            .string()
+            .regex(/\S/, "Image path cannot be blank")
+            .describe("Path of the image file on this machine to upload"),
         })
         .strict(),
     },

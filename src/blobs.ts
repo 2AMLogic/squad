@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, mkdtempSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -157,7 +157,8 @@ export interface ImageFile {
 export function readImageBytes(path: string, cap = MAX_BLOB_BYTES): Buffer {
   let descriptor: number;
   try {
-    descriptor = openSync(path, "r");
+    // A FIFO must reach the descriptor check below even when it has no writer.
+    descriptor = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (err) {
     throw new Error(`blob put: cannot read ${path}: ${withoutPath(err, path)}`);
   }
@@ -165,11 +166,11 @@ export function readImageBytes(path: string, cap = MAX_BLOB_BYTES): Buffer {
     const stat = fstatSync(descriptor);
     if (!stat.isFile()) throw new Error(`blob put: ${path} is not a regular file`);
     if (stat.size > cap) throw tooLarge(path, stat.size, cap);
-    const scratch = Buffer.allocUnsafe(Math.min(stat.size + 1, READ_CHUNK_BYTES));
+    const scratch = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, cap + 1));
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
-      const read = readSync(descriptor, scratch, 0, scratch.length, null);
+      const read = readSync(descriptor, scratch, 0, Math.min(scratch.length, cap - total + 1), null);
       if (read === 0) break;
       total += read;
       if (total > cap) throw tooLarge(path, total, cap);

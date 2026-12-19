@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -348,21 +349,29 @@ test("an image over 10 MiB, an empty file, a directory, a missing file and an un
   assert.deepEqual(refs(db), []);
 });
 
-test("the read is bounded to the cap even when the stat size understates the file", (t) => {
-  // /proc reports a size of 0 for a file that reads back more than that, so
-  // the stat check passes and only the bounded read can refuse.
-  const path = "/proc/version";
-  if (process.platform !== "linux" || !existsSync(path) || statSync(path).size !== 0)
-    return t.skip("needs a /proc file whose size understates its content");
-  const whole = readFileSync(path);
-  assert.ok(whole.length > 16);
+test("a file that grows after stat is read in chunks up to the cap plus one byte", (t) => {
+  const path = scratchFile(t, "growing.png", "");
+  const whole = png(Buffer.alloc(128 * 1024));
+  const read = fs.readSync;
+  let calls = 0;
+  t.mock.method(fs, "readSync", (...args) => {
+    if (++calls === 1) writeFileSync(path, whole);
+    assert.ok(calls <= 16, "reading 128 KiB should take only a handful of reads");
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
   assert.deepEqual(readImageBytes(path, whole.length), whole, "a cap at exactly the length reads the whole file");
+  truncateSync(path, 0);
+  calls = 0;
+  const cap = 96 * 1024;
   assert.throws(
-    () => readImageBytes(path, 8),
-    (err) => {
-      assert.match(err.message, /^blob put: \/proc\/version is 9 bytes, over the limit of 8 bytes; resize or recompress it first$/);
-      return true;
-    },
+    () => readImageBytes(path, cap),
+    { message: `blob put: ${path} is ${cap + 1} bytes, over the limit of ${cap} bytes; resize or recompress it first` },
   );
 });
 
@@ -787,12 +796,14 @@ test("squad blob put and squad blob get print the reference and the staged path"
   const daemon = await mockSafehoused(t);
   const root = mkdtempSync(join(tmpdir(), "squad-blob-cli-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const source = scratchFile(t, "cli.png", png("from the shell"));
+  const source = scratchFile(t, "cli.png ", png("from the shell"));
+  writeFileSync(source.trimEnd(), png("different image"));
 
   const put = await cli(["blob", "put", source], cliEnv(join(root, "repo", ".squad"), daemon));
   assert.equal(put.status, 0, put.stdout + put.stderr);
   const reference = JSON.parse(put.stdout);
   assert.equal(reference.sha256, sha256(png("from the shell")));
+  assert.equal(reference.filename, "cli.png");
   assert.equal(reference.deduplicated, false);
 
   const got = await cli(["blob", "get", reference.sha256], cliEnv(join(root, "repo", ".squad"), daemon));
@@ -807,6 +818,18 @@ test("squad blob put and squad blob get print the reference and the staged path"
   assert.equal(daemon.uploads().length, 1);
 });
 
+test("squad blob put rejects a named pipe with no writer", { skip: process.platform === "win32" }, async (t) => {
+  const daemon = await mockSafehoused(t);
+  const root = mkdtempSync(join(tmpdir(), "squad-blob-fifo-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pipe = join(root, "input");
+  execFileSync("mkfifo", [pipe]);
+  const result = await cli(["blob", "put", pipe], cliEnv(join(root, ".squad"), daemon));
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /is not a regular file/);
+  assert.equal(daemon.requests.length, 0);
+});
+
 test("squad blob refuses bad usage and an unconfigured room without creating anything", async (t) => {
   const daemon = await mockSafehoused(t);
   const root = mkdtempSync(join(tmpdir(), "squad-blob-cli-bad-"));
@@ -817,6 +840,7 @@ test("squad blob refuses bad usage and an unconfigured room without creating any
     [["blob", "list"], /^squad: usage: squad blob put <path> \| squad blob get <sha256>\n$/],
     [["blob", "put"], /^squad: usage: squad blob put <path>  \(upload a PNG, JPEG, WebP or GIF of at most 10 MiB to this room's safehouse room; prints the SHA-256 to reference it by\)\n$/],
     [["blob", "put", "--json", source], /^squad: usage: squad blob put <path>  \(upload a PNG/],
+    [["blob", "put", "   "], /^squad: usage: squad blob put <path>  \(upload a PNG/],
     [["blob", "get"], /^squad: usage: squad blob get <sha256>  \(fetch a stored image into a private temporary directory; prints its path\)\n$/],
     [["blob", "get", "not-a-digest"], /^squad: blob get: "not-a-digest" is not a SHA-256 digest \(64 hexadecimal characters\)\n$/],
   ]) {
@@ -848,7 +872,8 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
     await Promise.allSettled(clients.map((client) => client.close()));
     rmSync(root, { recursive: true, force: true });
   });
-  const source = scratchFile(t, "tool.png", png("through MCP"));
+  const source = scratchFile(t, "tool.png ", png("through MCP"));
+  writeFileSync(source.trimEnd(), png("different image"));
   const connect = async (daemonForRoom) => {
     const client = new Client({ name: "blob-test", version: "1" });
     clients.push(client);
@@ -870,6 +895,7 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
   assert.ok(!put.isError, JSON.stringify(put));
   const reference = JSON.parse(put.content[0].text);
   assert.equal(reference.sha256, sha256(png("through MCP")));
+  assert.equal(reference.filename, "tool.png");
   assert.equal(reference.event_id, "$img_1");
 
   const got = await client.callTool({ name: "squad_blob_get", arguments: { sha256: reference.sha256 } });
@@ -878,10 +904,13 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
   assert.ok(readFileSync(result.path).equals(png("through MCP")));
   rmSync(dirname(result.path), { recursive: true, force: true });
 
+  const blank = await client.callTool({ name: "squad_blob_put", arguments: { path: "   " } });
+  assert.equal(blank.isError, true);
+  assert.match(blank.content[0].text, /Image path cannot be blank/);
+
   // Unknown arguments and bad digests are tool errors, as for every other tool.
   for (const [name, args] of [
     ["squad_blob_put", { path: source, filename: "x.png" }],
-    ["squad_blob_put", { path: "   " }],
     ["squad_blob_get", { sha256: "nope" }],
     ["squad_blob_get", { hash: reference.sha256 }],
   ]) {
