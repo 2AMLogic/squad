@@ -29,7 +29,13 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { canonicalRoomDir, openExistingRoom, READABLE_SCHEMA_VERSIONS, ROOM_TABLES } from "./db.js";
+import {
+  canonicalRoomDir,
+  openExistingRoom,
+  READABLE_SCHEMA_VERSIONS,
+  ROOM_TABLES,
+  ROOM_TABLES_BEFORE_BLOB_REFS,
+} from "./db.js";
 import * as board from "./board.js";
 import {
   backlog,
@@ -2168,7 +2174,9 @@ export class Squad {
    *  - this room is not empty (any ROOM_TABLES row already present) --
    *    import is not a merge; run `squad clear` first
    *
-   * On success, every row in every ROOM_TABLES table is copied with its id.
+   * On success, rows from the source version's room tables are copied with their ids.
+   * Image references (blob_refs) travel with the room like any other table;
+   * a v11 or v12 export predates them and imports with no references.
    * Safehouse provenance in the export is restored and known Matrix
    * redactions are reapplied. SQLite's AUTOINCREMENT bookkeeping picks up from the
    * imported max id per table, so a post-import `squad send` etc. can never
@@ -2208,7 +2216,13 @@ export class Squad {
           }[]
         ).map((r) => r.name),
       );
-      const requiredTables = srcVersion === 11 ? ROOM_TABLES : [...ROOM_TABLES, "safehouse_events"];
+      // SQLite backs up the whole database. An older build can leave newer
+      // tables on disk even after clearing all the room state it recognizes.
+      const sourceRoomTables = srcVersion < 13 ? ROOM_TABLES_BEFORE_BLOB_REFS : ROOM_TABLES;
+      const requiredTables = [
+        ...sourceRoomTables,
+        ...(srcVersion >= 12 ? ["safehouse_events"] : []),
+      ];
       const missing = requiredTables.filter((t) => !srcTables.has(t));
       if (missing.length > 0) {
         throw new Error(`squad import: ${srcPath} is not a squad export (missing table(s): ${missing.join(", ")})`);
@@ -2223,14 +2237,14 @@ export class Squad {
             `(${existing.map((c) => `${c.table}: ${c.n}`).join(", ")}) -- run 'squad clear' first`,
         );
       }
-      const counts: Record<string, number> = {};
+      const counts: Record<string, number> = Object.fromEntries(ROOM_TABLES.map((t) => [t, 0]));
       this.db.exec("BEGIN");
       try {
         // Start the derived FTS5 indexes clean so the AFTER INSERT triggers
         // populate them cleanly even if stale index entries survived an empty
         // room.
         this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
-        for (const t of ROOM_TABLES) {
+        for (const t of sourceRoomTables) {
           this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }

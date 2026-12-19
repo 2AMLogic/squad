@@ -13,10 +13,35 @@ import { join } from "node:path";
 // the CLI's `export`/`import` subcommands call) rather than the CLI, so
 // assertions can inspect row counts/content precisely.
 
-const { openDb, ROOM_TABLES, SCHEMA_VERSION } = await import("../dist/db.js");
+const { openDb, openDbReadOnly, ROOM_TABLES, SCHEMA_VERSION } = await import("../dist/db.js");
 const { Squad, receiveCrossRoomRequest } = await import("../dist/core.js");
 
 const tmpDirs = [];
+
+const REFERENCE = {
+  sha256: "",
+  room_id: "!fleet:example.org",
+  event_id: "",
+  size: 1234,
+  content_type: "image/png",
+  filename: "plot.png",
+  created_ts: "2026-12-18T00:00:00.000Z",
+};
+
+/** One image reference, written as `squad blob put` records it. */
+function insertRef(db, eventId, sha256, roomId = REFERENCE.room_id) {
+  const { created_ts, size, content_type, filename } = REFERENCE;
+  db.prepare(
+    "INSERT INTO blob_refs (sha256, room_id, event_id, size, content_type, filename, created_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(sha256, roomId, eventId, size, content_type, filename, created_ts);
+  return { ...REFERENCE, sha256, room_id: roomId, event_id: eventId };
+}
+
+const readRefs = (db) =>
+  db
+    .prepare("SELECT sha256, room_id, event_id, size, content_type, filename, created_ts FROM blob_refs ORDER BY sha256")
+    .all()
+    .map((row) => ({ ...row }));
 
 /** A fresh, isolated room directory + its open Squad(db, persona). */
 function freshRoom(persona = "claude") {
@@ -126,6 +151,9 @@ test("round-trip export -> import preserves row counts and content across every 
       "b".repeat(40),
       outlineAttempt.id,
     );
+  // blob_refs (#454): storage fixture only; real transfers over the safehouse
+  // socket are covered in tests/blob.test.mjs.
+  const stored = insertRef(src.db, "$stored", "a".repeat(64));
   src.squad.stewardTick();
   src.squad.integrationUnset(1);
   const beforeAttempts = src.squad.integrationAttempts();
@@ -147,6 +175,7 @@ test("round-trip export -> import preserves row counts and content across every 
   const codexMsg = beforeMessages.find((m) => m.body === "hi back from codex");
   assert.notEqual(claudeMsg.session_id, codexMsg.session_id);
   const beforeCards = src.db.prepare("SELECT * FROM science_cards ORDER BY id").all();
+  const beforeRefs = readRefs(src.db);
 
   const exportDir = mkdtempSync(join(tmpdir(), "squad-export-file-"));
   tmpDirs.push(exportDir);
@@ -178,6 +207,7 @@ test("round-trip export -> import preserves row counts and content across every 
   );
   const afterCards = dest.db.prepare("SELECT * FROM science_cards ORDER BY id").all();
   assert.deepEqual(afterCards, beforeCards, "science card content preserved verbatim");
+  assert.deepEqual(readRefs(dest.db), [stored], "image references round-trip verbatim, ids included");
 
   // Imported rows keep their original ids, and AUTOINCREMENT correctly
   // resumes past the imported max id (no collision on a post-import write).
@@ -281,7 +311,7 @@ test("import rejects a schema-9 export (pre-session_id messages) with the clear 
   const dest = freshRoom("claude");
   assert.throws(
     () => dest.squad.importRoom(exportPath),
-    /schema version mismatch \(export is v9, this squad build expects v11 or v12\)/,
+    /schema version mismatch \(export is v9, this squad build expects v11 or v12 or v13\)/,
   );
   for (const t of ROOM_TABLES) {
     assert.equal(dest.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n, 0, `${t} untouched after rejected import`);
@@ -303,11 +333,100 @@ test("Safehouse provenance is required for v12 exports and optional for legacy v
     `);
     assert.throws(() => dest.squad.importRoom(path), /missing table\(s\): safehouse_events/);
     assert.equal(dest.db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+    backup.exec("PRAGMA user_version = 12");
+    assert.throws(() => dest.squad.importRoom(path), /missing table\(s\): safehouse_events/);
+    assert.equal(dest.db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
     backup.exec("PRAGMA user_version = 11");
-    assert.equal(dest.squad.importRoom(path).messages, 1);
+    const legacy = dest.squad.importRoom(path);
+    assert.equal(legacy.messages, 1);
     assert.equal(dest.db.prepare("SELECT body FROM messages").get().body, "before Safehouse");
   } finally {
     backup.close();
+  }
+});
+
+test("image references are required of v13 exports, and a v11 or v12 export imports without them", async () => {
+  const source = freshRoom();
+  source.squad.send("before image references");
+  insertRef(source.db, "$pre existing", "c".repeat(64));
+  const path = join(source.dir, "backup.db");
+  await source.squad.exportRoom(path);
+  const backup = new DatabaseSync(path);
+  try {
+    // Neither older version had the table.
+    backup.exec("DROP TABLE blob_refs");
+    assert.throws(() => freshRoom().squad.importRoom(path), /missing table\(s\): blob_refs/);
+
+    for (const version of [12, 11]) {
+      backup.exec(`PRAGMA user_version = ${version}`);
+      if (version === 11)
+        backup.exec("DROP TRIGGER safehouse_events_detach_message; DROP TRIGGER safehouse_events_reused_id; DROP TABLE safehouse_events");
+      const dest = freshRoom();
+      const counts = dest.squad.importRoom(path);
+      assert.equal(counts.messages, 1, `a v${version} export imports`);
+      assert.equal(counts.blob_refs, 0, `a v${version} export is reported as holding no references`);
+      assert.deepEqual(readRefs(dest.db), [], `v${version}: empty reference state`);
+    }
+  } finally {
+    backup.close();
+  }
+});
+
+for (const version of [11, 12]) {
+  test(`a v${version} backup with a leftover blob_refs table imports no image references`, async () => {
+    const source = freshRoom();
+    source.squad.send("keep this message");
+    insertRef(source.db, "$stale", "a".repeat(64));
+    // Model an older CLI reopening a newer database. Its backup retains tables the older CLI never managed.
+    source.db.exec(`PRAGMA user_version = ${version}`);
+    const path = join(source.dir, "backup.db");
+    await source.squad.exportRoom(path);
+
+    const dest = freshRoom();
+    const counts = dest.squad.importRoom(path);
+    assert.equal(counts.messages, 1);
+    assert.equal(counts.blob_refs, 0);
+    assert.deepEqual(readRefs(dest.db), []);
+  });
+}
+
+test("image references are room state: clear empties them, they travel alone, and a room holding only them is not empty", async () => {
+  const src = freshRoom("claude");
+  const only = insertRef(src.db, "$only", "b".repeat(64));
+  const counts = Object.fromEntries(ROOM_TABLES.map((t) => [t, t === "blob_refs" ? 1 : 0]));
+  const path = join(src.dir, "refs-only.db");
+  assert.deepEqual(await src.squad.exportRoom(path), counts, "a room with no messages still exports its references");
+
+  const dest = freshRoom("claude");
+  assert.deepEqual(dest.squad.importRoom(path), counts);
+  assert.deepEqual(readRefs(dest.db), [only]);
+  assert.throws(() => dest.squad.importRoom(path), /refusing to import into a non-empty room \(blob_refs: 1\)/);
+
+  dest.squad.clear();
+  assert.deepEqual(readRefs(dest.db), [], "clear wipes the references with the rest of the room");
+  assert.deepEqual(dest.squad.importRoom(path), counts);
+});
+
+test("opening a v12 room adds blob_refs and stamps v13 without touching its rows; only v11 to v13 are readable", () => {
+  const { db } = freshRoom("claude");
+  db.prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('claude', 'chat', 'older room', '2026-01-01T00:00:00.000Z')").run();
+  db.exec("DROP TABLE blob_refs; PRAGMA user_version = 12");
+  db.close();
+
+  const v12 = openDbReadOnly();
+  assert.equal(v12.prepare("PRAGMA user_version").get().user_version, 12);
+  v12.close();
+  const reopened = openDb();
+  try {
+    assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+    assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "older room");
+    assert.equal(reopened.prepare("SELECT COUNT(*) AS n FROM blob_refs").get().n, 0);
+    for (const version of [10, SCHEMA_VERSION + 1]) {
+      reopened.exec(`PRAGMA user_version = ${version}`);
+      assert.throws(() => openDbReadOnly(), /cannot be inspected by this build/);
+    }
+  } finally {
+    reopened.close();
   }
 });
 
