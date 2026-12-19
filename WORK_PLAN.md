@@ -3,7 +3,7 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T23:28:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T01:58:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -38,7 +38,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#454**: Add content-addressed encrypted image artifact put/get over Safehouse
+_None._
 
 ## PRs Awaiting Review
 
@@ -58,11 +58,11 @@ Issues carrying `loom:curated`.
 
 - **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
 - **#406**: tests/runtime-setup.test.mjs:116 fails on CI (not locally): doctor exits 1 because the antigravity stanza's empty args resolve to an absent release runtime *(curated)* *(held)*
-- **#454**: Add content-addressed encrypted image artifact put/get over Safehouse *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#453**: [Epic #416] Phase 4: Content-addressed encrypted blob offload for large artifacts and snapshots *(architect)* *(held)*
+- **#461**: Share stdout capture and JSON decoding across Claude and Antigravity adapters *(hermit)*
 
 ## Epics
 
@@ -76,11 +76,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 3 |
-| Architect / Hermit proposals | 1 |
+| Curated | 2 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 1 |
 <!-- guide:plan-body:end -->
