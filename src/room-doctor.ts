@@ -398,17 +398,6 @@ export function formatBytes(bytes: number): string {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
-function isLegacyRevisionJson(contentJson: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(contentJson);
-    if (!parsed || typeof parsed !== "object") return false;
-    const candidate = parsed as { evidence?: unknown; transitions?: unknown };
-    return Array.isArray(candidate.evidence) && Array.isArray(candidate.transitions);
-  } catch {
-    return false;
-  }
-}
-
 function inspectUncompactedRevisions(db: DatabaseSync): UncompactedRevisionsReport {
   const totals = db
     .prepare("SELECT COUNT(*) AS n FROM node_revisions")
@@ -417,39 +406,24 @@ function inspectUncompactedRevisions(db: DatabaseSync): UncompactedRevisionsRepo
   if (total_revisions === 0) {
     return { count: 0, total_revisions: 0, payload_bytes: 0, oldest_ts: null };
   }
-  try {
-    const row = db
-      .prepare(
-        `SELECT COUNT(*) AS count,
-                COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS payload_bytes,
-                MIN(ts) AS oldest_ts
-           FROM node_revisions
-          WHERE json_valid(content_json)
-            AND json_type(content_json, '$.evidence') = 'array'
-            AND json_type(content_json, '$.transitions') = 'array'`,
-      )
-      .get() as { count: number; payload_bytes: number; oldest_ts: string | null };
-    return {
-      count: Number(row.count),
-      total_revisions,
-      payload_bytes: Number(row.payload_bytes),
-      oldest_ts: row.oldest_ts ?? null,
-    };
-  } catch {
-    const stmt = db.prepare(
-      "SELECT content_json, LENGTH(CAST(content_json AS BLOB)) AS bytes, ts FROM node_revisions",
-    );
-    let count = 0;
-    let payload_bytes = 0;
-    let oldest_ts: string | null = null;
-    for (const row of stmt.iterate() as Iterable<{ content_json: string; bytes: number; ts: string }>) {
-      if (!isLegacyRevisionJson(row.content_json)) continue;
-      count += 1;
-      payload_bytes += Number(row.bytes);
-      if (oldest_ts === null || row.ts < oldest_ts) oldest_ts = row.ts;
-    }
-    return { count, total_revisions, payload_bytes, oldest_ts };
-  }
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count,
+              COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS payload_bytes,
+              MIN(ts) AS oldest_ts
+         FROM node_revisions
+        WHERE CASE WHEN json_valid(content_json)
+                  THEN json_type(content_json, '$.evidence') ELSE 0 END = 'array'
+          AND CASE WHEN json_valid(content_json)
+                  THEN json_type(content_json, '$.transitions') ELSE 0 END = 'array'`,
+    )
+    .get() as { count: number; payload_bytes: number; oldest_ts: string | null };
+  return {
+    count: Number(row.count),
+    total_revisions,
+    payload_bytes: Number(row.payload_bytes),
+    oldest_ts: row.oldest_ts ?? null,
+  };
 }
 
 function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessagesReport {
