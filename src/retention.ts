@@ -140,14 +140,8 @@ export interface PruneReport {
   deliveries: number;
   /** Claims whose holder has been gone longer than the cutoff. */
   claims: Array<{ path: string; persona: string }>;
-  kept: {
+  kept: KeptMessages & {
     messages: number;
-    /** Old `kind = 'handoff'` messages kept by the default handoff exemption. */
-    handoffs: number;
-    /** Old messages kept because a cross-room reply is still awaiting delivery. */
-    pending_deliveries: number;
-    /** Old messages kept because a relay target has not shipped them yet. */
-    unshipped: number;
     open_goals: number;
     claims: number;
     open_reviews: number;
@@ -233,6 +227,68 @@ export function prunableMessageSql(includeHandoffs = false): string {
 }
 
 /**
+ * A relay target's high-water mark: messages above the lowest one have not
+ * reached every configured endpoint yet. That is the lowest
+ * `relay_cursors.last_message_id`, or `Number.MAX_SAFE_INTEGER` when no
+ * target is configured: the id bound a prunable message must not exceed.
+ */
+export function relayFloor(db: DatabaseSync): number {
+  const lowest = (
+    db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
+  ).m;
+  return lowest ?? Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Old messages the prune exemptions keep, each counted once under the rule
+ * that holds it. The rules overlap, so they are applied in order: a pending
+ * delivery outranks the relay cursor ({@link relayFloor}), which outranks the
+ * handoff exemption.
+ */
+export interface KeptMessages {
+  /** Old `kind = 'handoff'` messages kept by the default handoff exemption. */
+  handoffs: number;
+  /** Old messages kept because a cross-room reply is still awaiting delivery. */
+  pending_deliveries: number;
+  /** Old messages kept because a relay target has not shipped them yet. */
+  unshipped: number;
+}
+
+/**
+ * The old messages (`ts` before `cutoff`) each prune exemption keeps; see
+ * {@link KeptMessages}. Read-only, and the one place the prune report and
+ * the room doctor both count what a prune keeps, so the doctor's explanation
+ * cannot drift from what `squad prune` does.
+ */
+export function keptMessageCounts(
+  db: DatabaseSync,
+  cutoff: string,
+  floor: number,
+  includeHandoffs = false,
+): KeptMessages {
+  const pending_deliveries = count(
+    db,
+    `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND ${PENDING_DELIVERY_SQL}`,
+    cutoff,
+  );
+  const unshipped = count(
+    db,
+    `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id > ?`,
+    cutoff,
+    floor,
+  );
+  const handoffs = includeHandoffs
+    ? 0
+    : count(
+        db,
+        `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id <= ? AND m.kind = 'handoff'`,
+        cutoff,
+        floor,
+      );
+  return { handoffs, pending_deliveries, unshipped };
+}
+
+/**
  * `squad prune` (#404): delete what has aged out of live collaboration.
  *
  * Deletes, older than the cutoff:
@@ -273,10 +329,7 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
   try {
     // A relay target's high-water mark: messages above the lowest one have
     // not reached every configured endpoint yet.
-    const relayFloor = (
-      db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
-    ).m;
-    const floor = relayFloor ?? Number.MAX_SAFE_INTEGER;
+    const floor = relayFloor(db);
     const prunable = prunableMessageSql(includeHandoffs);
 
     const messages = count(db, `SELECT COUNT(*) AS n FROM messages m WHERE ${prunable}`, cutoff, floor);
@@ -303,25 +356,7 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
         WHERE status = 'delivered' AND COALESCE(delivered_ts, created_ts) < ?`,
       cutoff,
     );
-    const keptPending = count(
-      db,
-      `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND ${PENDING_DELIVERY_SQL}`,
-      cutoff,
-    );
-    const unshipped = count(
-      db,
-      `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id > ?`,
-      cutoff,
-      floor,
-    );
-    const keptHandoffs = includeHandoffs
-      ? 0
-      : count(
-          db,
-          `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id <= ? AND m.kind = 'handoff'`,
-          cutoff,
-          floor,
-        );
+    const kept = keptMessageCounts(db, cutoff, floor, includeHandoffs);
     const claims = expiredClaims(db, cutoff, nowMs);
 
     if (!dryRun) {
@@ -350,9 +385,7 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
       claims: claims.map((c) => ({ path: c.path, persona: c.persona })),
       kept: {
         messages: dryRun ? totalMessages - messages : totalMessages,
-        handoffs: keptHandoffs,
-        pending_deliveries: keptPending,
-        unshipped,
+        ...kept,
         open_goals: count(db, "SELECT COUNT(*) AS n FROM goals WHERE status = 'open'"),
         claims: count(db, "SELECT COUNT(*) AS n FROM claims") - (dryRun ? claims.length : 0),
         open_reviews: count(

@@ -32,7 +32,7 @@ const {
   parseHandoff,
 } = await import("../dist/handoff.js");
 const { ensureSearchIndex, searchRoom } = await import("../dist/search.js");
-const { formatPruneReport, prunableMessageSql } = await import("../dist/retention.js");
+const { formatPruneReport, prunableMessageSql, relayFloor, retentionMs } = await import("../dist/retention.js");
 const { formatRoomDoctorReport } = await import("../dist/room-doctor.js");
 const { parseHandoffSendArgs, parsePruneArgs, SUB_USAGE } = await import("../dist/cli.js");
 const { runWait } = await import("../dist/wait.js");
@@ -539,24 +539,59 @@ test("handoff artifacts do not direct wait, inbox, or waker activity", async () 
   assert.notEqual(r.next.kind, "reply");
 });
 
-test("prune and the doctor count the same rows as prunable, handoffs aside", () => {
+test("prune and the doctor count the same rows as prunable, handoffs aside", (t) => {
   const { db, bob } = seededRoom();
-  const floor = () =>
-    db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get().m ?? Number.MAX_SAFE_INTEGER;
+  const heldBelow = bob.send("aged handoff below the relay floor, held for delivery", "handoff");
+  const shipped = bob.send("aged handoff the relay shipped", "handoff");
+  const heldAbove = bob.send("aged handoff above the relay floor, held for delivery", "handoff");
+  const lagging = bob.send("aged handoff the relay has not shipped", "handoff");
+  const pending = db.prepare(
+    `INSERT INTO route_deliveries (delivery_id, request_id, message_id, dest_room, recipient, status, created_ts)
+     VALUES (?, 'r1', ?, '/elsewhere', 'far', 'pending', ?)`,
+  );
+  pending.run("d1", heldBelow.id, ago(10));
+  pending.run("d2", heldAbove.id, ago(10));
+  // The relay shipped up to `shipped`: `heldAbove` and `lagging` sit above its floor.
+  db.prepare("INSERT INTO relay_cursors (target, last_message_id) VALUES ('https://collector/v1/logs', ?)").run(shipped.id);
+  // Only these four: seededRoom's fresh rows carry the lower ids.
+  db.prepare("UPDATE messages SET ts = ? WHERE id IN (?, ?, ?, ?)").run(
+    ago(10),
+    heldBelow.id,
+    shipped.id,
+    heldAbove.id,
+    lagging.id,
+  );
+  // One clock and one window for both reports: the doctor reads Date.now(), prune takes nowMs.
+  const nowMs = Date.now();
+  t.mock.method(Date, "now", () => nowMs);
   const count = (includeHandoffs) =>
     db
       .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${prunableMessageSql(includeHandoffs)}`)
-      .get(new Date(Date.now() - 3 * DAY).toISOString(), floor()).n;
-  assert.deepEqual([count(false), count(true)], [2, 4], "only --include-handoffs makes the handoffs prunable");
+      .get(new Date(nowMs - 3 * DAY).toISOString(), relayFloor(db)).n;
+  assert.deepEqual([count(false), count(true)], [2, 5], "only --include-handoffs makes the handoffs prunable");
 
   const report = bob.roomDoctor();
   const prunable = report.storage.prunable_messages;
+  const dry = bob.prune({ olderThanMs: retentionMs(), dryRun: true, nowMs });
   assert.equal(prunable.count, 2, "the estimate is what a plain squad prune removes");
   assert.deepEqual(
-    [prunable.kept_pending_deliveries, prunable.kept_unshipped, prunable.kept_handoffs],
-    [0, 0, 2],
+    [
+      prunable.count,
+      prunable.kept_pending_deliveries,
+      prunable.kept_unshipped,
+      prunable.kept_handoffs,
+    ],
+    [dry.messages, dry.kept.pending_deliveries, dry.kept.unshipped, dry.kept.handoffs],
+    "the doctor explains what a prune keeps, row for row",
   );
-  assert.match(formatRoomDoctorReport(report), /held: 2 handoffs/);
+  // heldBelow is pending before it is a handoff; heldAbove is pending before
+  // the relay holds it; lagging is the relay's before it is a handoff.
+  assert.deepEqual(
+    [prunable.kept_pending_deliveries, prunable.kept_unshipped, prunable.kept_handoffs],
+    [2, 1, 3],
+    "each kept row is counted once, under the rule that kept it",
+  );
+  assert.match(formatRoomDoctorReport(report), /held: 3 handoffs, 2 pending delivery, 1 unshipped/);
 });
 
 // --- export / import -------------------------------------------------------
