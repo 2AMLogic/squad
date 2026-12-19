@@ -9,6 +9,15 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #460**: refactor: share kept-message counts between room doctor and prune
+- **PR #458**: fix: surface inbound sync failures and keep bare tag bodies intact
+- **PR #457**: feat: add content-addressed image blob put and get over Safehouse
+- **Issue #459** (closed): Share retained-message count queries between room doctor and prune
+- **Issue #444** (closed): Make tests/relay-cli.test.mjs hermetic against agent-harness env markers, plus two inbound-sync nits
+- **Issue #454** (closed): Add content-addressed encrypted image artifact put/get over Safehouse
+
 ### 2026-12-18
 
 - **PR #436**: feat: add inbound safehouse mailbox sync with remote_event_id dedup
@@ -319,4 +328,3 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **PR #169**: feat(cli): add squad read --unread and send unread notice
 - **Issue #166** (closed): `squad send` (CLI) hides peer replies; agents miss messages when the MCP server is down
 - **PR #153**: chore(deps): bump @modelcontextprotocol/sdk from 1.30.0 to 1.31.0
-
