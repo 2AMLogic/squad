@@ -60,6 +60,7 @@ async function mockSafehoused(t, opts = {}) {
     members: { ok: true, room_id: ROOM_ID, members: [] },
     listing: { ok: true, rooms: [{ room_id: ROOM_ID, name: "Fleet", encrypted: true }] },
     personas: opts.personas ?? ["squad"],
+    onHello: null,
     /** How `send_image` is answered once the daemon's own validation passed: "ack", "reject", "hang", "drop", or "loseAck" (stored, then the socket closes before the reply). */
     image: "ack",
     imageError: "sending image to room: M_UNKNOWN",
@@ -106,17 +107,22 @@ async function mockSafehoused(t, opts = {}) {
     };
     const later = (answer) => (state.delay ? setTimeout(answer, state.delay) : answer());
     if (req.op === "hello") {
-      if (state.personas.includes(req.persona))
-        reply({
-          ok: true,
-          user_id: "@safehoused:example.org",
-          device_id: "DEVICEID",
-          known_types: ["chat", "handoff", "digest"],
-          version: "0.0.0",
-          ops: ["hello", "members", "list_rooms", "send", "send_image", "fetch_media", "check"],
-        });
-      else
-        reply({ ok: false, error: `persona ${JSON.stringify(req.persona)} not in allowlist (config \`personas\`)` });
+      const answer = () => {
+        if (sock.destroyed) return;
+        if (state.personas.includes(req.persona))
+          reply({
+            ok: true,
+            user_id: "@safehoused:example.org",
+            device_id: "DEVICEID",
+            known_types: ["chat", "handoff", "digest"],
+            version: "0.0.0",
+            ops: ["hello", "members", "list_rooms", "send", "send_image", "fetch_media", "check"],
+          });
+        else
+          reply({ ok: false, error: `persona ${JSON.stringify(req.persona)} not in allowlist (config \`personas\`)` });
+      };
+      if (state.onHello) state.onHello(sock, answer);
+      else answer();
       return;
     }
     if (req.op === "members") return reply(state.members);
@@ -862,31 +868,27 @@ test("squad blob refuses bad usage and an unconfigured room without creating any
   assert.equal(existsSync(dirname(absent)), false);
 });
 
-test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", async (t) => {
+async function connectBlobMcp(t, env) {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const client = new Client({ name: "blob-test", version: "1" });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [CLI],
+    env: { ...env, SQUAD_PERSONA: "reader" },
+    stderr: "pipe",
+  }));
+  return client;
+}
+
+test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", async (t) => {
   const daemon = await mockSafehoused(t);
   const root = mkdtempSync(join(tmpdir(), "squad-blob-mcp-"));
-  const clients = [];
-  t.after(async () => {
-    await Promise.allSettled(clients.map((client) => client.close()));
-    rmSync(root, { recursive: true, force: true });
-  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = scratchFile(t, "tool.png ", png("through MCP"));
   writeFileSync(source.trimEnd(), png("different image"));
-  const connect = async (daemonForRoom) => {
-    const client = new Client({ name: "blob-test", version: "1" });
-    clients.push(client);
-    await client.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: [CLI],
-        env: { ...cliEnv(join(root, "room", ".squad"), daemonForRoom), SQUAD_PERSONA: "reader" },
-        stderr: "pipe",
-      }),
-    );
-    return client;
-  };
+  const connect = (daemonForRoom) => connectBlobMcp(t, cliEnv(join(root, "room", ".squad"), daemonForRoom));
 
   const client = await connect(daemon);
   const { tools } = await client.listTools();
@@ -927,3 +929,44 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
   assert.equal(unconfigured.isError, true, JSON.stringify(unconfigured));
   assert.match(unconfigured.content[0].text, /^blob put: no safehouse target is configured for this room\. Set SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM/);
 });
+
+for (const action of ["put", "get"]) {
+  test(`MCP cancels squad_blob_${action} during the Safehouse handshake`, { timeout: 10_000 }, async (t) => {
+    const daemon = await mockSafehoused(t);
+    const { root, dir, db } = room(t);
+    const staging = mkdtempSync(join(root, "staging-"));
+    const path = scratchFile(t, "cancel.png", png());
+    let args = { path };
+    if (action === "get") {
+      const ref = await putBlob(db, configFor(daemon), path);
+      args = { sha256: ref.sha256 };
+    }
+    const initialRefs = refs(db);
+    daemon.requests.length = 0;
+
+    const hello = Promise.withResolvers();
+    daemon.state.onHello = (socket, reply) => {
+      const closed = new Promise((resolve) => socket.once("close", resolve));
+      hello.resolve({ reply, closed });
+    };
+    const client = await connectBlobMcp(t, { ...cliEnv(dir, daemon), TMPDIR: staging });
+    const controller = new AbortController();
+    const cancelled = assert.rejects(
+      client.callTool({ name: `squad_blob_${action}`, arguments: args }, undefined, { signal: controller.signal }),
+      /cancel blob transfer/,
+    );
+
+    const { reply, closed } = await hello.promise;
+    controller.abort(new Error("cancel blob transfer"));
+    await cancelled;
+    // The ping round trip lets the server process cancellation before the daemon answers hello.
+    await client.ping();
+    reply();
+    await closed;
+
+    assert.equal(daemon.uploads().length, 0);
+    assert.equal(daemon.fetches().length, 0);
+    assert.deepEqual(refs(db), initialRefs);
+    assert.deepEqual(readdirSync(staging), []);
+  });
+}

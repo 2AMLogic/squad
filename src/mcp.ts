@@ -1322,7 +1322,7 @@ export async function runMcpServer(): Promise<void> {
         })
         .strict(),
     },
-    async ({ path }) => json(await putBlob(handle!.db, blobConfigFromEnv(), path)),
+    async ({ path }, extra) => json(await putBlob(handle!.db, blobConfigFromEnv(), path, { signal: extra.signal })),
   );
 
   server.registerTool(
@@ -1346,7 +1346,7 @@ export async function runMcpServer(): Promise<void> {
         })
         .strict(),
     },
-    async ({ sha256 }) => json(await getBlob(handle!.db, blobConfigFromEnv(), sha256)),
+    async ({ sha256 }, extra) => json(await getBlob(handle!.db, blobConfigFromEnv(), sha256, { signal: extra.signal })),
   );
 
   const transport = new StdioServerTransport();
