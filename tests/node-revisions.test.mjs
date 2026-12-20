@@ -175,6 +175,62 @@ function watchPayloads(db) {
   };
 }
 
+function watchWrites(db) {
+  const exec = db.exec.bind(db);
+  const counts = { begun: 0 };
+  db.exec = (sql) => {
+    if (sql === "BEGIN IMMEDIATE") counts.begun++;
+    return exec(sql);
+  };
+  return {
+    counts,
+    restore: () => {
+      db.exec = exec;
+    },
+  };
+}
+
+const SCRATCH_CARD = 9001;
+const insertRevision = (db) =>
+  db.prepare("INSERT INTO node_revisions VALUES (?, ?, ?, NULL, NULL, '2026-01-01T00:00:00.000Z', 'edited')");
+const compactRow = (card, revision) =>
+  JSON.stringify({
+    card: { card, revision },
+    dependencies: [],
+    artifacts: [],
+    evidence_cutoff: revision,
+    transition_cutoff: 0,
+  });
+const legacyRow = (card, revision) =>
+  JSON.stringify({
+    card: { card, revision },
+    dependencies: [],
+    artifacts: [],
+    evidence: [],
+    transitions: [],
+  });
+const rowsOf = (db, card) =>
+  db
+    .prepare("SELECT content_json FROM node_revisions WHERE card_id = ? ORDER BY revision")
+    .all(card)
+    .map((row) => row.content_json);
+
+function leaveFreePages(db, file) {
+  const payload = JSON.stringify({
+    card: { note: "x".repeat(256 * 1024) },
+    dependencies: [],
+    artifacts: [],
+    evidence_cutoff: 0,
+    transition_cutoff: 0,
+  });
+  const insert = insertRevision(db);
+  db.exec("BEGIN");
+  for (let revision = 1; revision <= 24; revision++) insert.run(SCRATCH_CARD, revision, payload);
+  db.exec("COMMIT");
+  db.prepare("DELETE FROM node_revisions WHERE card_id = ?").run(SCRATCH_CARD);
+  return statSync(file).size;
+}
+
 function childEnv(dir) {
   const env = { ...process.env, SQUAD_DIR: dir };
   for (const key of SCRUB) delete env[key];
@@ -467,10 +523,24 @@ test("compaction reclaims a legacy room copy's disk space while revisions, conte
   t.after(() => {
     if (reopened.isOpen) reopened.close();
   });
-  const again = nodes.compactNodeRevisions(reopened);
+  const bloated = leaveFreePages(reopened, copy);
+  assert.ok(reopened.prepare("PRAGMA freelist_count").get().freelist_count > 0, "the freed pages are still allocated");
+  const reread = watchPayloads(reopened),
+    writes = watchWrites(reopened);
+  let again;
+  try {
+    again = nodes.compactNodeRevisions(reopened);
+  } finally {
+    reread.restore();
+    writes.restore();
+  }
   assert.equal(again.legacy_revisions, 0);
   assert.equal(again.compacted, 0);
   assert.equal(again.retained, 0);
+  assert.deepEqual(reread.fetched, [], "a rerun reads no stored snapshot");
+  assert.equal(writes.counts.begun, 0, "a rerun with nothing to compact opens no write transaction");
+  assert.equal(reopened.prepare("PRAGMA freelist_count").get().freelist_count, 0, "the rerun still vacuums");
+  assert.ok(statSync(copy).size < bloated / 2, `${bloated} -> ${statSync(copy).size} bytes`);
   assert.deepEqual(history(reopened, node.id), expected);
 });
 
@@ -546,6 +616,92 @@ test("a revision whose embedded lists no longer match its rows is kept as writte
   assert.match(finding.next_step, /candidate/i);
   assert.match(finding.next_step, /preserves snapshots it cannot reconstruct/i);
 });
+
+test("compaction pages through the revisions SQLite can call legacy and reads no other payload", (t) => {
+  const { db } = room(t);
+  const insert = insertRevision(db);
+  const fill = (card, revisions, isLegacy) => {
+    for (let revision = 1; revision <= revisions; revision++)
+      insert.run(card, revision, isLegacy(revision) ? legacyRow(card, revision) : compactRow(card, revision));
+  };
+  const edgeCard = SCRATCH_CARD + 3;
+  const edge = [
+    '{"card":{"title":"escaped key"},"dependencies":[],"artifacts":[],"\\u0065vidence":[],"transitions":[]}',
+    '{"card":{"title":"last evidence is the list"},"dependencies":[],"artifacts":[],"evidence":1,"evidence":[],"transitions":[]}',
+    '{"card":{"title":"last evidence is not the list"},"dependencies":[],"artifacts":[],"evidence":[],"evidence":1,"transitions":[]}',
+  ];
+  db.exec("BEGIN");
+  fill(SCRATCH_CARD, 1000, (revision) => revision % 2 === 0);
+  fill(SCRATCH_CARD + 1, 1000, (revision) => revision % 2 === 1);
+  fill(SCRATCH_CARD + 2, 500, (revision) => revision % 50 === 0);
+  edge.forEach((payload, index) => insert.run(edgeCard, index + 1, payload));
+  insert.run(edgeCard, 4, compactRow(edgeCard, 4));
+  db.exec("COMMIT");
+
+  const watch = watchPayloads(db),
+    writes = watchWrites(db);
+  let report;
+  try {
+    report = nodes.compactNodeRevisions(db);
+  } finally {
+    watch.restore();
+    writes.restore();
+  }
+  assert.equal(watch.fetched.length, 1013, "each candidate is read once and nothing else is");
+  assert.ok(watch.fetched.every((fetch) => fetch.method === "get"));
+  assert.equal(writes.counts.begun, 21, "one write transaction per page of candidates");
+  assert.equal(report.legacy_revisions, 1012);
+  assert.equal(report.compacted, 1010);
+  assert.equal(report.retained, 2);
+  for (const [card, revisions, candidates] of [
+    [9001, 1000, 500],
+    [9002, 1000, 500],
+    [9003, 500, 10],
+  ]) {
+    const rows = rowsOf(db, card).map((payload) => JSON.parse(payload));
+    assert.equal(rows.length, revisions);
+    assert.ok(rows.every((row) => !("evidence" in row)), `card ${card} keeps no embedded list`);
+    assert.deepEqual(
+      rows.map((row) => row.card),
+      Array.from({ length: revisions }, (_, index) => ({ card, revision: index + 1 })),
+    );
+    assert.equal(rows.filter((row) => row.evidence_cutoff === 0).length, candidates);
+  }
+  assert.deepEqual(
+    rowsOf(db, edgeCard),
+    [...edge, compactRow(edgeCard, 4)],
+    "a candidate JavaScript does not rewrite is left as written",
+  );
+});
+
+for (const [kind, damaged] of [
+  ["truncated JSON", '{"card":'],
+  ["JSON text followed by a NUL", "{}\0"],
+  ["JSON stored as a BLOB", new TextEncoder().encode("{}")],
+]) {
+  test(`compaction preserves the revision reader's behavior for ${kind}`, (t) => {
+    const { db } = room(t);
+    const insert = insertRevision(db);
+    const legacy = legacyRow(SCRATCH_CARD, 1);
+    insert.run(SCRATCH_CARD, 1, legacy);
+    insert.run(SCRATCH_CARD, 2, damaged);
+
+    // Node 22's SQLite binding returns only the text before the NUL.
+    // Its reader accepts that prefix, but the row must still reach the reader.
+    if (rowsOf(db, SCRATCH_CARD)[1] === "{}") {
+      const watch = watchPayloads(db);
+      try {
+        assert.equal(nodes.compactNodeRevisions(db).compacted, 1);
+        assert.equal(watch.fetched.length, 2);
+      } finally {
+        watch.restore();
+      }
+      return;
+    }
+    assert.throws(() => nodes.compactNodeRevisions(db), SyntaxError);
+    assert.deepEqual(rowsOf(db, SCRATCH_CARD), [legacy, damaged]);
+  });
+}
 
 test("squad node compact reports the reclaimed history and squad node revision reads one revision", (t) => {
   const { file, db, squad } = room(t);

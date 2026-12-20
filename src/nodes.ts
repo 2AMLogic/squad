@@ -286,9 +286,12 @@ const COMPACTION_BATCH = 50;
  * revision that embeds its evidence and transition lists into the compact
  * form, then returns the freed pages to the filesystem. One revision is in
  * memory at a time. A revision is rewritten only when its cutoffs reproduce
- * its embedded lists exactly, so history is never lost; rows are claimed in
- * key order and every batch commits on its own, so an interrupted run is
- * resumed by running it again. Must not be called inside a transaction.
+ * its embedded lists exactly, so history is never lost. SQLite narrows each
+ * page to revisions with a top-level `evidence` array and payloads that
+ * need the JavaScript reader to determine whether they parse.
+ * Rows are claimed in key order and every batch commits on its own, so an
+ * interrupted run is resumed by running it again. Must not be called inside a
+ * transaction.
  */
 export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
   const databaseBytes = () =>
@@ -313,14 +316,23 @@ export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
     database_bytes_before: databaseBytes(),
     database_bytes_after: 0,
   };
+  // SQLite's JSON functions can accept BLOBs and stop reading text at a NUL.
+  // Pass those values to the same in-transaction reader as invalid JSON.
   const candidates = db.prepare(
-    "SELECT card_id, revision FROM node_revisions WHERE card_id > ? OR (card_id = ? AND revision > ?) ORDER BY card_id, revision LIMIT ?",
+    `SELECT card_id, revision FROM node_revisions
+      WHERE (card_id, revision) > (?, ?)
+        AND CASE WHEN typeof(content_json) = 'text'
+                  AND instr(content_json, char(0)) = 0
+                  AND json_valid(content_json)
+              THEN EXISTS (SELECT 1 FROM json_each(content_json)
+                           WHERE json_each.key = 'evidence' AND json_each.type = 'array')
+              ELSE 1 END
+      ORDER BY card_id, revision LIMIT ?`,
   );
   let afterCard = 0,
     afterRevision = 0;
   for (;;) {
     const keys = candidates.all(
-      afterCard,
       afterCard,
       afterRevision,
       COMPACTION_BATCH,
