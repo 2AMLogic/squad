@@ -11,6 +11,10 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ### 2026-12-19
 
+- **PR #465**: refactor: classify legacy revisions in room doctor with SQLite alone
+- **PR #463**: refactor: share stdout capture and JSON decoding in agent adapters
+- **Issue #464** (closed): Use SQLite alone to count legacy revisions in room doctor
+- **Issue #461** (closed): Share stdout capture and JSON decoding across Claude and Antigravity adapters
 - **PR #460**: refactor: share kept-message counts between room doctor and prune
 - **PR #458**: fix: surface inbound sync failures and keep bare tag bodies intact
 - **PR #457**: feat: add content-addressed image blob put and get over Safehouse
@@ -321,10 +325,3 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 ### 2026-10-21
 
 - **PR #185**: Bump Repo Skills 0.24.3 -> 0.24.7
-
-### 2026-10-20
-
-- **PR #155**: chore(deps): bump the npm-minor-patch group across 1 directory with 4 updates
-- **PR #169**: feat(cli): add squad read --unread and send unread notice
-- **Issue #166** (closed): `squad send` (CLI) hides peer replies; agents miss messages when the MCP server is down
-- **PR #153**: chore(deps): bump @modelcontextprotocol/sdk from 1.30.0 to 1.31.0
