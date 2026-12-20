@@ -674,17 +674,34 @@ test("compaction pages through the revisions SQLite can call legacy and reads no
   );
 });
 
-test("a revision whose payload is not JSON fails the compaction with its parse error and leaves the batch as written", (t) => {
-  const { db, squad } = room(t);
-  const card = squad.cardCreate({ title: "damaged", question: "what if a payload were truncated?" });
-  for (let i = 0; i < 2; i++) addEvidence(squad, card.id, i);
-  asLegacyRoom(db, card.id);
-  const before = rowsOf(db, card.id);
-  const damaged = before[1].slice(0, 64);
-  db.prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = 2").run(damaged, card.id);
-  assert.throws(() => nodes.compactNodeRevisions(db), SyntaxError);
-  assert.deepEqual(rowsOf(db, card.id), [before[0], damaged, before[2]]);
-});
+for (const [kind, damaged] of [
+  ["truncated JSON", '{"card":'],
+  ["JSON text followed by a NUL", "{}\0"],
+  ["JSON stored as a BLOB", new TextEncoder().encode("{}")],
+]) {
+  test(`compaction preserves the revision reader's behavior for ${kind}`, (t) => {
+    const { db } = room(t);
+    const insert = insertRevision(db);
+    const legacy = legacyRow(SCRATCH_CARD, 1);
+    insert.run(SCRATCH_CARD, 1, legacy);
+    insert.run(SCRATCH_CARD, 2, damaged);
+
+    // Node 22's SQLite binding returns only the text before the NUL.
+    // Its reader accepts that prefix, but the row must still reach the reader.
+    if (rowsOf(db, SCRATCH_CARD)[1] === "{}") {
+      const watch = watchPayloads(db);
+      try {
+        assert.equal(nodes.compactNodeRevisions(db).compacted, 1);
+        assert.equal(watch.fetched.length, 2);
+      } finally {
+        watch.restore();
+      }
+      return;
+    }
+    assert.throws(() => nodes.compactNodeRevisions(db), SyntaxError);
+    assert.deepEqual(rowsOf(db, SCRATCH_CARD), [legacy, damaged]);
+  });
+}
 
 test("squad node compact reports the reclaimed history and squad node revision reads one revision", (t) => {
   const { file, db, squad } = room(t);

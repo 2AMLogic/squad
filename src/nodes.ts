@@ -287,9 +287,8 @@ const COMPACTION_BATCH = 50;
  * form, then returns the freed pages to the filesystem. One revision is in
  * memory at a time. A revision is rewritten only when its cutoffs reproduce
  * its embedded lists exactly, so history is never lost. SQLite narrows each
- * page to the revisions it finds a top-level `evidence` array in, which every
- * rewritten revision carries, and to the payloads it cannot read, so those
- * still fail with their own parse error; a compact revision is never fetched.
+ * page to revisions with a top-level `evidence` array and payloads that
+ * need the JavaScript reader to determine whether they parse.
  * Rows are claimed in key order and every batch commits on its own, so an
  * interrupted run is resumed by running it again. Must not be called inside a
  * transaction.
@@ -317,10 +316,14 @@ export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
     database_bytes_before: databaseBytes(),
     database_bytes_after: 0,
   };
+  // SQLite's JSON functions can accept BLOBs and stop reading text at a NUL.
+  // Pass those values to the same in-transaction reader as invalid JSON.
   const candidates = db.prepare(
     `SELECT card_id, revision FROM node_revisions
       WHERE (card_id, revision) > (?, ?)
-        AND CASE WHEN json_valid(content_json)
+        AND CASE WHEN typeof(content_json) = 'text'
+                  AND instr(content_json, char(0)) = 0
+                  AND json_valid(content_json)
               THEN EXISTS (SELECT 1 FROM json_each(content_json)
                            WHERE json_each.key = 'evidence' AND json_each.type = 'array')
               ELSE 1 END
