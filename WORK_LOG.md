@@ -9,6 +9,15 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-21
+
+- **Issue #406** (closed): tests/runtime-setup.test.mjs:116 fails on CI (not locally): doctor exits 1 because the antigravity stanza's empty args resolve to an absent release runtime
+
+### 2026-12-20
+
+- **PR #468**: perf: narrow node compact batches to revisions SQLite calls legacy
+- **Issue #467** (closed): Skip already-compacted snapshots in node compact write batches
+
 ### 2026-12-19
 
 - **PR #465**: refactor: classify legacy revisions in room doctor with SQLite alone
