@@ -184,7 +184,7 @@ function withConfiguredRuntime(setup, fn) {
       encoding: "utf8",
       env: {
         ...process.env,
-        SQUAD_DIR: join(root, "room"),
+        SQUAD_DIR: mkdtempSync(join(root, "room-")),
         CODEX_HOME: join(root, "no-codex"),
       },
     });
@@ -245,7 +245,7 @@ function withDefaultRuntime(install, fn) {
         },
       }),
     );
-    const env = { ...process.env, SQUAD_DIR: join(root, "room"), SQUAD_HOME: squadHome, CODEX_HOME: join(root, "no-codex") };
+    const env = { ...process.env, SQUAD_DIR: mkdtempSync(join(root, "room-")), SQUAD_HOME: squadHome, CODEX_HOME: join(root, "no-codex") };
     delete env.SQUAD_RUNTIME;
     return fn(spawnSync(process.execPath, [entry, "doctor"], { cwd: project, encoding: "utf8", env }));
   } finally {

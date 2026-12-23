@@ -54,7 +54,7 @@ test("reinstall preserves custom and ambiguous legacy pins in all TOML forms", (
 });
 
 test("agent CLI import does not pre-populate an empty destination", () => {
-  const source = join(root, "export-source");
+  const source = mkdtempSync(join(root, "export-source-"));
   const destination = join(root, "import-destination");
   const dump = join(root, "room.db");
   const env = { ...process.env, SQUAD_DIR: source };

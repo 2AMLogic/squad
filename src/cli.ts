@@ -30,7 +30,7 @@ import {
   type ReviewStatus,
 } from "./core.js";
 import { existsSync, statSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { checkMcpInstall, configuredEntries } from "./mcp-install.js";
 import { formatRoomDoctorReport } from "./room-doctor.js";
 import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
@@ -60,7 +60,7 @@ import {
   validateReadOnlySelect,
 } from "./query.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
-import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs } from "./prompt.js";
+import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs, shellPath } from "./prompt.js";
 import {
   isSafehouseConfig,
   opportunisticSafehouseSync,
@@ -775,7 +775,10 @@ Environment:
   SQUAD_MODEL    Label for automatic agent identity, '<label>-<4 random hex>'
                   (default: the squad_join model argument, else 'agent')
   SQUAD_PROVIDER Optional prefix for that label (default: none)
-  SQUAD_DIR       Override the data directory (skips repo-root resolution)
+  SQUAD_DIR       Override the room directory. Spaces are allowed. Whitespace
+                  followed by NAME= is rejected. For a custom CLI room, use mkdir -p
+                  first. The CLI can create .squad if its parent exists. The MCP
+                  server, squad join and squad import can create a custom directory.
   SQUAD_STALE_MINUTES  Presence lease length: minutes of absence after which a
                   member (and its claims) list as stale (default 30)
   SQUAD_IDLE_MINUTES   Minutes of quiet after which a member drops from active
@@ -905,9 +908,20 @@ async function checkDeps(): Promise<DoctorCheck> {
   }
 }
 
+/** Ordinary CLI commands may initialize a database inside an existing room directory. */
+function openCliDb(): DatabaseSync {
+  if (process.env.SQUAD_DIR) {
+    const dir = squadDir();
+    if (!existsSync(dir) && !(basename(dir) === ".squad" && existsSync(dirname(dir)))) {
+      throw new Error(`no room at ${JSON.stringify(dir)} (SQUAD_DIR). To create it, run mkdir -p -- ${shellPath(dir)}`);
+    }
+  }
+  return openDb();
+}
+
 function checkDatabase(): DoctorCheck {
   try {
-    const db = openDb();
+    const db = openCliDb();
     db.prepare("SELECT 1").get();
     db.close();
     return { name: "database", ok: true, detail: `reachable at ${dbPath()}` };
@@ -975,7 +989,7 @@ async function reportWaker(): Promise<void> {
     const { formatWakeHandleLines } = await import("./room-doctor.js");
     const { hostname } = await import("node:os");
     console.log(`\n${formatWakerHealth(inspectWaker(squadDir(), Date.now()))}`);
-    const db = openDb();
+    const db = openCliDb();
     try {
       const host = hostname();
       const handles = new Map(listWakeHandles(db, host).map((h) => [h.persona, h]));
@@ -1072,7 +1086,7 @@ async function runRelay(command: RelayCommand): Promise<void> {
     return;
   }
   const configs = relayConfigsFromEnv();
-  const db = openDb();
+  const db = openCliDb();
   try {
     if (command.mode === "status") {
       if (!configs.length) {
@@ -1445,7 +1459,7 @@ function runRoutedSend(rest: string[], plan: RoomSendPlan): void {
   } finally {
     source.close();
   }
-  const dest = openDb();
+  const dest = openCliDb();
   try {
     const m = receiveCrossRoomRequest(dest, plan.targetDir, {
       body,
@@ -1612,7 +1626,7 @@ async function runWaitCommand(rest: string[]): Promise<void> {
       );
     }
   }
-  const db = openDb();
+  const db = openCliDb();
   try {
     const resolved = resolveCliIdentity(db);
     const squad = new Squad(db, resolved.persona, resolved.identity);
@@ -1815,7 +1829,7 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (cmd === "wake-handle") {
     // Registry admin, not a persona acting in the room: no presence lease.
-    const db = openDb();
+    const db = openCliDb();
     try {
       for (const line of runWakeHandle(db, rest)) console.log(line);
     } finally {
@@ -1853,7 +1867,7 @@ export async function runCli(argv: string[]): Promise<void> {
     if (action !== "put" && action !== "get") throw new Error(COMMAND_USAGE.blob);
     const arg = singlePathArg(args, SUB_USAGE[`blob ${action}`], { preserveWhitespace: action === "put" });
     const config = requireBlobTarget(blobConfigFromEnv(), action);
-    const db = openDb();
+    const db = openCliDb();
     try {
       const result = action === "put" ? await putBlob(db, config, arg) : await getBlob(db, config, arg);
       console.log(JSON.stringify(result, null, 2));
@@ -1885,7 +1899,7 @@ export async function runCli(argv: string[]): Promise<void> {
     // neither opens presence nor moves a read cursor. The arguments are
     // parsed first, so a usage error does not open the room.
     const opts = parseSearchArgs(rest);
-    const db = openDb();
+    const db = openCliDb();
     try {
       const result = searchRoom(db, opts.query, opts);
       process.stdout.write(opts.json ? `${JSON.stringify(result, null, 2)}\n` : formatSearchResult(result));
@@ -1910,7 +1924,7 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   const dbExisted = existsSync(dbPath());
-  const db = openDb();
+  const db = cmd === "import" ? openDb() : openCliDb();
   const resolved = resolveCliIdentity(dbExisted ? db : null);
   // Import must inspect an untouched destination before any identity reservation.
   const squad = new Squad(

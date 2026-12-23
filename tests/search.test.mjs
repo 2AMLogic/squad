@@ -906,7 +906,7 @@ test("formatSearchResult prints one line per hit and says when nothing matched",
 });
 
 test("squad search prints hits, or the same result as JSON, and opens no presence to do it", () => {
-  const dir = join(scratch, `room-${++rooms}`);
+  const dir = mkdtempSync(join(scratch, "cli-room-"));
   const env = { SQUAD_DIR: dir, SQUAD_PERSONA: "codex" };
   assert.equal(cli(["send", "retention window in the cli"], env).status, 0);
   assert.equal(cli(["send", "nothing to see"], env).status, 0);
@@ -965,7 +965,7 @@ test("squad search prints hits, or the same result as JSON, and opens no presenc
 });
 
 test("squad search ranks a better match first and searches Science Cards from the shell", () => {
-  const dir = join(scratch, `room-${++rooms}`);
+  const dir = mkdtempSync(join(scratch, "cli-room-"));
   const env = { SQUAD_DIR: dir, SQUAD_PERSONA: "codex" };
   for (const args of [
     ["send", "prune me once"],

@@ -89,7 +89,7 @@ function pathJson(path: string): string {
   );
 }
 
-function shellPath(path: string): string {
+export function shellPath(path: string): string {
   if (path.search(PATH_ESCAPE) !== -1) {
     // Bash byte escapes preserve the path even in a non-UTF-8 shell locale.
     const escaped = path.replaceAll("\\", "\\\\").replaceAll("'", "\\'").replace(PATH_ESCAPE, (character) =>

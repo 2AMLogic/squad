@@ -25,6 +25,54 @@ function repoWithRoom() {
   return repo;
 }
 
+test("send and MCP startup refuse a mangled SQUAD_DIR before creating a room", (t) => {
+  const cwd = tmp();
+  t.after(() => cleanup(cwd));
+  const dir = join(cwd, "room SQUAD_PERSONA=x SQUAD_SESSION_ID=y");
+  for (const args of [["send", "hi"], []]) {
+    const r = squad(args, { cwd, env: { SQUAD_DIR: dir } });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /SQUAD_DIR/);
+    assert.ok(r.stderr.includes(dir), r.stderr);
+    assert.ok(!existsSync(dir));
+  }
+});
+
+test("send refuses missing SQUAD_DIR paths and doctor reports the missing database", (t) => {
+  const cwd = tmp();
+  t.after(() => cleanup(cwd));
+  const missing = join(cwd, "My Projects");
+  for (const dir of [missing, join(missing, ".squad")]) {
+    const env = { SQUAD_DIR: dir };
+    const sent = squad(["send", "hi"], { cwd, env });
+    assert.equal(sent.status, 1, sent.stderr);
+    assert.ok(sent.stderr.includes(dir), sent.stderr);
+    assert.match(sent.stderr, /mkdir -p/);
+    assert.ok(!existsSync(missing));
+    const doctor = squad(["doctor"], { cwd, env });
+    assert.equal(doctor.status, 1, doctor.stdout);
+    assert.match(doctor.stdout, /\[FAIL\] database: .*mkdir -p/);
+    assert.ok(!existsSync(missing));
+  }
+});
+
+test("SQUAD_DIR allows fresh repo rooms, existing custom directories, join and MCP startup", (t) => {
+  const cwd = tmp();
+  t.after(() => cleanup(cwd));
+  const custom = join("My Projects", "room");
+  mkdirSync(join(cwd, custom), { recursive: true });
+  for (const [dir, args, persona] of [
+    [".squad", ["send", "hi"], "tester"],
+    [custom, ["send", "hi"], "tester"],
+    ["joined", ["join", "--as", "tester"], ""],
+    ["mcp", [], ""],
+  ]) {
+    const r = squad(args, { cwd, env: { SQUAD_DIR: dir, SQUAD_PERSONA: persona } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(existsSync(join(cwd, dir, "squad.db")));
+  }
+});
+
 test("--room delivers into that repo's room from an unrelated cwd", () => {
   const repo = repoWithRoom();
   const other = tmp();
