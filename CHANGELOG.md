@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.75
+
+- Squad rejects `SQUAD_DIR` values containing a space or other whitespace followed by an environment assignment.
+  A CLI command such as `squad send` now reports a missing custom room directory and shows the `mkdir -p` command
+  to create it. The MCP server, `squad join`, and `squad import` can still create custom rooms on first use (#470).
+
 ## 0.19.72
 
 - Inbound [safehouse](https://github.com/rjwalters/safehouse) sync stores a single-line body that only looks like another

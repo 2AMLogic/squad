@@ -242,7 +242,7 @@ test("MCP shutdown in a moved room ends only its own session", async () => {
 test("opening a handle retries when the room moves between the descriptor and SQLite opens", (t) => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-open-race-"));
   const room = join(base, ".squad");
-  const replacement = join(base, ".squad-prepared");
+  const replacement = mkdtempSync(join(base, ".squad-prepared-"));
   const dbFile = join(room, "squad.db");
   const previousDir = process.env.SQUAD_DIR;
   let handle;
@@ -524,7 +524,7 @@ for (const [firstOpener, symlinked] of [["MCP", false], ["CLI", false], ["MCP", 
   test(`${firstOpener} preserves a populated replacement when only ${symlinked ? "the symlink target" : "squad.db"} is renamed`, async () => {
     const base = mkdtempSync(join(tmpdir(), "squad-mcp-populated-replacement-"));
     const room = join(base, ".squad");
-    const backup = join(base, "backup");
+    const backup = mkdtempSync(join(base, "backup-"));
     const targetRoom = symlinked ? join(base, "target") : room;
     const dbFile = join(targetRoom, "squad.db");
     const backupFile = join(backup, "squad.db");
@@ -574,7 +574,7 @@ for (const firstOpener of ["CLI", "MCP"]) {
   test(`${firstOpener} opens a populated replacement after compaction truncates the old WAL`, async () => {
     const base = mkdtempSync(join(tmpdir(), "squad-compacted-replacement-"));
     const room = join(base, ".squad");
-    const backup = join(base, "backup");
+    const backup = mkdtempSync(join(base, "backup-"));
     const dbFile = join(room, "squad.db");
     let session;
     try {
@@ -684,7 +684,7 @@ test("replacing only squad.db with an exact copy preserves its committed WAL", a
 test("restoring a database and its WAL into an existing room preserves committed frames", () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-restored-wal-"));
   const room = join(base, ".squad");
-  const backup = join(base, "backup");
+  const backup = mkdtempSync(join(base, "backup-"));
   const dbFile = join(room, "squad.db");
   const backupFile = join(backup, "squad.db");
   const stagedFile = join(base, "snapshot.db");
@@ -793,7 +793,7 @@ test("long-polling squad_check reopens replaced database mid-wait and delivers C
 test("opening a populated replacement with an overwritten WAL is refused before altering the files", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-restore-existing-sidecars-"));
   const room = join(base, ".squad");
-  const backup = join(base, "backup");
+  const backup = mkdtempSync(join(base, "backup-"));
   const backupFile = join(backup, "squad.db");
   const stagedFile = join(base, "snapshot.db");
   const dbFile = join(room, "squad.db");
@@ -843,7 +843,7 @@ for (const firstOpener of ["CLI", "MCP"]) {
   test(`${firstOpener} refuses a populated replacement beside a WAL recreated by an older writer`, async () => {
     const base = mkdtempSync(join(tmpdir(), "squad-stale-writer-wal-"));
     const room = join(base, ".squad");
-    const backup = join(base, "backup");
+    const backup = mkdtempSync(join(base, "backup-"));
     const dbFile = join(room, "squad.db");
     const files = ["", "-wal", "-shm"].map((suffix) => `${dbFile}${suffix}`);
     try {
@@ -894,7 +894,7 @@ for (const firstOpener of ["CLI", "MCP"]) {
   test(`${firstOpener} preserves a restored database when its inode number is reused`, async () => {
     const base = mkdtempSync(join(tmpdir(), "squad-reused-db-inode-"));
     const room = join(base, ".squad");
-    const backup = join(base, "backup");
+    const backup = mkdtempSync(join(base, "backup-"));
     const dbFile = join(room, "squad.db");
     let session;
     try {
@@ -1132,8 +1132,8 @@ test("opening a room below a regular file reports the invalid path", () => {
 
 test("switching a room symlink moves the MCP holder, join guard, and search to the new room", async () => {
   const base = mkdtempSync(join(tmpdir(), "squad-mcp-symlink-switch-"));
-  const roomA = join(base, "room-a");
-  const roomB = join(base, "room-b");
+  const roomA = mkdtempSync(join(base, "room-a-"));
+  const roomB = mkdtempSync(join(base, "room-b-"));
   const link = join(base, "room");
   let session;
   try {

@@ -240,7 +240,7 @@ function squad(args, env = {}, cwd = scratch) {
 
 /** A room with nine messages from `bob`, posted through the CLI. */
 function cliRoom() {
-  const dir = join(scratch, `room-${++rooms}`);
+  const dir = mkdtempSync(join(scratch, "cli-room-"));
   for (let i = 0; i < 9; i++) {
     const r = squad(["send", `m${i}`], { SQUAD_DIR: dir, SQUAD_PERSONA: "bob" });
     assert.equal(r.status, 0, r.stderr);

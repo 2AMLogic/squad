@@ -805,21 +805,22 @@ test("squad blob put and squad blob get print the reference and the staged path"
   const source = scratchFile(t, "cli.png ", png("from the shell"));
   writeFileSync(source.trimEnd(), png("different image"));
 
-  const put = await cli(["blob", "put", source], cliEnv(join(root, "repo", ".squad"), daemon));
+  const env = cliEnv(join(root, ".squad"), daemon);
+  const put = await cli(["blob", "put", source], env);
   assert.equal(put.status, 0, put.stdout + put.stderr);
   const reference = JSON.parse(put.stdout);
   assert.equal(reference.sha256, sha256(png("from the shell")));
   assert.equal(reference.filename, "cli.png");
   assert.equal(reference.deduplicated, false);
 
-  const got = await cli(["blob", "get", reference.sha256], cliEnv(join(root, "repo", ".squad"), daemon));
+  const got = await cli(["blob", "get", reference.sha256], env);
   assert.equal(got.status, 0, got.stdout + got.stderr);
   const result = JSON.parse(got.stdout);
   assert.equal(basename(result.path), `${reference.sha256}.png`);
   assert.ok(readFileSync(result.path).equals(png("from the shell")));
   rmSync(dirname(result.path), { recursive: true, force: true });
 
-  const again = await cli(["blob", "put", source], cliEnv(join(root, "repo", ".squad"), daemon));
+  const again = await cli(["blob", "put", source], env);
   assert.equal(JSON.parse(again.stdout).deduplicated, true);
   assert.equal(daemon.uploads().length, 1);
 });
@@ -850,13 +851,13 @@ test("squad blob refuses bad usage and an unconfigured room without creating any
     [["blob", "get"], /^squad: usage: squad blob get <sha256>  \(fetch a stored image into a private temporary directory; prints its path\)\n$/],
     [["blob", "get", "not-a-digest"], /^squad: blob get: "not-a-digest" is not a SHA-256 digest \(64 hexadecimal characters\)\n$/],
   ]) {
-    const res = await cli(args, cliEnv(join(root, "usage", ".squad"), daemon));
+    const res = await cli(args, cliEnv(join(root, ".squad"), daemon));
     assert.equal(res.status, 1, `${args.join(" ")} must fail: ${res.stdout}`);
     assert.match(res.stderr, expected);
   }
   assert.equal(daemon.uploads().length, 0);
   assert.equal(daemon.fetches().length, 0);
-  assert.deepEqual(readdirSync(root), ["usage"], "only the room a real command needed was created");
+  assert.deepEqual(readdirSync(root), [".squad"], "only the room a real command needed was created");
 
   // No safehouse target: said out loud, and the room is neither created nor opened.
   const absent = join(root, "never-created", ".squad");

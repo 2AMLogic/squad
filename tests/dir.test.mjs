@@ -41,6 +41,17 @@ test("SQUAD_DIR env overrides everything", () => {
   delete process.env.SQUAD_DIR;
 });
 
+test("SQUAD_DIR rejects embedded environment assignments but allows ordinary spaces", () => {
+  try {
+    process.env.SQUAD_DIR = "/srv/My Projects/SQUAD_rooms/build=1";
+    assert.equal(squadDir(), process.env.SQUAD_DIR);
+    process.env.SQUAD_DIR += "\tOTHER_2=x";
+    assert.throws(squadDir, /SQUAD_DIR/);
+  } finally {
+    delete process.env.SQUAD_DIR;
+  }
+});
+
 test("resolves to <repo-root>/.squad from a nested cwd", () => {
   const repo = join(scratch, "myrepo");
   mkdirSync(join(repo, ".git"), { recursive: true });

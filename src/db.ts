@@ -692,7 +692,12 @@ export function findRepoRoot(start: string): string | null {
  *  3. ~/.squad as a machine-global fallback when run outside any repo
  */
 export function squadDir(): string {
-  if (process.env.SQUAD_DIR) return process.env.SQUAD_DIR;
+  const dir = process.env.SQUAD_DIR;
+  if (dir) {
+    if (/\s[A-Za-z_][A-Za-z0-9_]*=/.test(dir))
+      throw new Error(`SQUAD_DIR contains another environment assignment: ${JSON.stringify(dir)}. Set each variable separately.`);
+    return dir;
+  }
   const root = findRepoRoot(process.cwd());
   return root ? join(root, ".squad") : join(homedir(), ".squad");
 }

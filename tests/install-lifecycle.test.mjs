@@ -655,6 +655,7 @@ test("--inbox requires an explicit persona", () => {
 });
 function assertInstalledHooksDeliver(f, runtime, overrides = {}) {
   const room = join(f.home, "room");
+  mkdirSync(room, { recursive: true });
   const sent = spawnSync(process.execPath, [runtime, "send", "@inbox-worker through the installed hooks"], {
     cwd: f.repo,
     encoding: "utf8",
@@ -1147,6 +1148,7 @@ test("hooks fired from a linked worktree resolve the primary clone's runtime and
   assert.equal(existsSync(resolve(worktree, recorded.SQUAD_RUNTIME)), false);
 
   const room = join(home, "room");
+  mkdirSync(room, { recursive: true });
   const sent = spawnSync(process.execPath, [join(sourceCopy, "dist/index.js"), "send", "@hook-worker hello from the primary clone"], {
       cwd: sourceCopy, env: { ...env, SQUAD_DIR: room, SQUAD_PERSONA: "codex" }, encoding: "utf8",
     });
