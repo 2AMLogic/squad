@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,7 +126,9 @@ test("guardImplicitHuman refuses unauthenticated squad send under ANTIGRAVITY_AG
   // Seed both rooms so send --reply and routed send --room both hit existing rooms.
   assert.equal(squad(["send", "seed-source"], { cwd: sourceRepo, env: { SQUAD_PERSONA: "seed" } }).status, 0);
   assert.equal(squad(["send", "seed-target"], { cwd: targetRepo, env: { SQUAD_PERSONA: "seed" } }).status, 0);
+  // An empty directory passes the missing-room check (#470), so the human guard is what refuses.
   const freshRoom = newRoom();
+  mkdirSync(freshRoom);
 
   const envs = [
     { ANTIGRAVITY_AGENT: "1" },
@@ -138,7 +140,7 @@ test("guardImplicitHuman refuses unauthenticated squad send under ANTIGRAVITY_AG
   ];
 
   for (const extra of envs) {
-    // 1. Fresh non-existent room
+    // 1. Fresh room: the directory exists, the database does not
     const r1 = squad(["send", "hi"], { env: { SQUAD_DIR: freshRoom, ...extra } });
     assert.notEqual(r1.status, 0);
     assert.match(r1.stderr, /refusing to post as 'human'/);
