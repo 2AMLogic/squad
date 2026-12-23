@@ -3,7 +3,7 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T02:13:55Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T05:19:53Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -38,7 +38,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#470**: SQUAD_DIR is used verbatim, so a mangled value silently creates a new empty room
 
 ## PRs Awaiting Review
 
@@ -57,6 +57,7 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
+- **#470**: SQUAD_DIR is used verbatim, so a mangled value silently creates a new empty room *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -74,11 +75,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 1 |
 <!-- guide:plan-body:end -->
