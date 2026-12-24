@@ -9,6 +9,11 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #472**: fix: reject mistyped room directories before opening the database
+- **Issue #470** (closed): SQUAD_DIR is used verbatim, so a mangled value silently creates a new empty room
+
 ### 2026-12-21
 
 - **Issue #406** (closed): tests/runtime-setup.test.mjs:116 fails on CI (not locally): doctor exits 1 because the antigravity stanza's empty args resolve to an absent release runtime
@@ -315,22 +320,3 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **Issue #204** (closed): A room can exist without Claude Code setup, and nothing says so
 - **PR #203**: chore(deps): bump @modelcontextprotocol/sdk from 1.32.1 to 1.32.2 in the npm-minor-patch group
 
-### 2026-10-24
-
-- **Issue #197** (closed): Older installs leave SQUAD_RUNTIME as a relative ../squad path that breaks when the target isn't a sibling
-
-### 2026-10-23
-
-- **PR #191**: feat: add opt-in squad waker that resumes departed personas on directed work
-- **Issue #174** (closed): waker 2/3: squad waker engine with bounded wake policy and room system lines
-- **PR #179**: fix: refuse squad send as implicit human under an agent harness
-- **Issue #178** (closed): CLI `squad send` from an agent with no persona posts as `human`, impersonating the operator
-
-### 2026-10-22
-
-- **PR #176**: feat: add wake-handle registry for resuming persona sessions
-- **Issue #173** (closed): waker 1/3: persona wake-handle registry (table, join hook, opt-out, argv resolution)
-
-### 2026-10-21
-
-- **PR #185**: Bump Repo Skills 0.24.3 -> 0.24.7

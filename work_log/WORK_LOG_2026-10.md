@@ -2,6 +2,25 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-24
+
+- **Issue #197** (closed): Older installs leave SQUAD_RUNTIME as a relative ../squad path that breaks when the target isn't a sibling
+
+### 2026-10-23
+
+- **PR #191**: feat: add opt-in squad waker that resumes departed personas on directed work
+- **Issue #174** (closed): waker 2/3: squad waker engine with bounded wake policy and room system lines
+- **PR #179**: fix: refuse squad send as implicit human under an agent harness
+- **Issue #178** (closed): CLI `squad send` from an agent with no persona posts as `human`, impersonating the operator
+
+### 2026-10-22
+
+- **PR #176**: feat: add wake-handle registry for resuming persona sessions
+- **Issue #173** (closed): waker 1/3: persona wake-handle registry (table, join hook, opt-out, argv resolution)
+
+### 2026-10-21
+
+- **PR #185**: Bump Repo Skills 0.24.3 -> 0.24.7
 ### 2026-10-20
 
 - **PR #155**: chore(deps): bump the npm-minor-patch group across 1 directory with 4 updates
