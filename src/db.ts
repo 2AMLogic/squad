@@ -473,6 +473,8 @@ CREATE TABLE IF NOT EXISTS safehouse_events (
   target TEXT NOT NULL,
   recorded_at TEXT NOT NULL,
   redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
+  -- Tagged inbound retries share this fingerprint even after message_id is detached.
+  retry_key TEXT,
   PRIMARY KEY (room_id, remote_event_id)
 );
 CREATE INDEX IF NOT EXISTS safehouse_events_remote_event_id ON safehouse_events (remote_event_id);
@@ -1118,14 +1120,18 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
 }
 
-function ensureSafehouseRedactionColumn(db: DatabaseSync): void {
+function ensureSafehouseEventColumns(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(safehouse_events)");
-  if (columns.all().some(c => c.name === "redacted")) return;
+  const names = () => new Set(columns.all().map(c => c.name));
+  const existing = names();
+  if (existing.has("redacted") && existing.has("retry_key")) return;
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (!columns.all().some(c => c.name === "redacted")) {
+    const current = names();
+    if (!current.has("redacted")) {
       db.exec("ALTER TABLE safehouse_events ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1))");
     }
+    if (!current.has("retry_key")) db.exec("ALTER TABLE safehouse_events ADD COLUMN retry_key TEXT");
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
@@ -1380,7 +1386,9 @@ function migrateDb(db: DatabaseSync): void {
   ensureMessagesOccurrencesColumn(db);
   ensureMessagesSessionIdColumn(db);
   ensureRelayErrorColumns(db);
-  ensureSafehouseRedactionColumn(db);
+  ensureSafehouseEventColumns(db);
+  db.exec(`CREATE INDEX IF NOT EXISTS safehouse_events_retry_key
+    ON safehouse_events (room_id, retry_key, message_id) WHERE retry_key IS NOT NULL`);
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
   db.exec(SEARCH_SCHEMA);

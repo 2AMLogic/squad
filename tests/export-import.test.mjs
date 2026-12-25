@@ -318,6 +318,37 @@ test("import rejects a schema-9 export (pre-session_id messages) with the clear 
   }
 });
 
+test("a v13 room and backup without retry keys retain Safehouse links and image references", async () => {
+  const source = freshRoom();
+  source.squad.send("existing message");
+  const ref = insertRef(source.db, "$image", "a".repeat(64));
+  source.db.exec(`
+    DROP INDEX safehouse_events_retry_key;
+    ALTER TABLE safehouse_events DROP COLUMN retry_key;
+    INSERT INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at)
+      SELECT '!fleet:example.org', '$old', id, 'inbound', 'safehouse:test', ts FROM messages;
+  `);
+  const path = join(source.dir, "backup.db");
+  await source.squad.exportRoom(path);
+  source.db.close();
+
+  const reopened = openDb();
+  const dest = freshRoom();
+  try {
+    assert.equal(dest.squad.importRoom(path).messages, 1);
+    for (const db of [reopened, dest.db]) {
+      assert.deepEqual(readRefs(db), [ref]);
+      const row = db.prepare(`SELECT body, retry_key FROM safehouse_events JOIN messages ON messages.id = message_id
+        WHERE remote_event_id = '$old'`).get();
+      assert.equal(row.body, "existing message");
+      assert.equal(row.retry_key, null);
+    }
+  } finally {
+    reopened.close();
+    dest.db.close();
+  }
+});
+
 test("Safehouse provenance is required for v12 exports and optional for legacy v11 exports", async () => {
   const source = freshRoom();
   source.squad.send("before Safehouse");

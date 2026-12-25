@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.78
+
+- Inbound safehouse sync now stores one message when a retry delivers the same tagged content from the same
+  sender under a new Matrix event ID. Redacting either known copy removes the shared message (#475).
+
 ## 0.19.77
 
 - `squad waker --follow` now stops right after the current pass when SIGINT or SIGTERM arrives during one, instead of

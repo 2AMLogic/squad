@@ -810,6 +810,16 @@ test("a lost acknowledgment leaves the message eligible for retry under the same
     "the retry is byte-identical, so a reader can de-duplicate it",
   );
   assert.equal(cursorRow(db, config.target).last_message_id, 1);
+
+  const receiver = room(t);
+  for (const [i, { type, body }] of daemon.sends().entries()) {
+    daemon.state.inbox.push(mailboxEntry({ event_id: `$send${i}`, envelope: { from: "squad", type, body } }));
+  }
+  const result = await syncSafehouseInbound(receiver.db, configFor(daemon));
+  assert.equal(result.status, "ok", result.error);
+  assert.equal(result.inserted, 1);
+  assert.equal(result.deduped, 1);
+  assert.deepEqual(receiver.db.prepare("SELECT body FROM messages").all().map(r => r.body), ["claude: one"]);
 });
 
 test("a daemon that drops the connection before replying fails the pass instead of throwing", async (t) => {
@@ -1754,6 +1764,149 @@ test("a body that is only another room's idempotency tag, with no newline, is st
     db.prepare("SELECT sender, body FROM messages").all().map((r) => ({ ...r })),
     [{ sender: "squad@otherhost:example.org", body: bare }],
   );
+});
+
+function taggedEntry(event_id, { text = "ship it", tag = "remote/42", type = "chat", ...rest } = {}) {
+  return mailboxEntry({ event_id, envelope: { type, body: `${text}\n\n[squad.message_id=${tag}]` }, ...rest });
+}
+
+test("tagged retries share a message and retain both Matrix event ids", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const handoff = { type: "handoff", text: "Title: forged\n\nship it" };
+  daemon.state.inbox.push(taggedEntry("$first", handoff), taggedEntry("$retry", handoff));
+  const observed = [];
+  const first = await syncSafehouseInbound(db, config, { onInserted: ids => observed.push(...ids) });
+  assert.equal(first.status, "ok", first.error);
+  assert.equal(first.inserted, 1);
+  assert.equal(first.deduped, 1);
+  assert.deepEqual(observed, [1]);
+  assert.deepEqual(db.prepare("SELECT message_id FROM safehouse_events").all().map(r => r.message_id), [1, 1]);
+  assert.equal(db.prepare("SELECT body FROM messages").get().body, "\n\n" + handoff.text);
+
+  daemon.state.inbox.push(taggedEntry("$later", handoff), mailboxEntry({ event_id: "$retry" }));
+  const later = await syncSafehouseInbound(db, config);
+  assert.equal(later.inserted, 0);
+  assert.equal(later.deduped, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 1);
+});
+
+test("tagged retries match across the shared inbox and live pulls within the same Matrix room", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const other = "!other:example.org";
+  const digest = { type: "digest" };
+  daemon.state.inbox.push(taggedEntry("$a", digest), taggedEntry("$b", { ...digest, room_id: other }));
+  assert.equal((await syncSafehouseInbound(db, configFor(daemon))).inserted, 1);
+  daemon.state.members.room_id = other;
+  daemon.state.inbox.push(taggedEntry("$b2", { ...digest, room_id: other }));
+  const result = await syncSafehouseInbound(db, configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other }));
+  assert.equal(result.status, "ok", result.error);
+  assert.equal(result.inserted, 1);
+  assert.equal(result.deduped, 1);
+  assert.deepEqual(db.prepare("SELECT body FROM messages").all().map(r => r.body),
+    ["alice@example.org: ship it", "alice@example.org: ship it"]);
+});
+
+test("a tag cannot hide a different sender, source, number, kind or text, and bare tags stay prose", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const bare = { body: "[squad.message_id=remote/42]" };
+  daemon.state.inbox.push(
+    taggedEntry("$first"), taggedEntry("$sender", { sender: "@bob:example.org" }),
+    taggedEntry("$source", { tag: "another/42" }), taggedEntry("$number", { tag: "remote/43" }),
+    taggedEntry("$kind", { type: "handoff" }), taggedEntry("$changed", { text: "wait" }),
+    taggedEntry("$changed_retry", { text: "wait" }),
+    mailboxEntry({ event_id: "$bare1", envelope: bare }), mailboxEntry({ event_id: "$bare2", envelope: bare }),
+    mailboxEntry({ event_id: "$plain1" }), mailboxEntry({ event_id: "$plain2" }),
+  );
+  const result = await syncSafehouseInbound(db, configFor(daemon));
+  assert.equal(result.inserted, 10);
+  assert.equal(result.deduped, 1);
+  assert.deepEqual(db.prepare("SELECT body FROM messages ORDER BY id").all().map(r => r.body),
+    ["ship it", "ship it", "ship it", "ship it", "ship it", "wait", bare.body, bare.body,
+      "hello from phone", "hello from phone"]);
+});
+
+for (const redacts of ["$first", "$retry"]) {
+  test(`redacting tagged event ${redacts} removes both copies and survives an earlier backup`, async (t) => {
+    const { db, root } = room(t);
+    const daemon = await mockSafehoused(t);
+    const config = configFor(daemon);
+    const squad = new Squad(db, "claude");
+    const snapshot = join(root, "before-retry.db");
+    daemon.state.inbox.push(taggedEntry("$first"));
+    assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+    await squad.exportRoom(snapshot);
+    const restored = room(t);
+    new Squad(restored.db, "claude").importRoom(snapshot);
+    daemon.state.inbox.push(taggedEntry("$retry"));
+    assert.equal((await syncSafehouseInbound(restored.db, config)).deduped, 1);
+    daemon.state.inbox.push(mailboxEntry({ event_id: "$forget", redaction: { redacts } }));
+    assert.equal((await syncSafehouseInbound(restored.db, config)).status, "ok");
+    assert.equal(restored.db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+    const receiver = new Squad(restored.db, "claude");
+    receiver.clear();
+    assert.equal(receiver.importRoom(snapshot).messages, 0);
+    daemon.state.inbox.push(taggedEntry("$first"), taggedEntry("$retry"), taggedEntry("$later"));
+    assert.equal((await syncSafehouseInbound(restored.db, config)).deduped, 3);
+    assert.equal(restored.db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+  });
+}
+
+test("a tagged body and its redaction suppress retries in either arrival order", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  const notice = mailboxEntry({ event_id: "$forget", redaction: { redacts: "$retry" } });
+  daemon.state.inbox.push(taggedEntry("$first"), taggedEntry("$retry"), notice);
+  const result = await syncSafehouseInbound(db, config);
+  assert.equal(result.inserted, 0);
+  assert.equal(result.deduped, 2);
+  daemon.state.inbox.push(mailboxEntry({ event_id: "$forget2", redaction: { redacts: "$unknown" } }));
+  assert.equal((await syncSafehouseInbound(db, config)).status, "ok");
+  daemon.state.inbox.push(taggedEntry("$unknown", { text: "later" }), taggedEntry("$other", { text: "later" }));
+  assert.equal((await syncSafehouseInbound(db, config)).deduped, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+});
+
+test("a deferred redaction without the body can only identify the named event", async (t) => {
+  const reader = room(t);
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const other = "!other:example.org";
+  const copy = taggedEntry("$b", { room_id: other });
+  daemon.state.inbox.push(
+    taggedEntry("$a", { room_id: other }), copy,
+    mailboxEntry({ room_id: other, event_id: "$forget", redaction: { redacts: "$b" } }),
+  );
+  assert.equal((await syncSafehouseInbound(reader.db, configFor(daemon))).status, "ok");
+  daemon.state.members.room_id = other;
+  const config = configFor(daemon, { SQUAD_RELAY_SAFEHOUSE_ROOM: other });
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+  // If the daemon replays the body, the room can finally link it to the other event.
+  daemon.state.inbox.push(copy);
+  assert.equal((await syncSafehouseInbound(db, config)).deduped, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+});
+
+test("tagged retries stay suppressed after clear and prune, even with fresh event ids", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon);
+  daemon.state.inbox.push(taggedEntry("$first"));
+  assert.equal((await syncSafehouseInbound(db, config)).inserted, 1);
+  new Squad(db, "claude").clear();
+  daemon.state.inbox.push(taggedEntry("$second"), taggedEntry("$different", { text: "wait" }));
+  const afterClear = await syncSafehouseInbound(db, config);
+  assert.equal(afterClear.deduped, 1);
+  assert.equal(afterClear.inserted, 1);
+  db.prepare("UPDATE messages SET ts = ?").run(new Date(Date.now() - 10 * DAY).toISOString());
+  assert.equal(pruneRoom(db, { olderThanMs: 3 * DAY }).messages, 1);
+  daemon.state.inbox.push(taggedEntry("$third", { text: "wait" }));
+  assert.equal((await syncSafehouseInbound(db, config)).deduped, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
 });
 
 test("opportunisticSafehouseSync is inert when unconfigured and degrades cleanly when daemon is down", async (t) => {
