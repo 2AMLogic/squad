@@ -4,7 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { presenceState, type Message } from "./core.js";
-import { envMinutes, squadDir } from "./db.js";
+import { envNumber, squadDir } from "./db.js";
 import { messageProse } from "./handoff.js";
 import {
   DEFAULT_REENTRY_MAX_ATTEMPTS,
@@ -94,9 +94,9 @@ export function wakerDepsFromEnv(overrides: Partial<WakerDeps> = {}): WakerDeps 
     squadDir: dir,
     spawn: spawnDetached,
     now: Date.now,
-    cooldownMs: envMinutes("SQUAD_WAKER_COOLDOWN_MINUTES", DEFAULT_WAKER_COOLDOWN_MINUTES) * 60_000,
-    ttlMinutes: envMinutes("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
-    maxAttempts: envMinutes("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
+    cooldownMs: envNumber("SQUAD_WAKER_COOLDOWN_MINUTES", DEFAULT_WAKER_COOLDOWN_MINUTES) * 60_000,
+    ttlMinutes: envNumber("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
+    maxAttempts: envNumber("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
     ...overrides,
   };
 }

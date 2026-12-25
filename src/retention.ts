@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { envMinutes } from "./db.js";
+import { envNumber } from "./db.js";
 
 /**
  * Retention window (#404). Squad is for live collaboration: a message, an
@@ -24,7 +24,7 @@ const DAY_MS = 86_400_000;
 
 /** `SQUAD_RETENTION_DAYS`, a non-negative number of days (fractions allowed); 0 = off. */
 export function retentionDays(): number {
-  return envMinutes("SQUAD_RETENTION_DAYS", DEFAULT_RETENTION_DAYS);
+  return envNumber("SQUAD_RETENTION_DAYS", DEFAULT_RETENTION_DAYS);
 }
 
 /** The window in milliseconds, or null when it is turned off. */

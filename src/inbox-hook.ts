@@ -48,7 +48,7 @@
  */
 import { join } from "node:path";
 import { existsSync } from "node:fs";
-import { envMinutes } from "./db.js";
+import { envNumber } from "./db.js";
 import { DEFAULT_INBOX_INTERVAL_SECONDS, REPO_BROADCAST, decideInbox, peekDue } from "./inbox.js";
 import { inboxStopped, loadInboxState, saveInboxState } from "./inbox-state.js";
 import { observeDirectedItems } from "./reentry-room.js";
@@ -103,7 +103,7 @@ async function main(): Promise<void> {
   if (!existsSync(join(dir, "squad.db"))) return;
 
   const state = loadInboxState(dir, persona);
-  const intervalSeconds = envMinutes(
+  const intervalSeconds = envNumber(
     "SQUAD_INBOX_INTERVAL_SECONDS",
     DEFAULT_INBOX_INTERVAL_SECONDS,
   );

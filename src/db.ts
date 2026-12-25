@@ -44,14 +44,12 @@ export const SCHEMA_VERSION = 13;
 export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, SCHEMA_VERSION];
 
 /**
- * Parses an env var as a non-negative minute count, falling back to
+ * Parses an env var as a non-negative finite number, falling back to
  * `fallback` when the var is unset, empty, negative, or not a finite
- * number. Shared by presence timing (`staleMinutes()`/`idleMinutes()` in
- * src/presence.ts) and the reentry-hook TTL (`SQUAD_REENTRY_TTL_MINUTES` in
- * src/reentry-hook.ts) so the two domains don't reimplement the same
- * parsing rule.
+ * number. Unit-neutral: used for minute, day, second and count vars alike,
+ * so no domain reimplements the same parsing rule.
  */
-export function envMinutes(name: string, fallback: number): number {
+export function envNumber(name: string, fallback: number): number {
   const raw = process.env[name];
   if (!raw) return fallback;
   const n = Number(raw);
