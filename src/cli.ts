@@ -31,6 +31,7 @@ import {
 } from "./core.js";
 import { existsSync, statSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { checkMcpInstall, configuredEntries } from "./mcp-install.js";
 import { formatRoomDoctorReport } from "./room-doctor.js";
 import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
@@ -1142,15 +1143,7 @@ async function runRelay(command: RelayCommand): Promise<void> {
           lastErrors.set(result.target, result.status === "failed" ? result.error : undefined);
         }
         if (controller.signal.aborted) break;
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(done, command.intervalMs);
-          function done() {
-            clearTimeout(timer);
-            controller.signal.removeEventListener("abort", done);
-            resolve();
-          }
-          controller.signal.addEventListener("abort", done, { once: true });
-        });
+        await sleep(command.intervalMs, undefined, { signal: controller.signal }).catch(() => {});
       }
     } finally {
       process.removeListener("SIGINT", stop);
