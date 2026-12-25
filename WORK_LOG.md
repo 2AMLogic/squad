@@ -9,6 +9,13 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #480**: refactor: merge duplicate env-var parsers into one envNumber
+- **PR #478**: docs: refresh ROADMAP.md to 0.19.75 and the open tracker
+- **Issue #479** (closed): Merge duplicate env-var parsers envCount and envMinutes into one envNumber
+- **Issue #477** (closed): Refresh docs/ROADMAP.md: it describes 0.19.52 and lists merged work as open
+
 ### 2026-12-23
 
 - **PR #472**: fix: reject mistyped room directories before opening the database

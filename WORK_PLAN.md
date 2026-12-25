@@ -3,7 +3,7 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T07:19:17Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T05:30:32Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -21,12 +21,14 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#265**: Live-verify claude and opencode adapters for squad agent *(held)*
+- **#474**: Add relay commands to retire an old target or skip a refused message, so prune is not held back forever
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#474**: Add relay commands to retire an old target or skip a refused message, so prune is not held back forever
+- **#476**: Extract cross-room delivery from src/core.ts into its own module
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -38,7 +40,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#475**: Drop repeated inbound safehouse messages by their squad.message_id, not only by Matrix event id
 
 ## PRs Awaiting Review
 
@@ -57,6 +59,9 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
+- **#474**: Add relay commands to retire an old target or skip a refused message, so prune is not held back forever *(curated)*
+- **#475**: Drop repeated inbound safehouse messages by their squad.message_id, not only by Matrix event id *(curated)*
+- **#476**: Extract cross-room delivery from src/core.ts into its own module *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -72,13 +77,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| Important | 2 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 4 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 1 |
 <!-- guide:plan-body:end -->
