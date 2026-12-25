@@ -29,7 +29,7 @@
  * missing or non-string `session_id` falls back to the old behavior (a row
  * per process) rather than failing the stop, same fail-open rule as above.
  */
-import { envMinutes } from "./db.js";
+import { envNumber } from "./db.js";
 import { DEFAULT_REENTRY_TTL_MINUTES, DEFAULT_REENTRY_MAX_ATTEMPTS, WAIT_RESUME_INSTRUCTION, ttlExceeded, decide } from "./reentry.js";
 import { observeWakeWork } from "./reentry-room.js";
 import { announceStopOnce, loadState, operatorStopped, saveState } from "./reentry-state.js";
@@ -130,14 +130,14 @@ async function main(): Promise<void> {
     directed = false; // room unreachable — treat as quiet rather than throwing
   }
 
-  const ttlMinutes = envMinutes("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES);
+  const ttlMinutes = envNumber("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES);
 
   let result = decide({
     state,
     nowMs,
     hasDirectedWork: directed,
     hasHeldClaims: held,
-    maxAttempts: envMinutes("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
+    maxAttempts: envNumber("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
     operatorStopped: operatorStopped(dir, persona),
     ttlMinutes,
   });

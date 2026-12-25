@@ -10,7 +10,7 @@
  * (`agent.ts` imports every adapter).
  */
 import { spawn } from "node:child_process";
-import { envMinutes, openDb } from "./db.js";
+import { envNumber, openDb } from "./db.js";
 import type { AgentOptions } from "./agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "./reentry.js";
 import { upsertWakeHandle, type WakeRuntime } from "./wake-handles.js";
@@ -27,24 +27,12 @@ export interface AgentArgSpec {
   usage: string;
 }
 
-/**
- * `envMinutes`'s parsing rule (non-negative finite number, else the
- * fallback) for a var that counts things rather than minutes — same
- * leniency, honest name.
- */
-export function envCount(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-
 export function parseAgentArgs(rest: string[], spec: AgentArgSpec): AgentOptions {
   const opts: AgentOptions = {
     persona: process.env.SQUAD_PERSONA || spec.runtime,
     bin: process.env[spec.binEnv] || spec.defaultBin || spec.runtime,
-    ttlMinutes: envMinutes("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
-    maxAttempts: envCount("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
+    ttlMinutes: envNumber("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
+    maxAttempts: envNumber("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
     allowResume: true,
     extraArgs: [],
   };

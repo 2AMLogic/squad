@@ -1,4 +1,4 @@
-import { envMinutes } from "./db.js";
+import { envNumber } from "./db.js";
 
 /**
  * Presence domain: the lease windows and the single derived-presence rule
@@ -30,12 +30,12 @@ export const DEFAULT_STALE_MINUTES = 30;
 export const DEFAULT_IDLE_MINUTES = 5;
 
 export function staleMinutes(): number {
-  return envMinutes("SQUAD_STALE_MINUTES", DEFAULT_STALE_MINUTES);
+  return envNumber("SQUAD_STALE_MINUTES", DEFAULT_STALE_MINUTES);
 }
 
 /** Never longer than the lease itself, so the three states stay ordered. */
 export function idleMinutes(): number {
-  return Math.min(envMinutes("SQUAD_IDLE_MINUTES", DEFAULT_IDLE_MINUTES), staleMinutes());
+  return Math.min(envNumber("SQUAD_IDLE_MINUTES", DEFAULT_IDLE_MINUTES), staleMinutes());
 }
 
 /**

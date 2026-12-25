@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  envCount,
   parseAgentArgs,
   parseJsonRecord,
   probeHelpFlag,
@@ -14,7 +13,7 @@ import {
   spawnSupervised,
   spawnSupervisedCapturing,
 } from "../dist/agent-args.js";
-import { openDb } from "../dist/db.js";
+import { envNumber, openDb } from "../dist/db.js";
 import { getWakeHandle } from "../dist/wake-handles.js";
 import { parseOpencodeAgentArgs } from "../dist/opencode-agent.js";
 import { parseClaudeArgs } from "../dist/claude-reentry-driver.js";
@@ -112,15 +111,15 @@ test("invalid env counts fall back to defaults", () => {
   }
 });
 
-test("envCount: unset, valid, zero and invalid", () => {
-  assert.equal(envCount("SQUAD_TEST_COUNT", 9), 9);
+test("envNumber: unset, valid, zero and invalid", () => {
+  assert.equal(envNumber("SQUAD_TEST_COUNT", 9), 9);
   process.env.SQUAD_TEST_COUNT = "4";
-  assert.equal(envCount("SQUAD_TEST_COUNT", 9), 4);
+  assert.equal(envNumber("SQUAD_TEST_COUNT", 9), 4);
   process.env.SQUAD_TEST_COUNT = "0";
-  assert.equal(envCount("SQUAD_TEST_COUNT", 9), 0);
+  assert.equal(envNumber("SQUAD_TEST_COUNT", 9), 0);
   for (const bad of ["-2", "NaN", "abc", "Infinity"]) {
     process.env.SQUAD_TEST_COUNT = bad;
-    assert.equal(envCount("SQUAD_TEST_COUNT", 9), 9, bad);
+    assert.equal(envNumber("SQUAD_TEST_COUNT", 9), 9, bad);
   }
 });
 

@@ -15,7 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { envMinutes } from "./db.js";
+import { envNumber } from "./db.js";
 import { messageProse } from "./handoff.js";
 import { opportunisticSafehouseSync, type SafehouseRelayConfig } from "./relay.js";
 import type { Backlog } from "./retention.js";
@@ -447,7 +447,7 @@ export async function runWait(squad: Squad, db: DatabaseSync, opts: WaitOptions 
   const pollMs = Math.max(1, opts.pollMs ?? DEFAULT_WAIT_POLL_MS);
   const leaseMs = opts.leaseMs ?? DEFAULT_WAIT_LEASE_MS;
   const parkMs =
-    (opts.parkMinutes ?? envMinutes("SQUAD_WAIT_PARK_MINUTES", DEFAULT_WAIT_PARK_MINUTES)) * 60_000;
+    (opts.parkMinutes ?? envNumber("SQUAD_WAIT_PARK_MINUTES", DEFAULT_WAIT_PARK_MINUTES)) * 60_000;
   const persona = squad.persona;
   const key = waitStateKey(persona, opts.sessionKey ?? process.env.SQUAD_SESSION_ID);
 
