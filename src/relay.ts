@@ -1,5 +1,5 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -1471,7 +1471,7 @@ export interface SafehouseSyncOutcome {
   /** Entries the daemon handed over, in scope or not. */
   pulled: number;
   inserted: number;
-  /** Pulled again, an echo of this room's own send, or already stored under its event id. */
+  /** A repeated Matrix event, a tagged retry, or an echo of this room's own send. */
   deduped: number;
   /** Another room's mail, an applied redaction notice, or not a usable envelope of the supported version. */
   ignored: number;
@@ -1487,6 +1487,7 @@ type ParsedInboundEntry =
   | {
       kind: "message";
       eventId: string;
+      retryKey: string | null;
       sender: string;
       messageKind: MessageKind;
       body: string;
@@ -1624,31 +1625,55 @@ function readInboundEntry(
   const type = typeof envelope.type === "string" && envelope.type.trim() ? envelope.type.trim() : "chat";
   const sender = qualifySafehouseSender(envelope.from, entry.sender);
   const lastNewline = body.lastIndexOf("\n");
-  let text = tag && lastNewline !== -1 ? body.slice(0, lastNewline).replace(/\n+$/, "") : body;
+  const tagged = tag !== null && lastNewline !== -1;
+  let text = tagged ? body.slice(0, lastNewline).replace(/\n+$/, "") : body;
   if (!text.trim()) return "unsupported";
   // The CLI text form of a system row omits `<sender>`, so a remote digest names its author in the body.
   if (type === "digest") text = `${sender}: ${text}`;
+  if (type === "handoff") text = formatHandoff(text);
+  const messageKind = inboundKind(type);
+  // The tag is untrusted. Bind its exact source and number to the qualified
+  // sender and stored content without retaining deleted message text.
+  const retryKey = tagged
+    ? createHash("sha256").update(JSON.stringify([sender, body.slice(lastNewline + 1), messageKind, text])).digest("hex")
+    : null;
+  return { kind: "message", eventId, retryKey, sender, messageKind, body: text };
+}
+
+function prepareInboundStatements(db: DatabaseSync) {
   return {
-    kind: "message",
-    eventId,
-    sender,
-    messageKind: inboundKind(type),
-    body: type === "handoff" ? formatHandoff(text) : text,
+    seen: db.prepare("SELECT 1 FROM safehouse_events WHERE room_id = ? AND remote_event_id = ?"),
+    // A restore can leave some copies detached. Prefer a live link, but a
+    // row with a NULL message_id still suppresses replay after deletion.
+    retry: db.prepare(`SELECT message_id FROM safehouse_events
+      WHERE room_id = ? AND retry_key = ? AND direction = 'inbound' ORDER BY message_id DESC LIMIT 1`),
+    insertMessage: db.prepare(
+      "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, NULL)",
+    ),
+    insertEvent: db.prepare(`INSERT INTO safehouse_events
+      (room_id, remote_event_id, message_id, direction, target, recorded_at, retry_key) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+    markRedacted: db.prepare(`INSERT INTO safehouse_events (room_id, remote_event_id, direction, target, recorded_at, redacted)
+      VALUES (?, ?, 'inbound', ?, ?, 1)
+      ON CONFLICT (room_id, remote_event_id) DO UPDATE SET redacted = 1
+      WHERE safehouse_events.direction = 'inbound'
+      RETURNING message_id, retry_key`),
+    linkRedacted: db.prepare(`UPDATE safehouse_events SET retry_key = ?
+      WHERE room_id = ? AND remote_event_id = ? AND direction = 'inbound' AND redacted = 1 AND retry_key IS NULL
+      RETURNING message_id, retry_key`),
+    redactEvent: db.prepare(`DELETE FROM messages WHERE id = ? OR id IN (
+      SELECT message_id FROM safehouse_events WHERE room_id = ? AND retry_key = ? AND direction = 'inbound'
+    )`),
   };
 }
 
 /**
  * Store a page's envelopes, each with its `remote_event_id`, in one write
- * transaction. The event-id check runs under `BEGIN IMMEDIATE`, so two
+ * transaction. Both duplicate checks run under `BEGIN IMMEDIATE`, so two
  * processes pulling the same mailbox cannot both insert an envelope.
  */
 function ingestInboundPage(
   db: DatabaseSync,
-  seen: StatementSync,
-  insertMessage: StatementSync,
-  insertEvent: StatementSync,
-  markRedacted: StatementSync,
-  redactEvent: StatementSync,
+  sql: ReturnType<typeof prepareInboundStatements>,
   batch: ParsedInboundEntry[],
   roomId: string,
   target: string,
@@ -1671,23 +1696,37 @@ function ingestInboundPage(
     // never inserts that body. Unknown targets still need a replay marker.
     for (const item of batch) {
       if (item.kind === "redact") {
-        markRedacted.run(roomId, item.redacts, target, ts);
-        redactEvent.run(roomId, item.redacts);
+        const row = sql.markRedacted.get(roomId, item.redacts, target, ts);
+        if (row) sql.redactEvent.run(row.message_id, roomId, row.retry_key);
+      }
+    }
+    // A notice can precede its body, even on an earlier page. Learn the
+    // target's key before inserting any other copy on this page.
+    for (const item of batch) {
+      if (item.kind === "message" && item.retryKey) {
+        const row = sql.linkRedacted.get(item.retryKey, roomId, item.eventId);
+        if (row) sql.redactEvent.run(row.message_id, roomId, row.retry_key);
       }
     }
     for (const item of batch) {
       if (item.kind === "redact") continue;
-      if (seen.get(roomId, item.eventId)) {
+      if (sql.seen.get(roomId, item.eventId)) {
         deduped += 1;
         continue;
       }
       if (item.kind === "echo") {
-        insertEvent.run(roomId, item.eventId, item.localMessageId, "outbound", target, ts);
+        sql.insertEvent.run(roomId, item.eventId, item.localMessageId, "outbound", target, ts, null);
         deduped += 1;
         continue;
       }
-      const id = Number(insertMessage.run(item.sender, item.messageKind, item.body, ts).lastInsertRowid);
-      insertEvent.run(roomId, item.eventId, id, "inbound", target, ts);
+      const copy = item.retryKey && sql.retry.get(roomId, item.retryKey);
+      if (copy) {
+        sql.insertEvent.run(roomId, item.eventId, copy.message_id, "inbound", target, ts, item.retryKey);
+        deduped += 1;
+        continue;
+      }
+      const id = Number(sql.insertMessage.run(item.sender, item.messageKind, item.body, ts).lastInsertRowid);
+      sql.insertEvent.run(roomId, item.eventId, id, "inbound", target, ts, item.retryKey);
       insertedIds.push(id);
     }
     db.exec("COMMIT");
@@ -1703,8 +1742,8 @@ function ingestInboundPage(
  * for the configured room (#433), oldest first. Reuses `SafehouseConnection`
  * (`hello` + room resolution via `members`, then `check` pagination). Each
  * page is committed before the next is requested, and `safehouse_events`
- * deduplicates by `(room_id, remote_event_id)` so retries and outbound echoes
- * insert at most once. Never throws.
+ * deduplicates by Matrix event id and tagged message within the room.
+ * Never throws.
  */
 export async function syncSafehouseInbound(
   db: DatabaseSync,
@@ -1720,24 +1759,7 @@ export async function syncSafehouseInbound(
   }
   result.roomId = session.roomId;
   try {
-    const seen = db.prepare("SELECT 1 FROM safehouse_events WHERE room_id = ? AND remote_event_id = ?");
-    const insertMessage = db.prepare(
-      "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, NULL)",
-    );
-    const insertEvent = db.prepare(
-      "INSERT OR IGNORE INTO safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?)",
-    );
-    const markRedacted = db.prepare(
-      `INSERT INTO safehouse_events (room_id, remote_event_id, direction, target, recorded_at, redacted)
-       VALUES (?, ?, 'inbound', ?, ?, 1)
-       ON CONFLICT (room_id, remote_event_id) DO UPDATE SET redacted = 1
-       WHERE safehouse_events.direction = 'inbound'`,
-    );
-    const redactEvent = db.prepare(
-      "DELETE FROM messages WHERE id IN (SELECT message_id FROM safehouse_events " +
-        "WHERE room_id = ? AND remote_event_id = ? AND direction = 'inbound' AND message_id IS NOT NULL)",
-    );
+    const sql = prepareInboundStatements(db);
     await withSafehouseInbox(config.socket, config.persona, config.timeoutMs, options.signal, async (inbox) => {
       const receive = (entries: unknown[]) => {
         // The first outbound send may have created the source while this page was in flight.
@@ -1758,7 +1780,7 @@ export async function syncSafehouseInbound(
         }
         const blocked = queueDeferred(inbox, deferred);
         const { insertedIds, deduped } = ingestInboundPage(
-          db, seen, insertMessage, insertEvent, markRedacted, redactEvent, batch, session.roomId, config.target,
+          db, sql, batch, session.roomId, config.target,
         );
         result.inserted += insertedIds.length;
         result.deduped += deduped;

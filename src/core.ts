@@ -1894,11 +1894,14 @@ export class Squad {
   private restoreSafehouseProvenance(): void {
     const columns = this.db.prepare("PRAGMA import_src.table_info(safehouse_events)").all();
     const redacted = columns.some(c => c.name === "redacted") ? "event.redacted" : "0";
+    const retryKey = columns.some(c => c.name === "retry_key") ? "event.retry_key" : "NULL";
     // Keep replay IDs even after pruning. Only the backup can establish a
     // link to a restored message, since unrelated rooms can reuse an integer ID.
     this.db.exec(`
-      INSERT INTO main.safehouse_events (room_id, remote_event_id, message_id, direction, target, recorded_at, redacted)
-      SELECT event.room_id, event.remote_event_id, message.id, event.direction, event.target, event.recorded_at, ${redacted}
+      INSERT INTO main.safehouse_events
+        (room_id, remote_event_id, message_id, direction, target, recorded_at, redacted, retry_key)
+      SELECT event.room_id, event.remote_event_id, message.id, event.direction, event.target, event.recorded_at,
+        ${redacted}, ${retryKey}
       FROM import_src.safehouse_events AS event
       LEFT JOIN import_src.messages AS message ON message.id = event.message_id
       WHERE true -- disambiguates SQLite's INSERT ... SELECT from the following ON CONFLICT
@@ -1906,11 +1909,16 @@ export class Squad {
         message_id = excluded.message_id,
         direction = excluded.direction,
         target = excluded.target,
+        retry_key = coalesce(excluded.retry_key, safehouse_events.retry_key),
         redacted = max(safehouse_events.redacted, excluded.redacted)
       WHERE safehouse_events.direction = excluded.direction OR excluded.message_id IS NOT NULL;
+      -- The redacted event may be a retry that arrived after this backup.
       DELETE FROM main.messages WHERE id IN (
         SELECT message_id FROM main.safehouse_events
-        WHERE direction = 'inbound' AND redacted = 1 AND message_id IS NOT NULL
+        WHERE direction = 'inbound' AND message_id IS NOT NULL AND (redacted = 1 OR (room_id, retry_key) IN (
+          SELECT room_id, retry_key FROM main.safehouse_events
+          WHERE direction = 'inbound' AND redacted = 1 AND retry_key IS NOT NULL
+        ))
       );
     `);
   }
