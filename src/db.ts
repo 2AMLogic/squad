@@ -46,12 +46,8 @@ export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, SCHEMA_VERSI
 /**
  * Parses an env var as a non-negative finite number, falling back to
  * `fallback` when the var is unset, empty, negative, or not a finite
- * number. Unit-neutral: shared by the minute timings (presence
- * `staleMinutes()`/`idleMinutes()` in src/presence.ts, the reentry TTL
- * `SQUAD_REENTRY_TTL_MINUTES` in src/reentry-hook.ts), the day-based
- * retention window (src/retention.ts) and plain counts such as
- * `SQUAD_REENTRY_MAX_ATTEMPTS` so no domain reimplements the same
- * parsing rule.
+ * number. Unit-neutral: used for minute, day, second and count vars alike,
+ * so no domain reimplements the same parsing rule.
  */
 export function envNumber(name: string, fallback: number): number {
   const raw = process.env[name];
