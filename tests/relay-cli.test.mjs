@@ -166,6 +166,8 @@ test("squad relay argument parsing", () => {
   assert.deepEqual(parseRelayArgs(["--follow"]), { mode: "follow", intervalMs: 5000 });
   assert.deepEqual(parseRelayArgs(["--follow", "--interval", "0.5"]), { mode: "follow", intervalMs: 500 });
   assert.deepEqual(parseRelayArgs(["status"]), { mode: "status" });
+  assert.deepEqual(parseRelayArgs(["forget", "old"]), { mode: "forget", target: "old" });
+  assert.deepEqual(parseRelayArgs(["skip", "a b", "--message", "42"]), { mode: "skip", target: "a b", id: 42 });
   assert.deepEqual(parseRelayArgs(["--help"]), { mode: "help" });
   for (const bad of [
     ["--once", "--follow"],
@@ -174,6 +176,10 @@ test("squad relay argument parsing", () => {
     ["--follow", "--interval", "-1"],
     ["--follow", "--interval", "soon"],
     ["status", "--verbose"],
+    ["forget"],
+    ["forget", "old", "extra"],
+    ["skip", "target"],
+    ...["0", "-1", "1.5", "1e2", "9007199254740993"].map((id) => ["skip", "target", "--message", id]),
     ["--bogus"],
     ["--interval", "5"],
   ])
@@ -184,6 +190,8 @@ test("help documents the relay command, every relay env var, and the safehouse c
   assert.match(HELP, /squad relay \[--once\]/);
   assert.match(HELP, /squad relay --follow/);
   assert.match(HELP, /squad relay status/);
+  assert.match(HELP, /squad relay forget <target>/);
+  assert.match(HELP, /squad relay skip <target> --message <id>/);
   for (const v of RELAY_VARS) assert.ok(HELP.includes(v), `${v} is in squad help`);
   assert.match(HELP, /sends message bodies off this machine/);
   assert.match(HELP, /\.squad\/safehouse\.json/);
@@ -230,6 +238,7 @@ test("squad relay --once backfills full history on a newly-enabled room, then st
   assert.match(before.stdout, /lag: +3 unshipped message\(s\)/);
   assert.match(before.stdout, /cursor: +message #0 \(never advanced\)/);
   assert.match(before.stdout, /last error: none/);
+  assert.doesNotMatch(before.stdout, /prune floor/i, "a configured target without a cursor sets no floor");
 
   const once = await runCli(["relay", "--once"], env);
   assert.equal(once.status, 0, once.stdout + once.stderr);
@@ -318,6 +327,59 @@ test("an existing relay_cursors table from #112 gains the last-error columns on 
   const cols = db.prepare("PRAGMA table_info(relay_cursors)").all().map((c) => c.name);
   db.close();
   assert.ok(cols.includes("last_error") && cols.includes("last_error_at"), cols.join(","));
+  assert.ok(cols.includes("failed_message_id"));
+});
+
+test("relay forget releases the old endpoint's prune floor only after explicit retirement", async (t) => {
+  const dir = freshRoom(t);
+  const a = await mockOtlp(t);
+  const b = await mockOtlp(t);
+  seed(dir, ["first"]);
+  const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: b.endpoint, SQUAD_RETENTION_DAYS: "3" };
+  assert.equal((await runCli(["relay"], { ...env, SQUAD_RELAY_ENDPOINT: a.endpoint })).status, 0);
+  seed(dir, ["second", "third"]);
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  assert.deepEqual(a.bodies(), ["first"]);
+  assert.deepEqual(b.bodies(), ["first", "second", "third"]);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  db.exec("UPDATE messages SET ts='2000-01-01T00:00:00.000Z'");
+  const prune = async () => JSON.parse((await runCli(["prune", "--json"], env)).stdout);
+  const held = await prune();
+  assert.equal(held.messages, 1);
+  assert.equal(held.kept.unshipped, 2);
+
+  const status = (await runCli(["relay", "status"], env)).stdout;
+  assert.ok(status.includes(b.endpoint), status);
+  assert.match(status, new RegExp(`unconfigured[\\s\\S]*${escaped(a.endpoint)}\\n  cursor:.*prune floor`));
+  assert.equal(status.match(/prune floor/g).length, 1);
+  const doctor = await runCli(["doctor", "--room"], env);
+  assert.ok(doctor.stdout.includes(a.endpoint), doctor.stdout);
+  assert.ok(!doctor.stdout.includes(b.endpoint));
+
+  const rows = db.prepare("SELECT * FROM relay_cursors ORDER BY target");
+  const refuse = async (args, reason) => {
+    const before = rows.all();
+    const result = await runCli(["relay", ...args], env);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    assert.deepEqual(rows.all(), before);
+  };
+  await refuse(["forget", b.endpoint], /configured/);
+  await refuse(["forget", "missing"], /unknown/);
+  await refuse(["skip", b.endpoint, "--message", "4"], /OTLP.*batch/i);
+  const lease = db.prepare("UPDATE relay_cursors SET lease_expires=? WHERE target=?");
+  lease.run(Date.now() + 60_000, a.endpoint);
+  await refuse(["forget", a.endpoint], /lease/);
+  lease.run(Date.now() - 1, a.endpoint);
+  const forgotten = await runCli(["relay", "forget", a.endpoint], env);
+  assert.equal(forgotten.status, 0, forgotten.stderr);
+  assert.match(forgotten.stdout, /2 message/);
+  assert.deepEqual(
+    rows.all().map((r) => r.target),
+    [b.endpoint],
+  );
+  assert.equal((await prune()).messages, 2);
 });
 
 // --- --follow ------------------------------------------------------------------
@@ -544,6 +606,10 @@ async function mockSafehoused(t) {
         requests.push(req);
         const reply = (body) => sock.write(`${JSON.stringify({ id: req.id, ...body })}\n`);
         if (req.op === "hello") {
+          if (state.rejectHello) {
+            reply({ ok: false, error: "failure at message #1" });
+            continue;
+          }
           reply({ ok: true, user_id: "@safehoused:example.org" });
           continue;
         }
@@ -665,6 +731,93 @@ test("squad relay --once ships to the safehouse target, then status reports no l
   assert.match(after.stdout, /last error: none/);
 });
 
+test("relay skip advances only the failed Safehouse send and records the gap atomically", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+  seed(dir, ["too large", "later"]);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  db.exec("UPDATE messages SET ts='2000-01-01T00:00:00.000Z'");
+  const cursor = () => db.prepare("SELECT * FROM relay_cursors").get();
+  const notices = () => db.prepare("SELECT body FROM messages WHERE kind='system'").all();
+  const skip = (id, extra) => runCli(["relay", "skip", target, "--message", String(id)], { ...env, ...extra });
+  const refuse = async (id, reason, extra) => {
+    const before = cursor();
+    const result = await skip(id, extra);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    assert.deepEqual(cursor(), before);
+    assert.deepEqual(notices(), []);
+  };
+
+  await refuse(1, /unknown/);
+  daemon.state.send = "reject";
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  assert.equal(cursor().last_message_id, 0);
+  const held = pruneRoom(db, { olderThanMs: 86_400_000 });
+  assert.equal(held.messages, 0);
+  assert.equal(held.kept.unshipped, 2);
+  await refuse(2, /last.*fail/i);
+  await refuse(1, /next/i, { SQUAD_RELAY_KINDS: "system" });
+  db.prepare("UPDATE relay_cursors SET lease_expires=?").run(Date.now() + 60_000);
+  await refuse(1, /lease/);
+  db.exec("UPDATE relay_cursors SET lease_expires=0");
+  daemon.state.rejectHello = true;
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  await refuse(1, /last.*fail/i);
+  daemon.state.rejectHello = false;
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'notice failed'); END");
+  await refuse(1, /notice failed/);
+  db.exec("DROP TRIGGER fail_notice");
+
+  const status = (await runCli(["relay", "status"], env)).stdout;
+  assert.match(status, /failed send: message #1/);
+  const attempts = daemon.bodies().length;
+  const skipped = await skip(1);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(cursor().last_message_id, 1);
+  assert.equal(cursor().last_error, null);
+  assert.equal(cursor().failed_message_id, null);
+  assert.equal(cursor().lease_expires, 0);
+  assert.equal(notices().length, 1);
+  const notice = notices()[0].body;
+  assert.match(notice, /skipped message #1/i);
+  assert.ok(notice.includes(SAFEHOUSE_ROOM));
+  assert.ok(!notice.includes(daemon.socketPath));
+  const noticeId = status.match(/notice id: +(safehouse:[a-f0-9]+ room=.+)/);
+  assert.ok(noticeId && notice.includes(noticeId[1]), notice);
+  assert.equal((await skip(2)).status, 1, "no failure on the next message");
+  daemon.state.send = "ack";
+  assert.equal(daemon.bodies().length, attempts, "skip itself sends nothing");
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  const resumed = daemon.bodies().slice(attempts);
+  assert.deepEqual(
+    resumed.map((b) => b.split("\n")[0]),
+    ["claude: later", `relay: ${notice}`],
+  );
+  assert.equal(notices().length, 1);
+});
+
+test("relay forget respects file configuration and can retire a Safehouse target with relaying off", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir };
+  seed(dir, ["one"]);
+  const file = join(dir, "safehouse.json");
+  writeFileSync(file, JSON.stringify({ socket: daemon.socketPath, room: SAFEHOUSE_ROOM }));
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  const args = ["relay", "forget", `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`];
+  assert.match((await runCli(args, env)).stderr, /configured/);
+  renameSync(file, join(dir, "safehouse.disabled"));
+  const retired = await runCli(args, env);
+  assert.equal(retired.status, 0, retired.stderr);
+  assert.match(retired.stdout, /held 0 message/);
+  assert.doesNotMatch((await runCli(["relay", "status"], env)).stdout, /previously relayed/);
+});
+
 test("a missing safehouse daemon fails squad relay --once, and status keeps the reason and the lag", async (t) => {
   const dir = freshRoom(t);
   seed(dir, ["hello"]);
@@ -768,6 +921,7 @@ test("squad relay --once drains both targets, and status groups them by transpor
   const status = await runCli(["relay", "status"], env);
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const lines = status.stdout.split("\n");
+  assert.equal(lines.filter((line) => line.includes("[prune floor]")).length, 2, "both cursors set the floor");
   const otlpAt = lines.indexOf("  transport:  otlp");
   const safehouseAt = lines.indexOf("  transport:  safehouse");
   assert.ok(otlpAt > 0 && safehouseAt > otlpAt, status.stdout);

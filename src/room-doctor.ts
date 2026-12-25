@@ -4,7 +4,14 @@ import type { DatabaseSync } from "node:sqlite";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
 import { liveNodeReviewRequests } from "./steward.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
-import { formatDuration, keptMessageCounts, prunableMessageSql, relayFloor, retentionMs } from "./retention.js";
+import {
+  formatDuration,
+  keptMessageCounts,
+  prunableMessageSql,
+  relayFloor,
+  relayFloorTargets,
+  retentionMs,
+} from "./retention.js";
 
 /**
  * `squad doctor --room`: a read-only, evidence-first drift report over the
@@ -147,6 +154,7 @@ export interface PrunableMessagesReport {
   kept_handoffs: number;
   kept_pending_deliveries: number;
   kept_unshipped: number;
+  relay_floor_targets: string[];
   oldest_ts: string | null;
 }
 
@@ -437,6 +445,7 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
       kept_handoffs: 0,
       kept_pending_deliveries: 0,
       kept_unshipped: 0,
+      relay_floor_targets: [],
       oldest_ts: null,
     };
   }
@@ -484,6 +493,7 @@ function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessa
     kept_handoffs: kept.handoffs,
     kept_pending_deliveries: kept.pending_deliveries,
     kept_unshipped: kept.unshipped,
+    relay_floor_targets: kept.unshipped ? relayFloorTargets(db, floor) : [],
     oldest_ts: stats.oldest_ts ?? null,
   };
 }
@@ -857,7 +867,9 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
         prunable.kept_pending_deliveries
           ? `${prunable.kept_pending_deliveries} held for pending reply delivery`
           : "",
-        prunable.kept_unshipped ? `${prunable.kept_unshipped} held for relay` : "",
+        prunable.kept_unshipped
+          ? `${prunable.kept_unshipped} held for relay by ${prunable.relay_floor_targets.join(", ")}`
+          : "",
       ].filter(Boolean);
       const heldSuffix = heldNotes.length ? `; ${heldNotes.join(", ")}` : "";
       findings.push({
@@ -973,7 +985,9 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
       const held = [
         prunable.kept_handoffs ? `${prunable.kept_handoffs} handoff${prunable.kept_handoffs === 1 ? "" : "s"}` : "",
         prunable.kept_pending_deliveries ? `${prunable.kept_pending_deliveries} pending delivery` : "",
-        prunable.kept_unshipped ? `${prunable.kept_unshipped} unshipped` : "",
+        prunable.kept_unshipped
+          ? `${prunable.kept_unshipped} unshipped (prune floor: ${prunable.relay_floor_targets.join(", ")})`
+          : "",
       ].filter(Boolean);
       const heldNote = held.length ? `; held: ${held.join(", ")}` : "";
       lines.push(

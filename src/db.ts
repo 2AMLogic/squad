@@ -448,7 +448,9 @@ CREATE TABLE IF NOT EXISTS relay_cursors (
   updated_at TEXT,
   lease_expires INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  last_error_at TEXT
+  last_error_at TEXT,
+  -- Only a failed Safehouse send identifies one message that can be skipped.
+  failed_message_id INTEGER
 );
 -- Local source identity shared by all Safehouse destinations. Like relay_cursors,
 -- this belongs to this database and is independent of imported room content.
@@ -1118,6 +1120,8 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error TEXT");
   if (!cols.some((c) => c.name === "last_error_at"))
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
+  if (!cols.some((c) => c.name === "failed_message_id"))
+    db.exec("ALTER TABLE relay_cursors ADD COLUMN failed_message_id INTEGER");
 }
 
 function ensureSafehouseEventColumns(db: DatabaseSync): void {

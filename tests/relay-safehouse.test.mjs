@@ -798,11 +798,13 @@ test("a lost acknowledgment leaves the message eligible for retry under the same
   assert.match(failed.error, /did not acknowledge/);
   assert.ok(failed.error.includes("#1"));
   assert.equal(cursorRow(db, config.target).last_message_id, 0, "an unacknowledged message must not advance the cursor");
+  assert.equal(cursorRow(db, config.target).failed_message_id, 1);
 
   daemon.state.send = "ack";
   const retried = await relayOnce(db, config);
   assert.equal(retried.status, "ok");
   assert.equal(retried.shipped, 1);
+  assert.equal(cursorRow(db, config.target).failed_message_id, null);
   assert.equal(daemon.sends().length, 2);
   assert.equal(
     daemon.sends()[0].body,
@@ -947,6 +949,7 @@ test("an aborted pass leaves the in-flight message unacknowledged and records no
   assert.equal(stopped.cursor, 0);
   assert.equal(cursorRow(db, config.target).last_message_id, 0);
   assert.equal(cursorRow(db, config.target).last_error, null, "an interrupted pass is not an endpoint failure");
+  assert.equal(cursorRow(db, config.target).failed_message_id, null);
   assert.equal(cursorRow(db, config.target).lease_expires, 0);
 
   daemon.state.send = "ack";
@@ -984,6 +987,25 @@ test("two concurrent passes do not both ship the same batch", async (t) => {
   assert.equal(resumed.shipped, 2);
   assert.deepEqual(shippedIds(daemon), [1, 1, 2], "each message reached the room acknowledged exactly once");
   assert.equal(cursorRow(db, config.target).last_message_id, 2);
+});
+
+test("a stale send failure cannot overwrite a newer pass or authorize a skip", async (t) => {
+  const { db } = room(t);
+  const daemon = await mockSafehoused(t);
+  const config = configFor(daemon, {}, { timeoutMs: 1_000 });
+  seed(db, [{ body: "one" }]);
+  daemon.state.send = "hang";
+  const shipping = relayOnce(db, config);
+  await waitFor(() => daemon.sends().length === 1, "the first send");
+  db.prepare("UPDATE relay_cursors SET lease_expires=?, last_error='newer' WHERE target=?").run(
+    Date.now() + 120_000,
+    config.target,
+  );
+  assert.equal((await shipping).status, "failed");
+  const row = cursorRow(db, config.target);
+  assert.equal(row.last_error, "newer");
+  assert.equal(row.failed_message_id, null);
+  assert.ok(row.lease_expires > Date.now());
 });
 
 test("a pass that outlives its lease renews it, so a concurrent pass cannot steal the outbox", async (t) => {
