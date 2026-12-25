@@ -1646,3 +1646,20 @@ export function readRoom<T>(dir: string, read: (db: DatabaseSync) => T): T {
   }
   throw new Error(`room at ${dir} changed repeatedly during a read-only operation; retry`);
 }
+
+/** Run `fn` in an IMMEDIATE transaction on `db`, rolling back on any throw. */
+export function immediate<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // COMMIT itself failed and already ended the transaction.
+    }
+    throw err;
+  }
+}
