@@ -3,6 +3,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { presenceState, type Message } from "./core.js";
 import { envNumber, squadDir } from "./db.js";
 import { messageProse } from "./handoff.js";
@@ -374,7 +375,7 @@ export function wakerStatus(db: DatabaseSync, deps: WakerDeps): string[] {
 }
 
 /** `squad waker [--once|--follow|status]`. */
-export async function runWakerCommand(command: WakerCommand): Promise<void> {
+export async function runWakerCommand(command: WakerCommand, overrides: Partial<WakerDeps> = {}): Promise<void> {
   if (command.mode === "help") {
     console.log(WAKER_USAGE);
     return;
@@ -382,7 +383,7 @@ export async function runWakerCommand(command: WakerCommand): Promise<void> {
   const { openDb } = await import("./db.js");
   const db = openDb();
   try {
-    const deps = wakerDepsFromEnv();
+    const deps = wakerDepsFromEnv(overrides);
     if (command.mode === "status") {
       for (const line of wakerStatus(db, deps)) console.log(line);
       return;
@@ -406,15 +407,7 @@ export async function runWakerCommand(command: WakerCommand): Promise<void> {
       while (!controller.signal.aborted) {
         report(await wakeOnce(db, deps));
         writeWakerHeartbeat(deps.squadDir, deps.now(), command.intervalMs);
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(done, command.intervalMs);
-          function done() {
-            clearTimeout(timer);
-            controller.signal.removeEventListener("abort", done);
-            resolve();
-          }
-          controller.signal.addEventListener("abort", done, { once: true });
-        });
+        await sleep(command.intervalMs, undefined, { signal: controller.signal }).catch(() => {});
       }
     } finally {
       process.removeListener("SIGINT", stop);

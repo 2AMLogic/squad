@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
@@ -304,3 +305,27 @@ test("withPersonaLock is exclusive, releases, and takes over a stale lock", asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("waker --follow stops after the current pass when SIGTERM arrives during it (#486)", () =>
+  setup(async ({ dir, alice }) => {
+    alice.send("@bob one");
+    // A child process, so the real signal cannot reach the test runner. The
+    // injected spawner holds the pass open until the signal has been delivered.
+    const script = `
+      const { runWakerCommand } = await import(${JSON.stringify(new URL("../dist/waker.js", import.meta.url).href)});
+      await runWakerCommand({ mode: "follow", intervalMs: 60_000 }, {
+        spawn: async () => {
+          process.kill(process.pid, "SIGTERM");
+          await new Promise((r) => setTimeout(r, 200));
+          return { pid: null };
+        },
+      });
+    `;
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, SQUAD_DIR: dir },
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    assert.equal(res.status, 0, `${res.signal} ${res.stdout}${res.stderr}`);
+    assert.match(res.stdout, /waker: woke bob[\s\S]*waker: stopped/);
+  }));

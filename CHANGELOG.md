@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.77
+
+- `squad waker --follow` now stops right after the current pass when SIGINT or SIGTERM arrives during one, instead of
+  first sleeping for the whole `--interval` (#486).
+
 ## 0.19.76
 
 - Removed the test-only `queryRoom(db, sql, opts)` export from the compiled `dist/query.js`. The CLI and MCP query
