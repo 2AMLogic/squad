@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 // Bounded read-only SQL (#431): `squad query "<SELECT ...>"` executes a single
@@ -26,7 +27,6 @@ const {
   MAX_QUERY_BYTES,
   QUERY_USAGE,
   validateReadOnlySelect,
-  queryRoom,
   queryRoomAt,
   formatQueryResult,
 } = await import("../dist/query.js");
@@ -157,27 +157,34 @@ test("query on a missing room fails cleanly without creating any directory or da
   assert.equal(existsSync(dir), false, "CLI query must not create a missing room");
 });
 
-test("queryRoom refuses a writable connection that does not have PRAGMA query_only = 1", () => {
+test("queryRoomAt refuses a connection that does not have PRAGMA query_only = 1", (t) => {
   const dir = freshRoomDir();
-  const rw = openDb();
-  try {
-    assert.throws(() => queryRoom(rw, "SELECT 1"), /query_only/i);
+  openDb().close();
 
-    // openRoomReadOnly enforces both PRAGMA query_only = 1 and SQLITE_OPEN_READONLY.
-    const ro = openRoomReadOnly(dir);
-    try {
-      assert.equal(ro.prepare("PRAGMA query_only").get().query_only, 1);
-      ro.exec("PRAGMA query_only = 0");
-      assert.throws(
-        () => ro.exec("INSERT INTO messages (sender, body, ts) VALUES ('eve', 'bad', '2026-01-01T00:00:00Z')"),
-        /readonly/i,
-        "readOnly: true must still block writes even if query_only is toggled off on the raw handle",
-      );
-    } finally {
-      ro.close();
-    }
+  // queryRoomAt only ever opens read-only connections, so withhold the PRAGMA
+  // to reach the guard in withPreparedSelect.
+  const exec = DatabaseSync.prototype.exec;
+  try {
+    t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+      if (sql !== "PRAGMA query_only = 1") return exec.call(this, sql);
+    });
+    assert.throws(() => queryRoomAt(dir, "SELECT 1"), /must enable PRAGMA query_only = 1/);
   } finally {
-    rw.close();
+    t.mock.restoreAll();
+  }
+
+  // openRoomReadOnly enforces both PRAGMA query_only = 1 and SQLITE_OPEN_READONLY.
+  const ro = openRoomReadOnly(dir);
+  try {
+    assert.equal(ro.prepare("PRAGMA query_only").get().query_only, 1);
+    ro.exec("PRAGMA query_only = 0");
+    assert.throws(
+      () => ro.exec("INSERT INTO messages (sender, body, ts) VALUES ('eve', 'bad', '2026-01-01T00:00:00Z')"),
+      /readonly/i,
+      "readOnly: true must still block writes even if query_only is toggled off on the raw handle",
+    );
+  } finally {
+    ro.close();
   }
 });
 
@@ -283,34 +290,34 @@ test("allows valid read-only SELECT shapes including CTEs, comments, strings wit
   }
 });
 
-test("queryRoom works cleanly when Node 22 lacks db.setAuthorizer and stmt.columns", () => {
+test("queryRoomAt works cleanly when Node 22 lacks db.setAuthorizer and stmt.columns", (t) => {
   const dir = freshRoomDir();
   const rw = openDb();
   try {
     new Squad(rw, "bob").send("node22 compat check");
-    const ro = openRoomReadOnly(dir);
-    try {
-      const compatDb = {
-        prepare(sql) {
-          const stmt = ro.prepare(sql);
-          return {
-            setReadBigInts: (enabled) => stmt.setReadBigInts(enabled),
-            get: (...args) => stmt.get(...args),
-            iterate: (...args) => stmt.iterate(...args),
-          };
-        },
-      };
-      const r1 = queryRoom(compatDb, "SELECT id, body FROM messages ORDER BY id");
-      assert.deepEqual(r1.columns, ["id", "body"]);
-      assert.equal(r1.row_count, 1);
-      assert.equal(r1.rows[0].body, "node22 compat check");
 
-      const rEmpty = queryRoom(compatDb, "SELECT id, body FROM messages WHERE 1 = 0");
-      assert.deepEqual(rEmpty.columns, []);
-      assert.equal(rEmpty.row_count, 0);
-    } finally {
-      ro.close();
+    // queryRoomAt opens its own connections, so the older surface has to be
+    // reproduced on the prototypes node:sqlite builds them from.
+    for (const [proto, name] of [
+      [DatabaseSync.prototype, "setAuthorizer"],
+      [StatementSync.prototype, "columns"],
+    ]) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+      if (!descriptor) continue;
+      Object.defineProperty(proto, name, { ...descriptor, value: undefined });
+      t.after(() => Object.defineProperty(proto, name, descriptor));
     }
+    assert.equal(typeof rw.setAuthorizer, "undefined");
+    assert.equal(typeof rw.prepare("SELECT 1").columns, "undefined");
+
+    const r1 = queryRoomAt(dir, "SELECT id, body FROM messages ORDER BY id");
+    assert.deepEqual(r1.columns, ["id", "body"]);
+    assert.equal(r1.row_count, 1);
+    assert.equal(r1.rows[0].body, "node22 compat check");
+
+    const rEmpty = queryRoomAt(dir, "SELECT id, body FROM messages WHERE 1 = 0");
+    assert.deepEqual(rEmpty.columns, []);
+    assert.equal(rEmpty.row_count, 0);
   } finally {
     rw.close();
   }
