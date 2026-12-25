@@ -526,12 +526,6 @@ function readQueryResult(stmt: StatementSync, { limit, offset, maxBytes }: Requi
   };
 }
 
-export function queryRoom(db: DatabaseSync, sql: string, opts: QueryOptions = {}): QueryResult {
-  const normalizedSql = validateReadOnlySelect(sql);
-  const bounds = resolveBounds(opts);
-  return withPreparedSelect(db, normalizedSql, (stmt) => readQueryResult(stmt, bounds));
-}
-
 export function queryRoomAt(dir: string, sql: string, opts: QueryOptions = {}): QueryResult {
   const normalizedSql = validateReadOnlySelect(sql);
   const bounds = resolveBounds(opts);
