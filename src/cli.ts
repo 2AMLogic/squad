@@ -1063,16 +1063,23 @@ function formatRelayResult(r: RelayResult): string {
 }
 
 function formatRelayStatus(st: RelayTargetStatus, atFloor: boolean): string[] {
-  return [
+  const lines = [
     `  target:     ${st.target}`,
     ...(st.noticeLabel ? [`  notice id:  ${st.noticeLabel}`] : []),
     `  cursor:     message #${st.cursor}${st.updatedAt ? ` (last advanced ${st.updatedAt})` : " (never advanced)"}` +
       (atFloor ? " [prune floor]" : ""),
     `  lag:        ${st.lag} unshipped message(s)`,
-    `  last error: ${st.lastError ? `${st.lastError}${st.lastErrorAt ? ` (at ${st.lastErrorAt})` : ""}` : "none"}`,
-    ...(st.failedMessageId !== null ? [`  failed send: message #${st.failedMessageId}`] : []),
-    `  lease:      ${st.leaseHeld ? "held (a relay pass is in flight)" : "free"}`,
   ];
+  if (st.failedMessageId !== null) lines.push(`  failed send: message #${st.failedMessageId}`);
+  if (st.lastError) {
+    const label = st.failedMessageId === null ? "last error" : "diagnostic";
+    const when = st.lastErrorAt ? ` (at ${st.lastErrorAt})` : "";
+    lines.push(`  ${label}: ${st.lastError}${when}`);
+  } else if (st.failedMessageId === null) {
+    lines.push("  last error: none");
+  }
+  lines.push(`  lease:      ${st.leaseHeld ? "held (a relay pass is in flight)" : "free"}`);
+  return lines;
 }
 
 /** What turns relaying on, for the two places that have to say it is off. */

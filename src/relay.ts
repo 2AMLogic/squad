@@ -1431,7 +1431,8 @@ export function skipRelayMessage(db: DatabaseSync, target: string, id: number): 
     if (!row) throw new Error("relay: unknown target");
     const token = acquireLease(db, target, DEFAULT_LEASE_MS, Date.now());
     if (token === null) throw new Error("relay: target has a live shipping lease");
-    if (!row.last_error || row.failed_message_id !== id)
+    // Older shippers can overwrite the diagnostic after releasing their lease.
+    if (row.failed_message_id !== id)
       throw new Error(`relay: the last pass did not fail sending message #${id}`);
     // Safehouse advances even past filtered rows, so a failed send must be
     // the very next stored row. Recheck eligibility against today's filters.
@@ -1470,7 +1471,7 @@ export interface RelayTargetStatus {
   updatedAt: string | null;
   /** Messages past the cursor that a pass would ship (after `kinds`). */
   lag: number;
-  /** Most recent failed pass's reason, or null when the last pass succeeded. */
+  /** Stored diagnostic text, which older shippers can change after releasing the lease. */
   lastError: string | null;
   lastErrorAt: string | null;
   /** A shipping lease is live right now (a pass is in flight somewhere). */

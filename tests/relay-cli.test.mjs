@@ -828,6 +828,56 @@ test("relay skip advances only the failed Safehouse send and records the gap ato
   assert.equal(notices().length, 1);
 });
 
+test("relay skip survives a legacy pass clearing the diagnostic after releasing its lease", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, []);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+  const legacy = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => legacy.close());
+  const cursor = () => legacy.prepare("SELECT * FROM relay_cursors WHERE target=?").get(target);
+
+  // Squad 0.19.78 releases the lease for its empty pass before clearing the
+  // diagnostic by target. Pause it at that boundary.
+  const token = Date.now() + 60_000;
+  legacy.prepare(
+    "INSERT INTO relay_cursors (target, last_message_id, updated_at, lease_expires) VALUES (?, 0, NULL, ?)",
+  ).run(target, token);
+  legacy.prepare("UPDATE relay_cursors SET lease_expires=0 WHERE target=? AND lease_expires=?").run(target, token);
+
+  seed(dir, ["too large"]);
+  daemon.state.send = "reject";
+  const pass = await runCli(["relay"], env);
+  assert.equal(pass.status, 1);
+  assert.match(cursor().last_error, /rejected message #1/);
+  assert.equal(cursor().failed_message_id, 1);
+
+  const cleared = legacy.prepare(
+    "UPDATE relay_cursors SET last_error=NULL, last_error_at=NULL WHERE target=? AND last_error IS NOT NULL",
+  ).run(target);
+  assert.equal(cleared.changes, 1);
+  assert.equal(cursor().last_error, null);
+  assert.equal(cursor().last_message_id, 0);
+  assert.equal(cursor().failed_message_id, 1);
+  const status = await runCli(["relay", "status"], env);
+  assert.equal(status.status, 0, status.stderr);
+
+  const args = ["relay", "skip", target, "--message", "1"];
+  const skipped = await runCli(args, env);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(status.stdout, /failed send: message #1/);
+  assert.doesNotMatch(status.stdout, /last error: none/);
+  assert.equal(cursor().last_message_id, 1);
+  assert.equal(cursor().failed_message_id, null);
+  assert.equal(cursor().lease_expires, 0);
+  assert.equal((await runCli(args, env)).status, 1, "the same failure cannot be skipped twice");
+  const notices = legacy.prepare("SELECT body FROM messages WHERE sender='relay' AND kind='system'").all();
+  assert.deepEqual(notices.map((row) => row.body), [skipped.stdout.trim()]);
+  assert.match(skipped.stdout, /Skipped message #1 for safehouse:/);
+  assert.equal(daemon.bodies().length, 1, "skip never retries the send");
+});
+
 test("relay skip refuses a failure before the first Safehouse send is written", async (t) => {
   const dir = freshRoom(t);
   seed(dir, ["still waiting"]);
