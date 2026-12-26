@@ -9,8 +9,21 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #489**: feat: retire unused relay cursors and skip failed Safehouse sends
+- **Issue #474** (closed): Add relay commands to retire an old target or skip a refused message, so prune is not held back forever
+
 ### 2026-12-25
 
+- **PR #488**: fix: deduplicate tagged inbound Safehouse retries
+- **PR #487**: fix: stop waker --follow after the current pass on SIGINT/SIGTERM
+- **PR #485**: refactor: remove test-only queryRoom and test queryRoomAt directly
+- **PR #483**: refactor: extract cross-room delivery from core.ts into src/deliveries.ts
+- **Issue #475** (closed): Drop repeated inbound safehouse messages by their squad.message_id, not only by Matrix event id
+- **Issue #486** (closed): Use timers/promises for the waker and relay follow-loop sleep (fixes delayed waker shutdown)
+- **Issue #482** (closed): Remove test-only queryRoom() and point its tests at queryRoomAt
+- **Issue #476** (closed): Extract cross-room delivery from src/core.ts into its own module
 - **PR #480**: refactor: merge duplicate env-var parsers into one envNumber
 - **PR #478**: docs: refresh ROADMAP.md to 0.19.75 and the open tracker
 - **Issue #479** (closed): Merge duplicate env-var parsers envCount and envMinutes into one envNumber
