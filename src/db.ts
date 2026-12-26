@@ -448,7 +448,9 @@ CREATE TABLE IF NOT EXISTS relay_cursors (
   updated_at TEXT,
   lease_expires INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  last_error_at TEXT
+  last_error_at TEXT,
+  -- Only a failed Safehouse send identifies one message that can be skipped.
+  failed_message_id INTEGER
 );
 -- Local source identity shared by all Safehouse destinations. Like relay_cursors,
 -- this belongs to this database and is independent of imported room content.
@@ -489,6 +491,22 @@ END;
 CREATE TRIGGER IF NOT EXISTS safehouse_events_reused_id AFTER INSERT ON messages
 BEGIN
   UPDATE safehouse_events SET message_id = NULL WHERE message_id = NEW.id;
+END;
+-- Local row identity for Safehouse sends. Imports can reuse a numeric id
+-- even for a byte-identical row. Keep the token out of the portable message
+-- schema so import creates a fresh one. In-place updates leave it intact.
+-- Existing messages need no backfill: inserting their replacement creates a token.
+CREATE TABLE IF NOT EXISTS relay_message_identities (
+  message_id INTEGER PRIMARY KEY,
+  token BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS relay_message_identity_inserted AFTER INSERT ON messages
+BEGIN
+  INSERT INTO relay_message_identities (message_id, token) VALUES (NEW.id, randomblob(16));
+END;
+CREATE TRIGGER IF NOT EXISTS relay_message_identity_deleted AFTER DELETE ON messages
+BEGIN
+  DELETE FROM relay_message_identities WHERE message_id = OLD.id;
 END;
 -- References to images put in the room's Safehouse room (#454), one per
 -- content hash per destination: what squad blob get reads to fetch the bytes.
@@ -1118,6 +1136,23 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error TEXT");
   if (!cols.some((c) => c.name === "last_error_at"))
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
+  if (!cols.some((c) => c.name === "failed_message_id"))
+    db.exec("ALTER TABLE relay_cursors ADD COLUMN failed_message_id INTEGER");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS relay_cursors_failed_message ON relay_cursors (failed_message_id)
+    WHERE failed_message_id IS NOT NULL;
+    -- An import can assign this ID to a different message after a clear.
+    CREATE TRIGGER IF NOT EXISTS relay_failed_message_deleted AFTER DELETE ON messages
+    BEGIN
+      UPDATE relay_cursors SET failed_message_id=NULL WHERE failed_message_id=OLD.id;
+    END;
+    -- Older shippers also acquire the lease, but know nothing about failed sends.
+    CREATE TRIGGER IF NOT EXISTS relay_failed_message_leased AFTER UPDATE OF lease_expires ON relay_cursors
+    WHEN NEW.lease_expires <> 0 AND NEW.failed_message_id IS NOT NULL
+    BEGIN
+      UPDATE relay_cursors SET failed_message_id=NULL WHERE target=NEW.target;
+    END;
+  `);
 }
 
 function ensureSafehouseEventColumns(db: DatabaseSync): void {

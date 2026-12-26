@@ -37,7 +37,7 @@ import { formatRoomDoctorReport } from "./room-doctor.js";
 import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
-import { formatPruneReport, parseDuration, retentionMs } from "./retention.js";
+import { formatPruneReport, parseDuration, relayFloorTargets, retentionMs } from "./retention.js";
 import { formatHandoff, parseHandoff, type ParsedHandoff } from "./handoff.js";
 import {
   DEFAULT_SEARCH_LIMIT,
@@ -63,6 +63,7 @@ import {
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs, shellPath } from "./prompt.js";
 import {
+  forgetRelayTarget,
   isSafehouseConfig,
   opportunisticSafehouseSync,
   relayConfigsFromEnv,
@@ -70,6 +71,7 @@ import {
   relayKnownTargets,
   relayOnce,
   relayStatus,
+  skipRelayMessage,
   type RelayResult,
   type RelayTargetConfig,
   type RelayTargetStatus,
@@ -705,8 +707,12 @@ Human CLI usage:
   squad relay --follow [--interval <seconds>]
                                Keep shipping new messages (poll every 5s by
                                default) until Ctrl-C / SIGTERM
-  squad relay status          Configured target(s), cursor lag, and last error
-                               (or "not configured")
+  squad relay status          Show configured and previous targets, prune
+                               floor, cursor lag, and last error
+  squad relay forget <target> Remove an unconfigured target's idle cursor
+  squad relay skip <target> --message <id>
+                               Skip the last failed Safehouse send if still next
+                               and post a system notice. Quote the target from status.
   squad blob put <path>       Upload a PNG, JPEG, WebP or GIF of at most
                                10 MiB to this room's configured safehouse
                                room and print its reference: the SHA-256 to
@@ -1007,18 +1013,26 @@ async function reportWaker(): Promise<void> {
 }
 
 export const RELAY_USAGE =
-  "usage: squad relay [--once] | squad relay --follow [--interval <seconds>] | squad relay status";
+  "usage: squad relay [--once] | squad relay --follow [--interval <seconds>] | squad relay status | " +
+  "squad relay forget <target> | squad relay skip <target> --message <id>";
 
 export type RelayCommand =
   | { mode: "once" }
   | { mode: "follow"; intervalMs: number }
   | { mode: "status" }
+  | { mode: "forget"; target: string }
+  | { mode: "skip"; target: string; id: number }
   | { mode: "help" };
 
 /** Parse `squad relay ...` arguments. Throws the usage string on anything else. */
 export function parseRelayArgs(args: string[]): RelayCommand {
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) return { mode: "help" };
   if (args.length === 1 && args[0] === "status") return { mode: "status" };
+  if (args.length === 2 && args[0] === "forget" && args[1].trim()) return { mode: "forget", target: args[1] };
+  if (args.length === 4 && args[0] === "skip" && args[1].trim() && args[2] === "--message") {
+    const id = Number(args[3]);
+    if (/^[1-9]\d*$/.test(args[3]) && Number.isSafeInteger(id)) return { mode: "skip", target: args[1], id };
+  }
   if (args.length === 0 || (args.length === 1 && args[0] === "--once")) return { mode: "once" };
   if (args[0] === "--follow") {
     if (args.length === 1) return { mode: "follow", intervalMs: 5000 };
@@ -1048,14 +1062,24 @@ function formatRelayResult(r: RelayResult): string {
   }
 }
 
-function formatRelayStatus(st: RelayTargetStatus): string[] {
-  return [
+function formatRelayStatus(st: RelayTargetStatus, atFloor: boolean): string[] {
+  const lines = [
     `  target:     ${st.target}`,
-    `  cursor:     message #${st.cursor}${st.updatedAt ? ` (last advanced ${st.updatedAt})` : " (never advanced)"}`,
+    ...(st.noticeLabel ? [`  notice id:  ${st.noticeLabel}`] : []),
+    `  cursor:     message #${st.cursor}${st.updatedAt ? ` (last advanced ${st.updatedAt})` : " (never advanced)"}` +
+      (atFloor ? " [prune floor]" : ""),
     `  lag:        ${st.lag} unshipped message(s)`,
-    `  last error: ${st.lastError ? `${st.lastError}${st.lastErrorAt ? ` (at ${st.lastErrorAt})` : ""}` : "none"}`,
-    `  lease:      ${st.leaseHeld ? "held (a relay pass is in flight)" : "free"}`,
   ];
+  if (st.failedMessageId !== null) lines.push(`  failed send: message #${st.failedMessageId}`);
+  if (st.lastError) {
+    const label = st.failedMessageId === null ? "last error" : "diagnostic";
+    const when = st.lastErrorAt ? ` (at ${st.lastErrorAt})` : "";
+    lines.push(`  ${label}: ${st.lastError}${when}`);
+  } else if (st.failedMessageId === null) {
+    lines.push("  last error: none");
+  }
+  lines.push(`  lease:      ${st.leaseHeld ? "held (a relay pass is in flight)" : "free"}`);
+  return lines;
 }
 
 /** What turns relaying on, for the two places that have to say it is off. */
@@ -1069,18 +1093,42 @@ const RELAY_ENABLE_HINT =
  * they share the `room` label for different things (a dashboard attribute
  * here, the Matrix room there).
  */
-function formatRelayTarget(db: DatabaseSync, config: RelayTargetConfig, grouped: boolean): string[] {
+function formatRelayTarget(
+  config: RelayTargetConfig,
+  status: RelayTargetStatus,
+  grouped: boolean,
+  atFloor: boolean,
+): string[] {
   const lines: string[] = [];
   if (grouped) lines.push(`  transport:  ${isSafehouseConfig(config) ? "safehouse" : "otlp"}`);
   if (isSafehouseConfig(config))
     lines.push(`  socket:     ${config.socket}`, `  room:       ${config.room}`, `  persona:    ${config.persona}`);
   else lines.push(`  room:       ${config.room}`);
   lines.push(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
-  lines.push(...formatRelayStatus(relayStatus(db, config.target, config.kinds)));
+  lines.push(...formatRelayStatus(status, atFloor));
   return lines;
 }
 
-/** `squad relay [--once|--follow|status]` (#113), once per configured target. */
+/** Capture both kinds of targets and their shared prune floor before printing. */
+function readRelayStatuses(db: DatabaseSync, configs: RelayTargetConfig[]) {
+  db.exec("BEGIN");
+  try {
+    const now = Date.now();
+    const floor = new Set(relayFloorTargets(db));
+    const configured = configs.map((config) => ({
+      config,
+      status: relayStatus(db, config.target, config.kinds, now),
+    }));
+    const retired = relayKnownTargets(db)
+      .filter((target) => !configs.some((config) => config.target === target))
+      .map((target) => relayStatus(db, target, null, now));
+    return { floor, configured, retired };
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+  }
+}
+
+/** Only shipping passes register new targets. */
 async function runRelay(command: RelayCommand): Promise<void> {
   if (command.mode === "help") {
     console.log(RELAY_USAGE);
@@ -1089,19 +1137,27 @@ async function runRelay(command: RelayCommand): Promise<void> {
   const configs = relayConfigsFromEnv();
   const db = openCliDb();
   try {
+    if (command.mode === "forget") {
+      const held = forgetRelayTarget(db, command.target, configs);
+      console.log(`relay: forgot ${command.target} (held ${held} message(s) above its cursor)`);
+      return;
+    }
+    if (command.mode === "skip") {
+      console.log(skipRelayMessage(db, command.target, command.id));
+      return;
+    }
     if (command.mode === "status") {
-      if (!configs.length) {
-        console.log(`relay: not configured (${RELAY_ENABLE_HINT}; see 'squad help')`);
-        const known = relayKnownTargets(db);
-        if (known.length) {
-          console.log("previously relayed targets in this room:");
-          for (const target of known) for (const line of formatRelayStatus(relayStatus(db, target))) console.log(line);
-        }
-        return;
+      const { floor, configured, retired } = readRelayStatuses(db, configs);
+      console.log(
+        configs.length ? "relay: configured" : `relay: not configured (${RELAY_ENABLE_HINT}; see 'squad help')`,
+      );
+      for (const { config, status } of configured) {
+        const lines = formatRelayTarget(config, status, configs.length > 1, floor.has(status.target));
+        for (const line of lines) console.log(line);
       }
-      console.log("relay: configured");
-      for (const config of configs)
-        for (const line of formatRelayTarget(db, config, configs.length > 1)) console.log(line);
+      if (retired.length) console.log("previously relayed targets in this room (unconfigured):");
+      for (const status of retired)
+        for (const line of formatRelayStatus(status, floor.has(status.target))) console.log(line);
       return;
     }
     if (!configs.length) throw new Error(`relay: not configured -- ${RELAY_ENABLE_HINT} (see 'squad help')`);

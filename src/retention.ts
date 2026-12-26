@@ -227,16 +227,22 @@ export function prunableMessageSql(includeHandoffs = false): string {
 }
 
 /**
- * A relay target's high-water mark: messages above the lowest one have not
- * reached every configured endpoint yet. That is the lowest
- * `relay_cursors.last_message_id`, or `Number.MAX_SAFE_INTEGER` when no
- * target is configured: the id bound a prunable message must not exceed.
+ * Prune protects every message above the lowest stored cursor, including
+ * cursors left by retired targets. With no rows there is no upper bound.
  */
 export function relayFloor(db: DatabaseSync): number {
   const lowest = (
     db.prepare("SELECT MIN(last_message_id) AS m FROM relay_cursors").get() as { m: number | null }
   ).m;
   return lowest ?? Number.MAX_SAFE_INTEGER;
+}
+
+/** Every stored target tied at the prune floor. */
+export function relayFloorTargets(db: DatabaseSync, floor = relayFloor(db)): string[] {
+  return db
+    .prepare("SELECT target FROM relay_cursors WHERE last_message_id=? ORDER BY target")
+    .all(floor)
+    .map((row) => String(row.target));
 }
 
 /**
@@ -327,8 +333,6 @@ export function pruneRoom(db: DatabaseSync, opts: PruneOptions): PruneReport {
   let report: PruneReport;
   db.exec("SAVEPOINT squad_prune");
   try {
-    // A relay target's high-water mark: messages above the lowest one have
-    // not reached every configured endpoint yet.
     const floor = relayFloor(db);
     const prunable = prunableMessageSql(includeHandoffs);
 

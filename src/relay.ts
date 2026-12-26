@@ -5,7 +5,7 @@ import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
 import type { MessageKind } from "./core.js";
-import { squadDir } from "./db.js";
+import { immediate, squadDir } from "./db.js";
 import { formatHandoff } from "./handoff.js";
 import { queueDeferred, withSafehouseInbox, type DeferredEnvelope } from "./safehouse-inbox.js";
 
@@ -177,6 +177,10 @@ interface MessageRow {
   body: string;
   ts: string;
   occurrences: number;
+}
+
+interface SafehouseMessageRow extends MessageRow {
+  token: Uint8Array | null;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -652,19 +656,8 @@ function acquireLease(db: DatabaseSync, target: string, leaseMs: number, now: nu
   return Number(changed.changes) > 0 ? token : null;
 }
 
-/** Release a lease we still hold. Fenced: never clears a re-acquired one. */
-function releaseLease(db: DatabaseSync, target: string, token: number): void {
-  db.prepare("UPDATE relay_cursors SET lease_expires=0 WHERE target=? AND lease_expires=?").run(
-    target,
-    token,
-  );
-}
-
 function readCursor(db: DatabaseSync, target: string): number {
-  const row = db.prepare("SELECT last_message_id FROM relay_cursors WHERE target=?").get(target) as
-    | { last_message_id: number }
-    | undefined;
-  return row ? Number(row.last_message_id) : 0;
+  return relayCursor(db, target)?.last_message_id ?? 0;
 }
 
 /** Establish the prune floor for every destination before the first pass can advance it. */
@@ -775,11 +768,7 @@ export async function relayOnce(
   config: RelayTargetConfig,
   options: RelayOptions = {},
 ): Promise<RelayResult> {
-  const result = isSafehouseConfig(config)
-    ? await safehousePass(db, config, options.signal)
-    : await relayPass(db, config, options.signal);
-  recordOutcome(db, result, options.signal);
-  return result;
+  return isSafehouseConfig(config) ? safehousePass(db, config, options.signal) : relayPass(db, config, options.signal);
 }
 
 /** Options for `relayOnce()`. */
@@ -795,24 +784,42 @@ export interface RelayOptions {
 }
 
 /**
- * Persist the pass's failure reason (or clear it) for `squad relay status`.
- * A "lease-held" pass learned nothing about the endpoint and an aborted pass
- * failed because we asked it to, so neither touches the stored error.
+ * Publish the result and release the lease in one fenced write. A stale
+ * shipper cannot authorize a skip after another pass took over. Interrupts
+ * leave the last diagnostic intact but never authorize a skip.
  * Best-effort: the engine's never-throws contract outranks bookkeeping.
  */
-function recordOutcome(db: DatabaseSync, result: RelayResult, signal?: AbortSignal): void {
+function finishPass(
+  db: DatabaseSync,
+  result: RelayResult,
+  token: number,
+  signal?: AbortSignal,
+  failedMessage?: SafehouseMessageRow,
+): void {
   try {
-    if (result.status === "lease-held" || signal?.aborted) return;
-    if (result.status === "failed")
-      db.prepare("UPDATE relay_cursors SET last_error=?, last_error_at=? WHERE target=?").run(
-        result.error ?? "relay: pass failed",
-        new Date().toISOString(),
+    if (signal?.aborted) {
+      db.prepare("UPDATE relay_cursors SET lease_expires=0 WHERE target=? AND lease_expires=?").run(
         result.target,
+        token,
       );
-    else
-      db.prepare(
-        "UPDATE relay_cursors SET last_error=NULL, last_error_at=NULL WHERE target=? AND last_error IS NOT NULL",
-      ).run(result.target);
+      return;
+    }
+    const failed = result.status === "failed";
+    // Publish the ID only if this is still the same row, even if a system
+    // notice has repeated or an import reused the numeric ID.
+    db.prepare(
+      "UPDATE relay_cursors SET lease_expires=0, last_error=?, last_error_at=?, " +
+        "failed_message_id=(SELECT m.id FROM messages m LEFT JOIN relay_message_identities i ON i.message_id=m.id " +
+        "WHERE m.id=? AND i.token IS ?) " +
+        "WHERE target=? AND lease_expires=?",
+    ).run(
+      failed ? (result.error ?? "relay: pass failed") : null,
+      failed ? new Date().toISOString() : null,
+      failedMessage?.id ?? null,
+      failedMessage?.token ?? null,
+      result.target,
+      token,
+    );
   } catch {
     // e.g. the db was closed under a fire-and-forget pass: nothing to record into.
   }
@@ -909,11 +916,7 @@ async function relayPass(
     result.error = `relay: ${config.target}: ${err instanceof Error ? err.message : String(err)}`;
     return result;
   } finally {
-    try {
-      releaseLease(db, config.target, token);
-    } catch {
-      // Closed db: the lease simply expires on its own after leaseMs.
-    }
+    finishPass(db, result, token, signal);
   }
 }
 
@@ -1108,20 +1111,26 @@ export class SafehouseConnection {
   }
 
   /** Write one request line and resolve with the reply that echoes its `id`. */
-  request(request: SafehouseRequest): Promise<SafehouseReply> {
+  request(request: SafehouseRequest, onWrite?: () => void): Promise<SafehouseReply> {
     // The pass may have been aborted between the connection opening and now.
     if (this.signal?.aborted && !this.failure) this.onAbort();
+    if (!this.socket.writable && !this.failure) {
+      this.fail(new SafehouseRequestError("safehoused closed the connection", "closed"));
+    }
     if (this.failure) return Promise.reject(this.failure);
     if (this.pending) return Promise.reject(new Error("relay: a safehouse request is already in flight"));
     return new Promise<SafehouseReply>((resolve, reject) => {
+      const line = `${JSON.stringify(request)}\n`;
       const timer = setTimeout(
         () => this.fail(new SafehouseRequestError(`no reply within ${this.timeoutMs}ms`, "timeout")),
         this.timeoutMs,
       );
       this.pending = { id: request.id, resolve, reject, timer };
-      this.socket.write(`${JSON.stringify(request)}\n`, (err) => {
+      this.socket.write(line, (err) => {
         if (err) this.fail(err);
       });
+      // Even a queued write may reach the daemon before the connection fails.
+      onWrite?.();
     });
   }
 
@@ -1240,14 +1249,17 @@ function unreachableError(socketPath: string, err: unknown): Error {
   );
 }
 
-/** The `error` of a pass whose send of message `id` failed on the wire. */
+/** The `error` of a pass whose send of message `id` could not complete. */
 function sendFailure(
   config: SafehouseRelayConfig,
   id: number,
   err: unknown,
   signal: AbortSignal | undefined,
+  sendStarted: boolean,
 ): string {
   if (signal?.aborted) return `relay: ${config.target}: pass interrupted at message #${id}`;
+  const detail = err instanceof Error ? err.message : String(err);
+  if (!sendStarted) return `relay: safehouse ${config.target} could not write message #${id}: ${detail}`;
   const unknown = "whether it reached the room is unknown, so it will be sent again";
   if (err instanceof SafehouseRequestError && err.kind === "timeout")
     return (
@@ -1256,7 +1268,7 @@ function sendFailure(
     );
   if (err instanceof SafehouseRequestError && err.kind === "closed")
     return `relay: safehouse ${config.target} closed the connection before acknowledging message #${id}; ${unknown}`;
-  return `relay: safehouse ${config.target}: ${err instanceof Error ? err.message : String(err)} (message #${id})`;
+  return `relay: safehouse ${config.target}: ${detail} (message #${id})`;
 }
 
 /**
@@ -1284,16 +1296,18 @@ async function safehousePass(
   let token = claimOutbox(db, config.target, config.leaseMs, result);
   if (token === null) return result;
   let session: { connection: SafehouseConnection; roomId: string; sourceId: string } | undefined;
+  let unacknowledged: SafehouseMessageRow | undefined;
   try {
     let cursor = readCursor(db, config.target);
     result.cursor = cursor;
     const select = db.prepare(
-      "SELECT id, sender, kind, body, ts, occurrences FROM messages WHERE id>? ORDER BY id LIMIT ?",
+      "SELECT m.id, m.sender, m.kind, m.body, m.ts, m.occurrences, i.token " +
+        "FROM messages m LEFT JOIN relay_message_identities i ON i.message_id=m.id WHERE m.id>? ORDER BY m.id LIMIT ?",
     );
     let nextId = 3; // hello, members and list_rooms take 0..2
     for (;;) {
       if (signal?.aborted) break;
-      const rows = select.all(cursor, config.batchSize) as unknown as MessageRow[];
+      const rows = select.all(cursor, config.batchSize) as unknown as SafehouseMessageRow[];
       if (!rows.length) break;
       result.scanned += rows.length;
       result.batches += 1;
@@ -1314,10 +1328,12 @@ async function safehousePass(
         if (shouldSend && session) {
           let reply: SafehouseReply;
           try {
-            reply = await session.connection.request(toSendRequest(row, session, nextId++));
+            reply = await session.connection.request(toSendRequest(row, session, nextId++), () => {
+              unacknowledged = row;
+            });
           } catch (err) {
             result.status = "failed";
-            result.error = sendFailure(config, row.id, err, signal);
+            result.error = sendFailure(config, row.id, err, signal, unacknowledged !== undefined);
             return result;
           }
           if (reply.ok !== true) {
@@ -1327,6 +1343,7 @@ async function safehousePass(
               `relay: ${config.target} rejected message #${row.id}: ${reply.error ?? "no reason given"}`;
             return result;
           }
+          unacknowledged = undefined;
           const nowIso = new Date().toISOString();
           const replyRoomId =
             typeof reply.room_id === "string" && /^!\S+$/.test(reply.room_id.trim())
@@ -1363,24 +1380,98 @@ async function safehousePass(
     return result;
   } finally {
     session?.connection.close();
-    try {
-      releaseLease(db, config.target, token);
-    } catch {
-      // Closed db: the lease simply expires on its own after leaseMs.
-    }
+    finishPass(db, result, token, signal, unacknowledged);
   }
+}
+
+function relayCursor(db: DatabaseSync, target: string) {
+  return db.prepare("SELECT * FROM relay_cursors WHERE target=?").get(target) as
+    | {
+        last_message_id: number;
+        updated_at: string | null;
+        lease_expires: number;
+        last_error: string | null;
+        last_error_at: string | null;
+        failed_message_id: number | null;
+      }
+    | undefined;
+}
+
+/** Count everything this cursor protects, including rows also held by other targets. */
+export function forgetRelayTarget(db: DatabaseSync, target: string, configs: RelayTargetConfig[]): number {
+  if (configs.some((config) => config.target === target)) throw new Error("relay: cannot forget a configured target");
+  return immediate(db, () => {
+    const row = relayCursor(db, target);
+    if (!row) throw new Error("relay: unknown target");
+    if (row.lease_expires > Date.now()) throw new Error("relay: target has a live shipping lease");
+    const held = db.prepare("SELECT COUNT(*) AS n FROM messages WHERE id>?").get(row.last_message_id);
+    db.prepare("DELETE FROM relay_cursors WHERE target=?").run(target);
+    return Number(held!.n);
+  });
+}
+
+function safehouseRoomSpec(target: string): string {
+  const index = target.lastIndexOf(" room=");
+  return index < 0 ? "" : target.slice(index + " room=".length);
+}
+
+/** Distinguish sockets serving the same room without sending a local path to the archive. */
+function safehouseLabel(target: string): string {
+  const key = createHash("sha256").update(target).digest("hex").slice(0, 12);
+  return `safehouse:${key} room=${safehouseRoomSpec(target)}`;
+}
+
+/** Advance one failed send and post its system notice in the same transaction. */
+export function skipRelayMessage(db: DatabaseSync, target: string, id: number): string {
+  if (!target.startsWith(SAFEHOUSE_TARGET_PREFIX))
+    throw new Error("relay: cannot skip a single message on OTLP because it acknowledges whole batches");
+  return immediate(db, () => {
+    // Snapshot the failure under the write lock before acquiring the lease clears it.
+    const row = relayCursor(db, target);
+    if (!row) throw new Error("relay: unknown target");
+    const token = acquireLease(db, target, DEFAULT_LEASE_MS, Date.now());
+    if (token === null) throw new Error("relay: target has a live shipping lease");
+    // Older shippers can overwrite the diagnostic after releasing their lease.
+    if (row.failed_message_id !== id)
+      throw new Error(`relay: the last pass did not fail sending message #${id}`);
+    // Safehouse advances even past filtered rows, so a failed send must be
+    // the very next stored row. Recheck eligibility against today's filters.
+    const next = db.prepare("SELECT id, kind FROM messages WHERE id>? ORDER BY id LIMIT 1").get(row.last_message_id);
+    const kinds = relayKinds(process.env);
+    if (
+      next?.id !== id ||
+      (kinds && !kinds.includes(String(next.kind))) ||
+      isInboundSafehouseRow(db, id, target, safehouseRoomSpec(target))
+    ) {
+      throw new Error(`relay: message #${id} is not the next message this target would send`);
+    }
+
+    const now = new Date().toISOString();
+    const updated = db
+      .prepare(
+        "UPDATE relay_cursors SET last_message_id=?, updated_at=?, lease_expires=0, last_error=NULL, last_error_at=NULL " +
+          "WHERE target=? AND lease_expires=?",
+      )
+      .run(id, now, target, token);
+    if (!updated.changes) throw new Error("relay: lost the shipping lease");
+    const notice = `Skipped message #${id} for ${safehouseLabel(target)}. Delivery was not confirmed.`;
+    db.prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('relay', 'system', ?, ?)").run(notice, now);
+    return notice;
+  });
 }
 
 /** What `squad relay status` reports for one target. */
 export interface RelayTargetStatus {
   target: string;
+  noticeLabel: string | null;
+  failedMessageId: number | null;
   /** `relay_cursors.last_message_id`; 0 for a target that never shipped. */
   cursor: number;
   /** When the cursor last moved, or null. */
   updatedAt: string | null;
   /** Messages past the cursor that a pass would ship (after `kinds`). */
   lag: number;
-  /** Most recent failed pass's reason, or null when the last pass succeeded. */
+  /** Stored diagnostic text, which older shippers can change after releasing the lease. */
   lastError: string | null;
   lastErrorAt: string | null;
   /** A shipping lease is live right now (a pass is in flight somewhere). */
@@ -1401,23 +1492,10 @@ export function relayStatus(
   kinds: string[] | null = null,
   now = Date.now(),
 ): RelayTargetStatus {
-  const row = db
-    .prepare(
-      "SELECT last_message_id, updated_at, lease_expires, last_error, last_error_at FROM relay_cursors WHERE target=?",
-    )
-    .get(target) as
-    | {
-        last_message_id: number;
-        updated_at: string | null;
-        lease_expires: number;
-        last_error: string | null;
-        last_error_at: string | null;
-      }
-    | undefined;
+  const row = relayCursor(db, target);
   const cursor = row ? Number(row.last_message_id) : 0;
   const isSafehouse = target.startsWith(SAFEHOUSE_TARGET_PREFIX);
-  const roomIdx = isSafehouse ? target.lastIndexOf(" room=") : -1;
-  const roomSpec = roomIdx >= 0 ? target.slice(roomIdx + " room=".length) : "";
+  const roomSpec = isSafehouse ? safehouseRoomSpec(target) : "";
   const fromRoom = isSafehouse
     ? " AND NOT EXISTS (SELECT 1 FROM safehouse_events e WHERE e.message_id = messages.id AND e.direction = 'inbound' AND (e.target = ? OR e.room_id = ?))"
     : "";
@@ -1433,6 +1511,8 @@ export function relayStatus(
   ) as { n: number };
   return {
     target,
+    noticeLabel: isSafehouse ? safehouseLabel(target) : null,
+    failedMessageId: row?.failed_message_id ?? null,
     cursor,
     updatedAt: row?.updated_at ?? null,
     lag: Number(lagRow.n),
@@ -1442,7 +1522,7 @@ export function relayStatus(
   };
 }
 
-/** Every target this room has ever relayed to, for status with no config. */
+/** All stored targets, including those absent from this process's configuration. */
 export function relayKnownTargets(db: DatabaseSync): string[] {
   return (
     db.prepare("SELECT target FROM relay_cursors ORDER BY target").all() as unknown as {

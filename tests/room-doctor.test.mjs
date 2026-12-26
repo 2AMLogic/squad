@@ -560,8 +560,8 @@ test("storage diagnostics report prunable-message byte estimate and recommend sq
      VALUES ('d-storage', 'r-storage', ?, '/elsewhere', 'peer', 'pending', ?)`,
   ).run(mPending.id, oldTs);
   db.prepare(
-    "INSERT INTO relay_cursors (target, last_message_id) VALUES ('https://collector/v1/logs', ?)",
-  ).run(mPending.id);
+    "INSERT INTO relay_cursors (target, last_message_id) VALUES ('https://collector/v1/logs', ?), ('safehouse:/a room=b', ?)",
+  ).run(mPending.id, mPending.id);
   db.prepare("UPDATE messages SET ts = ? WHERE id <= ?").run(oldTs, mUnshipped.id);
   squad.send("fresh message");
 
@@ -571,6 +571,7 @@ test("storage diagnostics report prunable-message byte estimate and recommend sq
   assert.ok(prunable.estimated_bytes >= 6000, `expected >= 6000 bytes, got ${prunable.estimated_bytes}`);
   assert.equal(prunable.kept_pending_deliveries, 1);
   assert.equal(prunable.kept_unshipped, 1);
+  assert.deepEqual(prunable.relay_floor_targets, ["https://collector/v1/logs", "safehouse:/a room=b"]);
   assert.ok(prunable.older_than !== null);
   assert.ok(prunable.cutoff !== null);
 
@@ -583,6 +584,7 @@ test("storage diagnostics report prunable-message byte estimate and recommend sq
 
   const formatted = formatRoomDoctorReport(report);
   assert.match(formatted, /squad prune/);
+  for (const target of prunable.relay_floor_targets) assert.ok(formatted.includes(target));
 });
 
 test("storage diagnostics respect SQUAD_RETENTION_DAYS=0 without emitting a prune finding", (t) => {

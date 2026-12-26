@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -166,6 +166,8 @@ test("squad relay argument parsing", () => {
   assert.deepEqual(parseRelayArgs(["--follow"]), { mode: "follow", intervalMs: 5000 });
   assert.deepEqual(parseRelayArgs(["--follow", "--interval", "0.5"]), { mode: "follow", intervalMs: 500 });
   assert.deepEqual(parseRelayArgs(["status"]), { mode: "status" });
+  assert.deepEqual(parseRelayArgs(["forget", "old"]), { mode: "forget", target: "old" });
+  assert.deepEqual(parseRelayArgs(["skip", "a b", "--message", "42"]), { mode: "skip", target: "a b", id: 42 });
   assert.deepEqual(parseRelayArgs(["--help"]), { mode: "help" });
   for (const bad of [
     ["--once", "--follow"],
@@ -174,6 +176,10 @@ test("squad relay argument parsing", () => {
     ["--follow", "--interval", "-1"],
     ["--follow", "--interval", "soon"],
     ["status", "--verbose"],
+    ["forget"],
+    ["forget", "old", "extra"],
+    ["skip", "target"],
+    ...["0", "-1", "1.5", "1e2", "9007199254740993"].map((id) => ["skip", "target", "--message", id]),
     ["--bogus"],
     ["--interval", "5"],
   ])
@@ -184,6 +190,8 @@ test("help documents the relay command, every relay env var, and the safehouse c
   assert.match(HELP, /squad relay \[--once\]/);
   assert.match(HELP, /squad relay --follow/);
   assert.match(HELP, /squad relay status/);
+  assert.match(HELP, /squad relay forget <target>/);
+  assert.match(HELP, /squad relay skip <target> --message <id>/);
   for (const v of RELAY_VARS) assert.ok(HELP.includes(v), `${v} is in squad help`);
   assert.match(HELP, /sends message bodies off this machine/);
   assert.match(HELP, /\.squad\/safehouse\.json/);
@@ -230,6 +238,7 @@ test("squad relay --once backfills full history on a newly-enabled room, then st
   assert.match(before.stdout, /lag: +3 unshipped message\(s\)/);
   assert.match(before.stdout, /cursor: +message #0 \(never advanced\)/);
   assert.match(before.stdout, /last error: none/);
+  assert.doesNotMatch(before.stdout, /prune floor/i, "a configured target without a cursor sets no floor");
 
   const once = await runCli(["relay", "--once"], env);
   assert.equal(once.status, 0, once.stdout + once.stderr);
@@ -313,11 +322,67 @@ test("an existing relay_cursors table from #112 gains the last-error columns on 
   db.exec(
     "CREATE TABLE relay_cursors (target TEXT PRIMARY KEY, last_message_id INTEGER NOT NULL DEFAULT 0, updated_at TEXT, lease_expires INTEGER NOT NULL DEFAULT 0)",
   );
+  db.prepare("INSERT INTO relay_cursors (target, last_message_id) VALUES (?, ?)").run("old-target", 7);
   db.close();
   db = openDb();
   const cols = db.prepare("PRAGMA table_info(relay_cursors)").all().map((c) => c.name);
+  const row = db.prepare("SELECT * FROM relay_cursors WHERE target='old-target'").get();
   db.close();
   assert.ok(cols.includes("last_error") && cols.includes("last_error_at"), cols.join(","));
+  assert.equal(row.last_message_id, 7);
+  assert.equal(row.failed_message_id, null);
+});
+
+test("relay forget releases the old endpoint's prune floor only after explicit retirement", async (t) => {
+  const dir = freshRoom(t);
+  const a = await mockOtlp(t);
+  const b = await mockOtlp(t);
+  seed(dir, ["first"]);
+  const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: b.endpoint, SQUAD_RETENTION_DAYS: "3" };
+  assert.equal((await runCli(["relay"], { ...env, SQUAD_RELAY_ENDPOINT: a.endpoint })).status, 0);
+  seed(dir, ["second", "third"]);
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  assert.deepEqual(a.bodies(), ["first"]);
+  assert.deepEqual(b.bodies(), ["first", "second", "third"]);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  db.exec("UPDATE messages SET ts='2000-01-01T00:00:00.000Z'");
+  const prune = async () => JSON.parse((await runCli(["prune", "--json"], env)).stdout);
+  const held = await prune();
+  assert.equal(held.messages, 1);
+  assert.equal(held.kept.unshipped, 2);
+
+  const status = (await runCli(["relay", "status"], env)).stdout;
+  assert.ok(status.includes(b.endpoint), status);
+  assert.match(status, new RegExp(`unconfigured[\\s\\S]*${escaped(a.endpoint)}\\n  cursor:.*prune floor`));
+  assert.equal(status.match(/prune floor/g).length, 1);
+  const doctor = await runCli(["doctor", "--room"], env);
+  assert.ok(doctor.stdout.includes(a.endpoint), doctor.stdout);
+  assert.ok(!doctor.stdout.includes(b.endpoint));
+
+  const rows = db.prepare("SELECT * FROM relay_cursors ORDER BY target");
+  const refuse = async (args, reason) => {
+    const before = rows.all();
+    const result = await runCli(["relay", ...args], env);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    assert.deepEqual(rows.all(), before);
+  };
+  await refuse(["forget", b.endpoint], /configured/);
+  await refuse(["forget", "missing"], /unknown/);
+  await refuse(["skip", b.endpoint, "--message", "4"], /OTLP.*batch/i);
+  const lease = db.prepare("UPDATE relay_cursors SET lease_expires=? WHERE target=?");
+  lease.run(Date.now() + 60_000, a.endpoint);
+  await refuse(["forget", a.endpoint], /lease/);
+  lease.run(Date.now() - 1, a.endpoint);
+  const forgotten = await runCli(["relay", "forget", a.endpoint], env);
+  assert.equal(forgotten.status, 0, forgotten.stderr);
+  assert.match(forgotten.stdout, /2 message/);
+  assert.deepEqual(
+    rows.all().map((r) => r.target),
+    [b.endpoint],
+  );
+  assert.equal((await prune()).messages, 2);
 });
 
 // --- --follow ------------------------------------------------------------------
@@ -544,6 +609,10 @@ async function mockSafehoused(t) {
         requests.push(req);
         const reply = (body) => sock.write(`${JSON.stringify({ id: req.id, ...body })}\n`);
         if (req.op === "hello") {
+          if (state.rejectHello) {
+            reply({ ok: false, error: "failure at message #1" });
+            continue;
+          }
           reply({ ok: true, user_id: "@safehoused:example.org" });
           continue;
         }
@@ -552,7 +621,11 @@ async function mockSafehoused(t) {
           continue;
         }
         if (req.op === "list_rooms") {
-          reply({ ok: true, rooms: [{ room_id: "!fleet:example.org", encrypted: true }] });
+          const listing = { ok: true, rooms: [{ room_id: "!fleet:example.org", encrypted: true }] };
+          if (state.duplicateListing) {
+            const line = `${JSON.stringify({ id: req.id, ...listing })}\n`;
+            sock.write(line + line);
+          } else reply(listing);
           continue;
         }
         if (req.op === "check") {
@@ -566,6 +639,7 @@ async function mockSafehoused(t) {
           else respond();
           continue;
         }
+        state.onSend?.();
         if (state.send === "reject") reply({ ok: false, error: state.error });
         else {
           const eventId = `$event_${requests.length}`;
@@ -663,6 +737,245 @@ test("squad relay --once ships to the safehouse target, then status reports no l
   assert.match(after.stdout, /lag: +0 unshipped message\(s\)/);
   assert.match(after.stdout, /cursor: +message #3 \(last advanced /);
   assert.match(after.stdout, /last error: none/);
+});
+
+test("relay skip advances only the failed Safehouse send and records the gap atomically", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+  seed(dir, ["too large", "later"]);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  db.exec("UPDATE messages SET ts='2000-01-01T00:00:00.000Z'");
+  const cursor = () => db.prepare("SELECT * FROM relay_cursors").get();
+  const notices = () => db.prepare("SELECT body FROM messages WHERE kind='system'").all();
+  const skip = (id, extra) => runCli(["relay", "skip", target, "--message", String(id)], { ...env, ...extra });
+  const refuse = async (id, reason, extra) => {
+    const before = cursor();
+    const result = await skip(id, extra);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    assert.deepEqual(cursor(), before);
+    assert.deepEqual(notices(), []);
+  };
+
+  await refuse(1, /unknown/);
+  daemon.state.send = "reject";
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  assert.equal(cursor().last_message_id, 0);
+  const held = pruneRoom(db, { olderThanMs: 86_400_000 });
+  assert.equal(held.messages, 0);
+  assert.equal(held.kept.unshipped, 2);
+  await refuse(2, /last.*fail/i);
+  await refuse(1, /next/i, { SQUAD_RELAY_KINDS: "system" });
+  // A 0.19.78 shipper knows only the lease and error columns. Its next
+  // pass takes the lease, fails the handshake, then releases and reports it.
+  const now = Date.now();
+  const token = now + 60_000;
+  const legacy = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => legacy.close());
+  legacy.prepare(
+    "INSERT INTO relay_cursors (target, last_message_id, updated_at, lease_expires) VALUES (?, 0, NULL, ?) " +
+      "ON CONFLICT(target) DO UPDATE SET lease_expires=excluded.lease_expires WHERE relay_cursors.lease_expires<=?",
+  ).run(target, token, now);
+  assert.equal(cursor().failed_message_id, null, "even an interrupted legacy pass invalidates the old failure");
+  await refuse(1, /lease/);
+  legacy.prepare("UPDATE relay_cursors SET lease_expires=0 WHERE target=? AND lease_expires=?").run(target, token);
+  legacy.prepare("UPDATE relay_cursors SET last_error=?, last_error_at=? WHERE target=?").run(
+    "legacy handshake failed",
+    new Date().toISOString(),
+    target,
+  );
+  await refuse(1, /last.*fail/i);
+  assert.doesNotMatch((await runCli(["relay", "status"], env)).stdout, /failed send:/);
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  assert.equal(cursor().failed_message_id, 1);
+  daemon.state.rejectHello = true;
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  await refuse(1, /last.*fail/i);
+  daemon.state.rejectHello = false;
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'notice failed'); END");
+  await refuse(1, /notice failed/);
+  db.exec("DROP TRIGGER fail_notice");
+
+  const status = (await runCli(["relay", "status"], env)).stdout;
+  assert.match(status, /failed send: message #1/);
+  const attempts = daemon.bodies().length;
+  const skipped = await skip(1);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(cursor().last_message_id, 1);
+  assert.equal(cursor().last_error, null);
+  assert.equal(cursor().failed_message_id, null);
+  assert.equal(cursor().lease_expires, 0);
+  assert.equal(notices().length, 1);
+  const notice = notices()[0].body;
+  assert.match(notice, /skipped message #1/i);
+  assert.ok(notice.includes(SAFEHOUSE_ROOM));
+  assert.ok(!notice.includes(daemon.socketPath));
+  const noticeId = status.match(/notice id: +(safehouse:[a-f0-9]+ room=.+)/);
+  assert.ok(noticeId && notice.includes(noticeId[1]), notice);
+  assert.equal((await skip(2)).status, 1, "no failure on the next message");
+  daemon.state.send = "ack";
+  assert.equal(daemon.bodies().length, attempts, "skip itself sends nothing");
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  const resumed = daemon.bodies().slice(attempts);
+  assert.deepEqual(
+    resumed.map((b) => b.split("\n")[0]),
+    ["claude: later", `relay: ${notice}`],
+  );
+  assert.equal(notices().length, 1);
+});
+
+test("relay skip survives a legacy pass clearing the diagnostic after releasing its lease", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, []);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+  const legacy = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => legacy.close());
+  const cursor = () => legacy.prepare("SELECT * FROM relay_cursors WHERE target=?").get(target);
+
+  // Squad 0.19.78 releases the lease for its empty pass before clearing the
+  // diagnostic by target. Pause it at that boundary.
+  const token = Date.now() + 60_000;
+  legacy.prepare(
+    "INSERT INTO relay_cursors (target, last_message_id, updated_at, lease_expires) VALUES (?, 0, NULL, ?)",
+  ).run(target, token);
+  legacy.prepare("UPDATE relay_cursors SET lease_expires=0 WHERE target=? AND lease_expires=?").run(target, token);
+
+  seed(dir, ["too large"]);
+  daemon.state.send = "reject";
+  const pass = await runCli(["relay"], env);
+  assert.equal(pass.status, 1);
+  assert.match(cursor().last_error, /rejected message #1/);
+  assert.equal(cursor().failed_message_id, 1);
+
+  const cleared = legacy.prepare(
+    "UPDATE relay_cursors SET last_error=NULL, last_error_at=NULL WHERE target=? AND last_error IS NOT NULL",
+  ).run(target);
+  assert.equal(cleared.changes, 1);
+  assert.equal(cursor().last_error, null);
+  assert.equal(cursor().last_message_id, 0);
+  assert.equal(cursor().failed_message_id, 1);
+  const status = await runCli(["relay", "status"], env);
+  assert.equal(status.status, 0, status.stderr);
+
+  const args = ["relay", "skip", target, "--message", "1"];
+  const skipped = await runCli(args, env);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(status.stdout, /failed send: message #1/);
+  assert.doesNotMatch(status.stdout, /last error: none/);
+  assert.equal(cursor().last_message_id, 1);
+  assert.equal(cursor().failed_message_id, null);
+  assert.equal(cursor().lease_expires, 0);
+  assert.equal((await runCli(args, env)).status, 1, "the same failure cannot be skipped twice");
+  const notices = legacy.prepare("SELECT body FROM messages WHERE sender='relay' AND kind='system'").all();
+  assert.deepEqual(notices.map((row) => row.body), [skipped.stdout.trim()]);
+  assert.match(skipped.stdout, /Skipped message #1 for safehouse:/);
+  assert.equal(daemon.bodies().length, 1, "skip never retries the send");
+});
+
+test("relay skip refuses a failure before the first Safehouse send is written", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, ["still waiting"]);
+  const daemon = await mockSafehoused(t);
+  daemon.state.duplicateListing = true;
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+
+  const pass = await runCli(["relay"], env);
+  assert.equal(pass.status, 1);
+  assert.match(pass.stdout, /could not write message #1/);
+  assert.match(pass.stdout, /replied with id 2 where request none was expected/);
+  assert.deepEqual(daemon.requests.map((req) => req.op), ["hello", "members", "list_rooms"]);
+
+  const skipped = await runCli(["relay", "skip", target, "--message", "1"], env);
+  assert.equal(skipped.status, 1, skipped.stdout);
+  assert.match(skipped.stderr, /last pass did not fail sending message #1/);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  const row = db.prepare("SELECT last_message_id, failed_message_id, last_error FROM relay_cursors").get();
+  assert.equal(row.last_message_id, 0);
+  assert.equal(row.failed_message_id, null);
+  assert.match(row.last_error, /replied with id 2/);
+  assert.deepEqual(db.prepare("SELECT body FROM messages").all().map((r) => r.body), ["still waiting"]);
+});
+
+test("relay skip accepts a failed system notice that repeated while the send was in flight", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, []);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  const squad = new Squad(db, "claude");
+  const body = "the same system notice";
+  const original = squad.send(body, "system");
+  db.prepare("UPDATE messages SET ts=? WHERE id=?").run("2000-01-01T00:00:00.000Z", original.id);
+  const daemon = await mockSafehoused(t);
+  daemon.state.send = "reject";
+  daemon.state.onSend = () => squad.send(body, "system");
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+
+  const pass = await runCli(["relay"], env);
+  assert.equal(pass.status, 1);
+  assert.match(pass.stdout, /rejected message #1/);
+  assert.equal(daemon.bodies().length, 1);
+  assert.equal(db.prepare("SELECT occurrences FROM messages WHERE id=1").get().occurrences, 2);
+  const status = await runCli(["relay", "status"], env);
+  assert.match(status.stdout, /failed send: message #1/);
+  const skipped = await runCli(["relay", "skip", target, "--message", "1"], env);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.equal(db.prepare("SELECT last_message_id FROM relay_cursors").get().last_message_id, 1);
+  assert.match(db.prepare("SELECT body FROM messages WHERE sender='relay'").get().body, /Skipped message #1/);
+});
+
+test("relay skip refuses a replacement imported with a failed message's ID", async (t) => {
+  const dir = freshRoom(t);
+  const source = freshRoom(t);
+  seed(dir, ["original"]);
+  seed(source, ["replacement"]);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir, ...safehouseEnv(daemon.socketPath) };
+  const target = `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`;
+  daemon.state.send = "reject";
+  assert.equal((await runCli(["relay"], env)).status, 1);
+  assert.match((await runCli(["relay", "status"], env)).stdout, /failed send: message #1/);
+
+  const backup = join(source, "backup.db");
+  assert.equal((await runCli(["export", backup], { SQUAD_DIR: source })).status, 0);
+  assert.equal((await runCli(["clear"], env)).status, 0);
+  assert.equal((await runCli(["import", backup], env)).status, 0);
+  const skipped = await runCli(["relay", "skip", target, "--message", "1"], env);
+  assert.equal(skipped.status, 1, skipped.stdout);
+  assert.match(skipped.stderr, /last.*fail/i);
+  assert.doesNotMatch((await runCli(["relay", "status"], env)).stdout, /failed send:/);
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT last_message_id FROM relay_cursors WHERE target=?").get(target).last_message_id, 0);
+  assert.deepEqual(db.prepare("SELECT body FROM messages").all().map((r) => r.body), ["replacement"]);
+  daemon.state.send = "ack";
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  assert.deepEqual(daemon.bodies().map((b) => b.split("\n")[0]), ["claude: original", "claude: replacement"]);
+});
+
+test("relay forget respects file configuration and can retire a Safehouse target with relaying off", async (t) => {
+  const dir = freshRoom(t);
+  const daemon = await mockSafehoused(t);
+  const env = { SQUAD_DIR: dir };
+  seed(dir, ["one"]);
+  const file = join(dir, "safehouse.json");
+  writeFileSync(file, JSON.stringify({ socket: daemon.socketPath, room: SAFEHOUSE_ROOM }));
+  assert.equal((await runCli(["relay"], env)).status, 0);
+  const args = ["relay", "forget", `safehouse:${daemon.socketPath} room=${SAFEHOUSE_ROOM}`];
+  assert.match((await runCli(args, env)).stderr, /configured/);
+  renameSync(file, join(dir, "safehouse.disabled"));
+  const retired = await runCli(args, env);
+  assert.equal(retired.status, 0, retired.stderr);
+  assert.match(retired.stdout, /held 0 message/);
+  assert.doesNotMatch((await runCli(["relay", "status"], env)).stdout, /previously relayed/);
 });
 
 test("a missing safehouse daemon fails squad relay --once, and status keeps the reason and the lag", async (t) => {
@@ -768,6 +1081,7 @@ test("squad relay --once drains both targets, and status groups them by transpor
   const status = await runCli(["relay", "status"], env);
   assert.equal(status.status, 0, status.stdout + status.stderr);
   const lines = status.stdout.split("\n");
+  assert.equal(lines.filter((line) => line.includes("[prune floor]")).length, 2, "both cursors set the floor");
   const otlpAt = lines.indexOf("  transport:  otlp");
   const safehouseAt = lines.indexOf("  transport:  safehouse");
   assert.ok(otlpAt > 0 && safehouseAt > otlpAt, status.stdout);
@@ -779,6 +1093,48 @@ test("squad relay --once drains both targets, and status groups them by transpor
     lines.slice(safehouseAt).some((l) => l.startsWith("  target:     safehouse:")),
     "the safehouse block names its socket and room",
   );
+});
+
+test("relay status reads the prune floor, cursors and lag from one snapshot", async (t) => {
+  const dir = freshRoom(t);
+  seed(dir, ["one", "two", "three"]);
+  const dbFile = join(dir, "squad.db");
+  const active = "http://active.example/v1/logs";
+  const retired = "http://retired.example/v1/logs";
+  const db = new DatabaseSync(dbFile);
+  t.after(() => db.close());
+  db.prepare("INSERT INTO relay_cursors (target, last_message_id) VALUES (?, 1), (?, 2)").run(active, retired);
+
+  // Commit a cursor advance on another WAL connection after the first read.
+  const preload = join(dir, "advance-cursor.mjs");
+  writeFileSync(preload, `
+    import { DatabaseSync, StatementSync } from "node:sqlite";
+    let advanced = false;
+    for (const method of ["get", "all"]) {
+      const read = StatementSync.prototype[method];
+      StatementSync.prototype[method] = function (...args) {
+        const result = read.apply(this, args);
+        if (!advanced && /^SELECT.*FROM relay_cursors/i.test(this.sourceSQL)) {
+          advanced = true;
+          const writer = new DatabaseSync(${JSON.stringify(dbFile)});
+          writer.prepare("UPDATE relay_cursors SET last_message_id=3 WHERE target=?").run(${JSON.stringify(active)});
+          writer.close();
+        }
+        return result;
+      };
+    }
+  `);
+  const env = { SQUAD_DIR: dir, SQUAD_RELAY_ENDPOINT: active };
+  const status = await runCli(["relay", "status"], { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload)}` });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(db.prepare("SELECT last_message_id FROM relay_cursors WHERE target=?").get(active).last_message_id, 3);
+  assert.match(status.stdout, new RegExp(`${escaped(active)}\\n  cursor: +message #1 .*\\[prune floor\\]\\n  lag: +2`));
+  assert.match(status.stdout, new RegExp(`${escaped(retired)}\\n  cursor: +message #2 \\(never advanced\\)\\n  lag: +1`));
+
+  const next = await runCli(["relay", "status"], env);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stdout, new RegExp(`${escaped(active)}\\n  cursor: +message #3 \\(never advanced\\)\\n  lag: +0`));
+  assert.match(next.stdout, new RegExp(`${escaped(retired)}\\n  cursor: +message #2 .*\\[prune floor\\]\\n  lag: +1`));
 });
 
 test("a broken safehouse config does not stop the OTLP target", async (t) => {

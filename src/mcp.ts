@@ -195,7 +195,7 @@ export async function runMcpServer(): Promise<void> {
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.78" });
+  const server = new McpServer({ name: "squad", version: "0.19.79" });
   const registerToolBase = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
