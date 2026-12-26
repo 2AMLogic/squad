@@ -642,11 +642,10 @@ export function toSendRequest(
  */
 function acquireLease(db: DatabaseSync, target: string, leaseMs: number, now: number): number | null {
   const token = now + leaseMs;
-  // Invalidate the previous skip permission even if this attempt dies mid-send.
   const changed = db
     .prepare(
       "INSERT INTO relay_cursors (target, last_message_id, updated_at, lease_expires) VALUES (?, 0, NULL, ?) " +
-        "ON CONFLICT(target) DO UPDATE SET lease_expires=excluded.lease_expires, failed_message_id=NULL " +
+        "ON CONFLICT(target) DO UPDATE SET lease_expires=excluded.lease_expires " +
         "WHERE relay_cursors.lease_expires<=?",
     )
     .run(target, token, now);
@@ -791,7 +790,7 @@ function finishPass(
   result: RelayResult,
   token: number,
   signal?: AbortSignal,
-  failedMessageId: number | null = null,
+  failedMessage?: MessageRow,
 ): void {
   try {
     if (signal?.aborted) {
@@ -802,13 +801,20 @@ function finishPass(
       return;
     }
     const failed = result.status === "failed";
+    // The room may have been cleared and reimported while awaiting the reply.
+    // Publish the ID only if the attempted message is still there at commit.
     db.prepare(
-      "UPDATE relay_cursors SET lease_expires=0, last_error=?, last_error_at=?, failed_message_id=? " +
+      "UPDATE relay_cursors SET lease_expires=0, last_error=?, last_error_at=?, " +
+        "failed_message_id=(SELECT id FROM messages WHERE id=? AND sender=? AND kind=? AND body=? AND ts=?) " +
         "WHERE target=? AND lease_expires=?",
     ).run(
       failed ? (result.error ?? "relay: pass failed") : null,
       failed ? new Date().toISOString() : null,
-      failedMessageId,
+      failedMessage?.id ?? null,
+      failedMessage?.sender ?? null,
+      failedMessage?.kind ?? null,
+      failedMessage?.body ?? null,
+      failedMessage?.ts ?? null,
       result.target,
       token,
     );
@@ -1279,7 +1285,7 @@ async function safehousePass(
   let token = claimOutbox(db, config.target, config.leaseMs, result);
   if (token === null) return result;
   let session: { connection: SafehouseConnection; roomId: string; sourceId: string } | undefined;
-  let failedMessageId: number | null = null;
+  let failedMessage: MessageRow | undefined;
   try {
     let cursor = readCursor(db, config.target);
     result.cursor = cursor;
@@ -1313,13 +1319,13 @@ async function safehousePass(
             reply = await session.connection.request(toSendRequest(row, session, nextId++));
           } catch (err) {
             result.status = "failed";
-            failedMessageId = row.id;
+            failedMessage = row;
             result.error = sendFailure(config, row.id, err, signal);
             return result;
           }
           if (reply.ok !== true) {
             result.status = "failed";
-            failedMessageId = row.id;
+            failedMessage = row;
             result.rejected += 1;
             result.error =
               `relay: ${config.target} rejected message #${row.id}: ${reply.error ?? "no reason given"}`;
@@ -1361,7 +1367,7 @@ async function safehousePass(
     return result;
   } finally {
     session?.connection.close();
-    finishPass(db, result, token, signal, failedMessageId);
+    finishPass(db, result, token, signal, failedMessage);
   }
 }
 

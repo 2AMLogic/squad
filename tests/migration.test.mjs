@@ -378,6 +378,7 @@ test("opening a pre-relay squad.db adds relay_cursors without disturbing the roo
       "lease_expires",
       "last_error", // #113
       "last_error_at", // #113
+      "failed_message_id", // #474
     ]);
     assert.equal(
       db.prepare("SELECT COUNT(*) AS n FROM relay_cursors").get().n,
@@ -402,6 +403,7 @@ test("opening a pre-relay squad.db adds relay_cursors without disturbing the roo
     assert.equal(cursor.target, "https://collector.example/v1/logs");
     assert.equal(cursor.last_message_id, 1);
     assert.equal(cursor.lease_expires, 0);
+    assert.equal(cursor.failed_message_id, null);
     reopened.close();
   } finally {
     delete process.env.SQUAD_DIR;

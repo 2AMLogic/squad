@@ -1122,6 +1122,21 @@ function ensureRelayErrorColumns(db: DatabaseSync): void {
     db.exec("ALTER TABLE relay_cursors ADD COLUMN last_error_at TEXT");
   if (!cols.some((c) => c.name === "failed_message_id"))
     db.exec("ALTER TABLE relay_cursors ADD COLUMN failed_message_id INTEGER");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS relay_cursors_failed_message ON relay_cursors (failed_message_id)
+    WHERE failed_message_id IS NOT NULL;
+    -- An import can assign this ID to a different message after a clear.
+    CREATE TRIGGER IF NOT EXISTS relay_failed_message_deleted AFTER DELETE ON messages
+    BEGIN
+      UPDATE relay_cursors SET failed_message_id=NULL WHERE failed_message_id=OLD.id;
+    END;
+    -- Older shippers also acquire the lease, but know nothing about failed sends.
+    CREATE TRIGGER IF NOT EXISTS relay_failed_message_leased AFTER UPDATE OF lease_expires ON relay_cursors
+    WHEN NEW.lease_expires <> 0 AND NEW.failed_message_id IS NOT NULL
+    BEGIN
+      UPDATE relay_cursors SET failed_message_id=NULL WHERE target=NEW.target;
+    END;
+  `);
 }
 
 function ensureSafehouseEventColumns(db: DatabaseSync): void {

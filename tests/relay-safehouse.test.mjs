@@ -989,6 +989,36 @@ test("two concurrent passes do not both ship the same batch", async (t) => {
   assert.equal(cursorRow(db, config.target).last_message_id, 2);
 });
 
+test("a late send failure cannot authorize skipping a replacement imported during the send", async (t) => {
+  const source = room(t);
+  seed(source.db, [{ body: "replacement" }]);
+  const backup = join(source.root, "backup.db");
+  await new Squad(source.db, "claude").exportRoom(backup);
+  const { db } = room(t);
+  seed(db, [{ body: "original" }]);
+  const squad = new Squad(db, "claude");
+  let answer;
+  const daemon = await mockSafehoused(t, {
+    onSendAck(reply) {
+      answer = reply;
+    },
+  });
+  daemon.state.idOffset = 1; // Force an acknowledgment failure once the new room is in place.
+  const config = configFor(daemon, {}, { timeoutMs: 30_000 });
+  const shipping = relayOnce(db, config);
+  await waitFor(() => answer, "the original send");
+  squad.clear();
+  squad.importRoom(backup);
+  answer();
+  const failed = await shipping;
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /where request 3 was expected/);
+  const row = cursorRow(db, config.target);
+  assert.equal(row.last_message_id, 0);
+  assert.equal(row.lease_expires, 0);
+  assert.equal(row.failed_message_id, null);
+});
+
 test("a stale send failure cannot overwrite a newer pass or authorize a skip", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
