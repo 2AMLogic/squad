@@ -179,6 +179,10 @@ interface MessageRow {
   occurrences: number;
 }
 
+interface SafehouseMessageRow extends MessageRow {
+  token: Uint8Array | null;
+}
+
 const DEFAULT_BATCH_SIZE = 100;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_LEASE_MS = 60_000;
@@ -790,7 +794,7 @@ function finishPass(
   result: RelayResult,
   token: number,
   signal?: AbortSignal,
-  failedMessage?: MessageRow,
+  failedMessage?: SafehouseMessageRow,
 ): void {
   try {
     if (signal?.aborted) {
@@ -801,20 +805,18 @@ function finishPass(
       return;
     }
     const failed = result.status === "failed";
-    // The room may have been cleared and reimported while awaiting the reply.
-    // Publish the ID only if the attempted message is still there at commit.
+    // Publish the ID only if this is still the same row, even if a system
+    // notice has repeated or an import reused the numeric ID.
     db.prepare(
       "UPDATE relay_cursors SET lease_expires=0, last_error=?, last_error_at=?, " +
-        "failed_message_id=(SELECT id FROM messages WHERE id=? AND sender=? AND kind=? AND body=? AND ts=?) " +
+        "failed_message_id=(SELECT m.id FROM messages m LEFT JOIN relay_message_identities i ON i.message_id=m.id " +
+        "WHERE m.id=? AND i.token IS ?) " +
         "WHERE target=? AND lease_expires=?",
     ).run(
       failed ? (result.error ?? "relay: pass failed") : null,
       failed ? new Date().toISOString() : null,
       failedMessage?.id ?? null,
-      failedMessage?.sender ?? null,
-      failedMessage?.kind ?? null,
-      failedMessage?.body ?? null,
-      failedMessage?.ts ?? null,
+      failedMessage?.token ?? null,
       result.target,
       token,
     );
@@ -1109,20 +1111,26 @@ export class SafehouseConnection {
   }
 
   /** Write one request line and resolve with the reply that echoes its `id`. */
-  request(request: SafehouseRequest): Promise<SafehouseReply> {
+  request(request: SafehouseRequest, onWrite?: () => void): Promise<SafehouseReply> {
     // The pass may have been aborted between the connection opening and now.
     if (this.signal?.aborted && !this.failure) this.onAbort();
+    if (!this.socket.writable && !this.failure) {
+      this.fail(new SafehouseRequestError("safehoused closed the connection", "closed"));
+    }
     if (this.failure) return Promise.reject(this.failure);
     if (this.pending) return Promise.reject(new Error("relay: a safehouse request is already in flight"));
     return new Promise<SafehouseReply>((resolve, reject) => {
+      const line = `${JSON.stringify(request)}\n`;
       const timer = setTimeout(
         () => this.fail(new SafehouseRequestError(`no reply within ${this.timeoutMs}ms`, "timeout")),
         this.timeoutMs,
       );
       this.pending = { id: request.id, resolve, reject, timer };
-      this.socket.write(`${JSON.stringify(request)}\n`, (err) => {
+      this.socket.write(line, (err) => {
         if (err) this.fail(err);
       });
+      // Even a queued write may reach the daemon before the connection fails.
+      onWrite?.();
     });
   }
 
@@ -1241,14 +1249,17 @@ function unreachableError(socketPath: string, err: unknown): Error {
   );
 }
 
-/** The `error` of a pass whose send of message `id` failed on the wire. */
+/** The `error` of a pass whose send of message `id` could not complete. */
 function sendFailure(
   config: SafehouseRelayConfig,
   id: number,
   err: unknown,
   signal: AbortSignal | undefined,
+  sendStarted: boolean,
 ): string {
   if (signal?.aborted) return `relay: ${config.target}: pass interrupted at message #${id}`;
+  const detail = err instanceof Error ? err.message : String(err);
+  if (!sendStarted) return `relay: safehouse ${config.target} could not write message #${id}: ${detail}`;
   const unknown = "whether it reached the room is unknown, so it will be sent again";
   if (err instanceof SafehouseRequestError && err.kind === "timeout")
     return (
@@ -1257,7 +1268,7 @@ function sendFailure(
     );
   if (err instanceof SafehouseRequestError && err.kind === "closed")
     return `relay: safehouse ${config.target} closed the connection before acknowledging message #${id}; ${unknown}`;
-  return `relay: safehouse ${config.target}: ${err instanceof Error ? err.message : String(err)} (message #${id})`;
+  return `relay: safehouse ${config.target}: ${detail} (message #${id})`;
 }
 
 /**
@@ -1285,17 +1296,18 @@ async function safehousePass(
   let token = claimOutbox(db, config.target, config.leaseMs, result);
   if (token === null) return result;
   let session: { connection: SafehouseConnection; roomId: string; sourceId: string } | undefined;
-  let failedMessage: MessageRow | undefined;
+  let unacknowledged: SafehouseMessageRow | undefined;
   try {
     let cursor = readCursor(db, config.target);
     result.cursor = cursor;
     const select = db.prepare(
-      "SELECT id, sender, kind, body, ts, occurrences FROM messages WHERE id>? ORDER BY id LIMIT ?",
+      "SELECT m.id, m.sender, m.kind, m.body, m.ts, m.occurrences, i.token " +
+        "FROM messages m LEFT JOIN relay_message_identities i ON i.message_id=m.id WHERE m.id>? ORDER BY m.id LIMIT ?",
     );
     let nextId = 3; // hello, members and list_rooms take 0..2
     for (;;) {
       if (signal?.aborted) break;
-      const rows = select.all(cursor, config.batchSize) as unknown as MessageRow[];
+      const rows = select.all(cursor, config.batchSize) as unknown as SafehouseMessageRow[];
       if (!rows.length) break;
       result.scanned += rows.length;
       result.batches += 1;
@@ -1316,21 +1328,22 @@ async function safehousePass(
         if (shouldSend && session) {
           let reply: SafehouseReply;
           try {
-            reply = await session.connection.request(toSendRequest(row, session, nextId++));
+            reply = await session.connection.request(toSendRequest(row, session, nextId++), () => {
+              unacknowledged = row;
+            });
           } catch (err) {
             result.status = "failed";
-            failedMessage = row;
-            result.error = sendFailure(config, row.id, err, signal);
+            result.error = sendFailure(config, row.id, err, signal, unacknowledged !== undefined);
             return result;
           }
           if (reply.ok !== true) {
             result.status = "failed";
-            failedMessage = row;
             result.rejected += 1;
             result.error =
               `relay: ${config.target} rejected message #${row.id}: ${reply.error ?? "no reason given"}`;
             return result;
           }
+          unacknowledged = undefined;
           const nowIso = new Date().toISOString();
           const replyRoomId =
             typeof reply.room_id === "string" && /^!\S+$/.test(reply.room_id.trim())
@@ -1367,7 +1380,7 @@ async function safehousePass(
     return result;
   } finally {
     session?.connection.close();
-    finishPass(db, result, token, signal, failedMessage);
+    finishPass(db, result, token, signal, unacknowledged);
   }
 }
 

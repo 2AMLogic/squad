@@ -492,6 +492,22 @@ CREATE TRIGGER IF NOT EXISTS safehouse_events_reused_id AFTER INSERT ON messages
 BEGIN
   UPDATE safehouse_events SET message_id = NULL WHERE message_id = NEW.id;
 END;
+-- Local row identity for Safehouse sends. Imports can reuse a numeric id
+-- even for a byte-identical row. Keep the token out of the portable message
+-- schema so import creates a fresh one. In-place updates leave it intact.
+-- Existing messages need no backfill: inserting their replacement creates a token.
+CREATE TABLE IF NOT EXISTS relay_message_identities (
+  message_id INTEGER PRIMARY KEY,
+  token BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS relay_message_identity_inserted AFTER INSERT ON messages
+BEGIN
+  INSERT INTO relay_message_identities (message_id, token) VALUES (NEW.id, randomblob(16));
+END;
+CREATE TRIGGER IF NOT EXISTS relay_message_identity_deleted AFTER DELETE ON messages
+BEGIN
+  DELETE FROM relay_message_identities WHERE message_id = OLD.id;
+END;
 -- References to images put in the room's Safehouse room (#454), one per
 -- content hash per destination: what squad blob get reads to fetch the bytes.
 -- Only the digest, the length, the media type, the name sent and the durable

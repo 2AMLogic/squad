@@ -1086,15 +1086,39 @@ const RELAY_ENABLE_HINT =
  * they share the `room` label for different things (a dashboard attribute
  * here, the Matrix room there).
  */
-function formatRelayTarget(db: DatabaseSync, config: RelayTargetConfig, grouped: boolean, atFloor: boolean): string[] {
+function formatRelayTarget(
+  config: RelayTargetConfig,
+  status: RelayTargetStatus,
+  grouped: boolean,
+  atFloor: boolean,
+): string[] {
   const lines: string[] = [];
   if (grouped) lines.push(`  transport:  ${isSafehouseConfig(config) ? "safehouse" : "otlp"}`);
   if (isSafehouseConfig(config))
     lines.push(`  socket:     ${config.socket}`, `  room:       ${config.room}`, `  persona:    ${config.persona}`);
   else lines.push(`  room:       ${config.room}`);
   lines.push(`  kinds:      ${config.kinds ? config.kinds.join(", ") : "all"}`);
-  lines.push(...formatRelayStatus(relayStatus(db, config.target, config.kinds), atFloor));
+  lines.push(...formatRelayStatus(status, atFloor));
   return lines;
+}
+
+/** Capture both kinds of targets and their shared prune floor before printing. */
+function readRelayStatuses(db: DatabaseSync, configs: RelayTargetConfig[]) {
+  db.exec("BEGIN");
+  try {
+    const now = Date.now();
+    const floor = new Set(relayFloorTargets(db));
+    const configured = configs.map((config) => ({
+      config,
+      status: relayStatus(db, config.target, config.kinds, now),
+    }));
+    const retired = relayKnownTargets(db)
+      .filter((target) => !configs.some((config) => config.target === target))
+      .map((target) => relayStatus(db, target, null, now));
+    return { floor, configured, retired };
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+  }
 }
 
 /** Only shipping passes register new targets. */
@@ -1116,18 +1140,17 @@ async function runRelay(command: RelayCommand): Promise<void> {
       return;
     }
     if (command.mode === "status") {
-      const floor = new Set(relayFloorTargets(db));
-      const old = relayKnownTargets(db).filter((target) => !configs.some((config) => config.target === target));
+      const { floor, configured, retired } = readRelayStatuses(db, configs);
       console.log(
         configs.length ? "relay: configured" : `relay: not configured (${RELAY_ENABLE_HINT}; see 'squad help')`,
       );
-      for (const config of configs) {
-        const lines = formatRelayTarget(db, config, configs.length > 1, floor.has(config.target));
+      for (const { config, status } of configured) {
+        const lines = formatRelayTarget(config, status, configs.length > 1, floor.has(status.target));
         for (const line of lines) console.log(line);
       }
-      if (old.length) console.log("previously relayed targets in this room (unconfigured):");
-      for (const target of old)
-        for (const line of formatRelayStatus(relayStatus(db, target), floor.has(target))) console.log(line);
+      if (retired.length) console.log("previously relayed targets in this room (unconfigured):");
+      for (const status of retired)
+        for (const line of formatRelayStatus(status, floor.has(status.target))) console.log(line);
       return;
     }
     if (!configs.length) throw new Error(`relay: not configured -- ${RELAY_ENABLE_HINT} (see 'squad help')`);

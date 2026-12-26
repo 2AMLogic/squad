@@ -989,13 +989,13 @@ test("two concurrent passes do not both ship the same batch", async (t) => {
   assert.equal(cursorRow(db, config.target).last_message_id, 2);
 });
 
-test("a late send failure cannot authorize skipping a replacement imported during the send", async (t) => {
+test("a late send failure cannot authorize skipping an identical row imported during the send", async (t) => {
   const source = room(t);
-  seed(source.db, [{ body: "replacement" }]);
+  seed(source.db, [{ body: "same message" }]);
   const backup = join(source.root, "backup.db");
   await new Squad(source.db, "claude").exportRoom(backup);
   const { db } = room(t);
-  seed(db, [{ body: "original" }]);
+  seed(db, [{ body: "same message" }]);
   const squad = new Squad(db, "claude");
   let answer;
   const daemon = await mockSafehoused(t, {
