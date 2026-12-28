@@ -287,7 +287,7 @@ export function keptMessageCounts(
     ? 0
     : count(
         db,
-        `SELECT COUNT(*) AS n FROM messages m WHERE ${OLD_MESSAGE_SQL} AND NOT (${PENDING_DELIVERY_SQL}) AND m.id <= ? AND m.kind = 'handoff'`,
+        `SELECT COUNT(*) AS n FROM messages m WHERE ${prunableMessageSql(true)} AND m.kind = 'handoff'`,
         cutoff,
         floor,
       );

@@ -540,7 +540,7 @@ test("handoff artifacts do not direct wait, inbox, or waker activity", async () 
 });
 
 test("prune and the doctor count the same rows as prunable, handoffs aside", (t) => {
-  const { db, bob } = seededRoom();
+  const { db, bob, freshHandoff } = seededRoom();
   const heldBelow = bob.send("aged handoff below the relay floor, held for delivery", "handoff");
   const shipped = bob.send("aged handoff the relay shipped", "handoff");
   const heldAbove = bob.send("aged handoff above the relay floor, held for delivery", "handoff");
@@ -553,7 +553,7 @@ test("prune and the doctor count the same rows as prunable, handoffs aside", (t)
   pending.run("d2", heldAbove.id, ago(10));
   // The relay shipped up to `shipped`: `heldAbove` and `lagging` sit above its floor.
   db.prepare("INSERT INTO relay_cursors (target, last_message_id) VALUES ('https://collector/v1/logs', ?)").run(shipped.id);
-  // Only these four: seededRoom's fresh rows carry the lower ids.
+  // Age the four added rows to exercise the overlapping exemptions.
   db.prepare("UPDATE messages SET ts = ? WHERE id IN (?, ?, ?, ?)").run(
     ago(10),
     heldBelow.id,
@@ -564,15 +564,20 @@ test("prune and the doctor count the same rows as prunable, handoffs aside", (t)
   // One clock and one window for both reports: the doctor reads Date.now(), prune takes nowMs.
   const nowMs = Date.now();
   t.mock.method(Date, "now", () => nowMs);
+  const olderThanMs = retentionMs();
+  const cutoff = new Date(nowMs - olderThanMs).toISOString();
+  // This handoff is below the relay floor and exactly at the age cutoff.
+  db.prepare("UPDATE messages SET ts = ? WHERE id = ?").run(cutoff, freshHandoff.id);
   const count = (includeHandoffs) =>
     db
       .prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${prunableMessageSql(includeHandoffs)}`)
-      .get(new Date(nowMs - 3 * DAY).toISOString(), relayFloor(db)).n;
+      .get(cutoff, relayFloor(db)).n;
   assert.deepEqual([count(false), count(true)], [2, 5], "only --include-handoffs makes the handoffs prunable");
 
   const report = bob.roomDoctor();
   const prunable = report.storage.prunable_messages;
-  const dry = bob.prune({ olderThanMs: retentionMs(), dryRun: true, nowMs });
+  const pruneOptions = { olderThanMs, dryRun: true, nowMs };
+  const dry = bob.prune(pruneOptions);
   assert.equal(prunable.count, 2, "the estimate is what a plain squad prune removes");
   assert.deepEqual(
     [
@@ -592,6 +597,15 @@ test("prune and the doctor count the same rows as prunable, handoffs aside", (t)
     "each kept row is counted once, under the rule that kept it",
   );
   assert.match(formatRoomDoctorReport(report), /held: 3 handoffs, 2 pending delivery, 1 unshipped/);
+
+  const withHandoffs = bob.prune({ ...pruneOptions, includeHandoffs: true });
+  assert.equal(withHandoffs.messages, dry.messages + dry.kept.handoffs);
+  assert.equal(withHandoffs.handoffs, dry.kept.handoffs);
+  assert.deepEqual(withHandoffs.kept, {
+    ...dry.kept,
+    messages: dry.kept.messages - dry.kept.handoffs,
+    handoffs: 0,
+  });
 });
 
 // --- export / import -------------------------------------------------------
