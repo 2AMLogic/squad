@@ -4,8 +4,10 @@ Status: implemented (umbrella #230, closed). This began as a design note with no
 runtime code changes; the child issues listed at the end have all shipped
 (CHANGELOG 0.19.26-0.19.34). The decisions and their reasoning are kept as
 written. Where the shipped code differs from the original wording, the text
-says so. Live verification of the Claude and opencode adapters is still open
-on #265.
+says so. A live Claude fresh launch and resume completed on 2026-12-06
+([#265 comment](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844),
+recorded under "Recorded live run" below). Live verification of the opencode
+adapter is still open on #265.
 
 Facts below were originally measured against `main` @ `bde6f58` on 2026-11-03
 (kept as history; the "where it lives now" notes were checked against `main`
@@ -32,17 +34,19 @@ runtime by necessity.
 
 Every command below is either marked **verified** (what was run, and against
 what) or **unverified**. "Verified (help)" means the flags were confirmed in the
-installed CLI's `--help`; it does **not** mean a model turn was run. A live
-`claude -p` run on the dispatch host that wrote this note returned
-`terminal_reason: api_error` with zero usage (no usable credentials there), and a
-live `codex exec` was not attempted for the same reason, so no end-to-end turn is
-claimed for either. The Builder of the adapter children must re-run these on a
-host with credentials.
+installed CLI's `--help`; it does **not** mean a model turn was run. The first
+live `claude -p` attempt (2026-11-03, on the dispatch host that wrote this note)
+returned `terminal_reason: api_error` with zero usage (no usable credentials
+there), and a `codex exec` was not attempted for the same reason, so no
+end-to-end turn was claimed for either at the time. The Claude re-run on a host
+with credentials has since completed; see "Recorded live run" under Claude Code.
 
 > **#236 status:** `squad agent claude` is implemented (`src/claude-reentry-driver.ts`,
 > CHANGELOG 0.19.32) and unit tested against a fake `claude` shim. The live
-> `claude -p` / `--resume` run is **not yet recorded** here: it needs a host with
-> working Claude credentials and is tracked as an operator step on #265.
+> `claude -p` / `--resume` run is **recorded**: a fresh launch and a resume both
+> completed on 2026-12-06, posted on
+> [#265](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844)
+> and summarised under "Recorded live run" below.
 
 ### Claude Code
 
@@ -58,6 +62,20 @@ host with credentials.
 - Wake-handle shape: `{persona, runtime:"claude", session_ref:<session_id>, cwd,
   host, no_wake, updated_at}`. Recorded by the Stop hook from the real payload
   `session_id` only, never a guess.
+- Recorded live run (2026-12-06, squad 0.19.44, Claude Code 2.1.337; the full
+  transcript is the
+  [#265 comment](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844)).
+  Run through `squad agent claude` in an isolated scratch room:
+  - Fresh launch: `squad agent claude --persona <persona> --prompt "<prompt>"
+    -- --model haiku`, which runs `claude -p "<prompt>" --output-format json
+    --model haiku`. Exited 0; session log `task_complete`.
+  - Resume: an @-mention in the room triggered the re-entry, which runs
+    `claude --resume <session-id> -p "<prompt>" --output-format json
+    --model haiku`. Exited 0; session log `task_complete`.
+  - Both JSON results had `is_error: false` and the same `session_id`, and the
+    wake handle row recorded that id. The adapter adds `--output-format json`
+    on both paths (`buildClaudeArgs`), and the field names match
+    `parseClaudeResult`, so no driver fix was needed.
 
 ### Codex
 
@@ -83,8 +101,11 @@ host with credentials.
   `opencode run [extra...] "<prompt>"`. **All of this is unverified (live):** no
   host with opencode installed (and credentials) was available when the adapter
   was written, so neither the fresh-launch argv nor the resume argv has been run
-  against a real session. Live verification is tracked on #265; replace this note
-  with the version and date when a host has opencode.
+  against a real session. The 2026-12-06 attempt posted on
+  [#265](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844)
+  (opencode 2.4.4) stopped at a provider quota limit before any model turn
+  finished, so no completed model turn is recorded. Live verification is tracked
+  on #265; replace this note with the version and date of a completed turn.
 - Session id source: **still unknown, left unverified** (CLI output vs. its
   session store was not inspected, for the reason above). Consequently the
   adapter records no wake handle (never a guess) and reports `supportsResume`
@@ -196,7 +217,8 @@ Filed under #230; all closed and shipped.
 3. #234 Extract the runtime adapter interface and add `squad agent <runtime>` with
    Codex as the first adapter, `codex-reentry` as alias: merged, 0.19.30.
 4. #236 Claude adapter for `squad agent claude` (headless `claude -p` / `--resume`):
-   merged, 0.19.32. Live verification outstanding (#265).
+   merged, 0.19.32. Live verification recorded 2026-12-06: a fresh launch and
+   a resume both exited 0 (#265; "Recorded live run" under Claude Code).
 5. #238 opencode adapter for `squad agent opencode`: merged, 0.19.31. The
    commands marked unverified above are still unverified (live); tracked on #265.
 6. #239 Migration and `squad doctor`/README updates (alias deprecation note, doctor
