@@ -9,6 +9,16 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #496**: docs: record the Claude live run in supervisor.md and ROADMAP
+- **Issue #494** (closed): Replace the "not yet recorded" note in supervisor.md with the recorded Claude run
+
+### 2026-12-27
+
+- **PR #492**: chore(deps): bump transitive hono, @hono/node-server, cross-spawn
+- **Issue #491** (closed): Refresh hono, node-server and cross-spawn in the lockfile
+
 ### 2026-12-26
 
 - **PR #489**: feat: retire unused relay cursors and skip failed Safehouse sends
@@ -333,10 +343,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 - **PR #201**: feat: add opt-in waker service unit and doctor waker reporting
 - **Issue #175** (closed): waker 3/3: squad install --waker service unit and squad doctor reporting
 - **Issue #172** (closed): Wake stopped/departed agents when directed room messages arrive (opt-in squad waker, bounded by the reentry policy)
-
-### 2026-10-28
-
-- **PR #206**: feat: warn and report when a room's repo lacks Claude Code setup
-- **Issue #204** (closed): A room can exist without Claude Code setup, and nothing says so
-- **PR #203**: chore(deps): bump @modelcontextprotocol/sdk from 1.32.1 to 1.32.2 in the npm-minor-patch group
 
