@@ -61,7 +61,10 @@ by CI on Node 22 and 24):
   Codex, Claude, opencode and Antigravity adapters (#230 and children, all
   closed; [`supervisor.md`](supervisor.md)). `squad codex-reentry` remains as a
   deprecated alias. The Claude Stop hook, the mid-turn inbox hook and the waker
-  are separate opt-in installs.
+  are separate opt-in installs. The `claude` adapter has one recorded live run:
+  a `squad agent claude` launch plus a `--resume` re-entry on 2026-12-06, both
+  exit 0 with the same `session_id`, posted on #265 and summarised in
+  `supervisor.md`.
 - **Antigravity CLI as a fourth installed runtime** (#396, #397, #398 and #399,
   all closed; `VERSION` 0.19.54 to 0.19.57, with no CHANGELOG entry of their
   own): `.agents/mcp_config.json`, the shared skill, `squad agent antigravity`
@@ -95,11 +98,6 @@ by CI on Node 22 and 24):
 
 What is implemented but **not** evidenced:
 
-- The `claude` adapter has one recorded live run: a `squad agent claude`
-  launch plus a `--resume` re-entry on 2026-12-06, posted on #265. Its
-  `session_id` / `is_error` field names match `parseClaudeResult`, so no
-  driver fix is needed. `docs/supervisor.md` still carries the "not yet
-  recorded" note.
 - The `opencode` adapter has no completed live turn. The 2026-12-06 attempt on
   #265 stopped at a provider quota limit before any model turn finished, so a
   fresh launch plus `--session <id>` resume is still unobserved. The session id
@@ -116,15 +114,10 @@ What is implemented but **not** evidenced:
 No filed work is free to start. #476, the cross-room delivery extraction from
 `core.ts`, is being built. Two safehouse relay follow-ups, #474 and #475, are
 filed but not yet approved to build. #453, #455, #265 and #78 are blocked (see
-below). One step is not filed on its own and needs no live host: recording the
-claude run in `docs/supervisor.md`, the first item in § Next.
+below). The claude live run is recorded in `docs/supervisor.md`.
 
 ## Next
 
-- **Record the claude live run in `supervisor.md`.** Done when the
-  "not yet recorded" note is replaced by the 2026-12-06 run on #265 (Claude
-  Code 2.1.337, fresh launch plus `--resume`, same `session_id`). It is a
-  checkbox on #265, not an issue of its own.
 - **Enable resume for the opencode adapter.** Done when the adapter calls
   `recordWakeHandle` with `runtime:"opencode"`, `supportsResume` is true, a
   shim test covers a `--session <id>` re-entry, and the `supervisor.md`
