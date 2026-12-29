@@ -679,12 +679,13 @@ Nothing wakes unless you run this command. Bounds: a per-persona cooldown
 `SQUAD_REENTRY_MAX_ATTEMPTS`, failure backoff, the `.squad/reentry-stop` and
 `.squad/reentry/<persona>.stop` files, and `squad wake-handle opt-out`. A
 persona is never woken while it has a live session or an earlier wake is still
-running, identified by its process ID and start time so that a reused ID does not
-count. A quiet gap as long as the TTL renews the
-attempt budget, but work already woken for is not woken for again, and a running
-wake and its cooldown still count. Each wake and
-each skip-with-reason is posted as a `waker` system line (an identical skip is
-posted once). State lives in `.squad/waker/`.
+running. The waker checks the process ID and uses its start time when available
+to detect PID reuse. A quiet gap as long as the TTL renews the attempt budget
+while preserving the running-wake check, cooldown, and record of handled work.
+Clearing or importing a room starts a new record of handled work, so imported
+messages and reviews can wake personas even when they reuse earlier IDs. The
+waker posts a system line for each wake and whenever its skip reason changes.
+State lives in `.squad/waker/`.
 
 To run it unattended, opt in with `./install.sh --waker` (a launchd agent on
 macOS, a systemd user unit on Linux, running `squad waker --follow` from this

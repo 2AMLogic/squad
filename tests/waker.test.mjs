@@ -1,16 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const { openDb } = await import("../dist/db.js");
 const { Squad } = await import("../dist/core.js");
 const wh = await import("../dist/wake-handles.js");
 const { loadState, saveState, withPersonaLock, LOCK_STALE_MS } = await import("../dist/reentry-state.js");
 const { resetOnQuietGap, initialState } = await import("../dist/reentry.js");
-const { wakeOnce, parseWakerArgs, processStart, WAKER_SENDER } = await import("../dist/waker.js");
+const { wakeOnce, parseWakerArgs, probeProcess, WAKER_SENDER } = await import("../dist/waker.js");
 
 const T0 = Date.parse("2026-01-01T00:00:00Z");
 
@@ -24,8 +26,7 @@ function setup(fn, over = {}) {
     squadDir: dir,
     now: () => clock.t,
     spawn: async (argv, opts) => { spawns.push({ argv, opts }); return { pid: null }; },
-    alive: () => false,
-    identity: () => null,
+    probeProcess: () => null,
     cooldownMs: 10 * 60_000,
     ttlMinutes: 240,
     maxAttempts: 48,
@@ -88,7 +89,7 @@ test("a persona with a live session is never woken (no second instance)", () =>
 test("an in-flight wake blocks a second one", () =>
   setup(async ({ db, deps, alice, spawns, clock }) => {
     deps.spawn = async (argv, opts) => { spawns.push({ argv, opts }); return { pid: 4242 }; };
-    deps.alive = (pid) => pid === 4242;
+    deps.probeProcess = (pid) => pid === 4242 ? { start: null } : null;
     alice.send("@bob one");
     await wakeOnce(db, deps);
     clock.t += 3_600_000;
@@ -119,6 +120,8 @@ for (const [label, open] of [
       await wakeOnce(db, deps);
       assert.equal(spawns.length, 1);
       const first = wakerState(dir);
+      // Older state files still describe this room if its contents were never replaced.
+      if (label === "pending") saveState(dir, "bob", { ...first, roomGeneration: undefined }, "waker");
 
       // At the TTL boundary and well beyond, nothing new means no wake.
       for (const t of [T0 + 4 * HOUR, T0 + 4 * HOUR + 1, T0 + 40 * HOUR]) {
@@ -154,6 +157,47 @@ for (const [label, open] of [
     }));
 }
 
+test("an imported room wakes once for overlapping message and review IDs", () =>
+  setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+    process.env.SQUAD_DIR = join(dir, "source");
+    const sourceDb = openDb();
+    process.env.SQUAD_DIR = dir;
+    const backup = join(dir, "source.sqlite");
+    let importedMention, importedReview;
+    try {
+      const sender = new Squad(sourceDb, "alice", { sessionId: "alice-source" });
+      importedMention = sender.send("@bob new room");
+      importedReview = sender.reviewOpen("bob", "review the new room");
+      await sender.exportRoom(backup);
+    } finally {
+      sourceDb.close();
+    }
+
+    alice.send("background chatter");
+    const oldMention = alice.send("@bob old room");
+    const oldReview = alice.reviewOpen("bob", "review the old room");
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 1);
+    assert.ok(importedMention.id < oldMention.id);
+    assert.equal(importedReview.id, oldReview.id);
+
+    // A refused import keeps the current room's watermarks.
+    assert.throws(() => alice.importRoom(backup), /non-empty room/);
+    clock.t += 4 * HOUR;
+    assert.deepEqual((await wakeOnce(db, deps)).outcomes, []);
+
+    alice.clear();
+    alice.importRoom(backup);
+    const result = await wakeOnce(db, deps);
+    assert.equal(result.outcomes[0].result, "woke");
+    assert.match(spawns[1].argv[4], /you have 2 directed messages/);
+    assert.equal(wakerState(dir).wokenThrough, importedMention.id);
+    assert.equal(wakerState(dir).wokenReview, importedReview.id);
+    clock.t += 40 * HOUR;
+    assert.deepEqual((await wakeOnce(db, deps)).outcomes, []);
+    assert.equal(spawns.length, 2);
+  }));
+
 /** Run `fn` with the default PID probe seeing `code` (or success) from signal zero. */
 async function withSignalZero(code, fn) {
   const real = process.kill;
@@ -172,8 +216,8 @@ async function withSignalZero(code, fn) {
 for (const [code, spawned] of [["EPERM", 2], ["ESRCH", 2], [null, 1]]) {
   test(`default PID probe: signal zero ${code ?? "succeeding"} leaves ${spawned} spawn(s)`, () =>
     setup(async ({ db, deps, clock, alice, spawns }) => {
-      delete deps.alive;
-      deps.spawn = async (argv) => { spawns.push(argv); return { pid: 4242 }; };
+      delete deps.probeProcess;
+      deps.spawn = async (argv) => { spawns.push(argv); return { pid: process.pid }; };
       alice.send("@bob one");
       await wakeOnce(db, deps);
       clock.t += 11 * 60_000; // past cooldown, inside the TTL
@@ -188,12 +232,11 @@ const goLive = (db, t) =>
   db.prepare("UPDATE sessions SET left_ts = NULL, last_seen = ?, lease_expires_at = ? WHERE session_id = 'bob-s'")
     .run(new Date(t).toISOString(), new Date(t + 30 * 60_000).toISOString());
 
-/** A spawn that reports `pid`, with `proc.start` as the start time of whoever holds it. */
+/** A spawn reporting `pid`, and a controllable probe for its current holder. */
 function fakeProcess(deps, spawns, pid) {
-  const proc = { start: "launch" };
+  const proc = { running: true, start: "launch" };
   deps.spawn = async (argv) => { spawns.push(argv); return { pid }; };
-  deps.alive = () => true;
-  deps.identity = () => proc.start;
+  deps.probeProcess = () => proc.running ? { start: proc.start } : null;
   return proc;
 }
 
@@ -280,12 +323,11 @@ for (const [label, saved, current] of [
 
 test("default start-time probe tells a launched process from a later holder of its PID", () =>
   setup(async ({ db, dir, deps, clock, alice, spawns }) => {
-    delete deps.alive;
-    delete deps.identity;
+    delete deps.probeProcess;
     deps.spawn = async (argv) => { spawns.push(argv); return { pid: process.pid }; };
     alice.send("@bob one");
     await wakeOnce(db, deps);
-    assert.equal(wakerState(dir).wakeStart, processStart(process.pid));
+    assert.equal(wakerState(dir).wakeStart, probeProcess(process.pid).start);
     assert.ok(wakerState(dir).wakeStart);
     clock.t += 11 * 60_000;
     alice.send("@bob two");
@@ -313,16 +355,70 @@ test("a running wake stays in flight across the quiet-gap reset, until it exits"
     assert.equal(spawns.length, 2);
   }));
 
-test("a PID saved without a start time is dropped by the quiet-gap reset", () =>
+test("a running wake without a start time remains in flight across the quiet gap until exit", () =>
   setup(async ({ db, dir, deps, clock, alice, spawns }) => {
-    fakeProcess(deps, spawns, 4242);
+    const proc = fakeProcess(deps, spawns, 4242);
+    proc.start = null;
     alice.send("@bob one");
     await wakeOnce(db, deps);
-    saveState(dir, "bob", { ...wakerState(dir), wakeStart: undefined }, "waker");
-    clock.t += 4 * HOUR;
+    assert.equal(wakerState(dir).wakeStart, null);
+    proc.start = "launch"; // A later poll has access to the start time.
     alice.send("@bob two");
-    await wakeOnce(db, deps);
+    for (const t of [T0 + 4 * HOUR - 60_000, T0 + 4 * HOUR, T0 + 40 * HOUR]) {
+      clock.t = t;
+      const r = await wakeOnce(db, deps);
+      assert.equal(r.outcomes[0].reason, "a wake is already in flight");
+      assert.equal(wakerState(dir).wakePid, 4242);
+    }
+    assert.equal(spawns.length, 1);
+    proc.running = false;
+    assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
     assert.equal(spawns.length, 2);
+  }));
+
+test("an exited but unreaped Linux wake does not block pending work", { skip: process.platform !== "linux" }, () =>
+  setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+    delete deps.probeProcess;
+    const release = join(dir, "reap-child");
+    // Hold the parent in synchronous code so libuv cannot reap the child.
+    const parent = spawn(process.execPath, ["--input-type=commonjs", "-e", `
+      const { spawn } = require("node:child_process");
+      const { existsSync, writeSync } = require("node:fs");
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      writeSync(1, String(child.pid));
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(process.argv[1]) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+      child.kill();
+    `, release], { stdio: ["ignore", "pipe", "inherit"] });
+    const exited = once(parent, "exit");
+    try {
+      const [output] = await once(parent.stdout, "data", { signal: AbortSignal.timeout(5000) });
+      const pid = Number(output.toString());
+      assert.ok(Number.isInteger(pid) && pid > 0);
+      deps.spawn = async (argv) => { spawns.push(argv); return { pid: spawns.length === 1 ? pid : null }; };
+      alice.send("@bob one");
+      await wakeOnce(db, deps);
+      assert.ok(wakerState(dir).wakeStart);
+
+      process.kill(pid, "SIGKILL");
+      const kernelState = () => {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return stat[stat.lastIndexOf(")") + 2];
+      };
+      const deadline = Date.now() + 5000;
+      while (kernelState() !== "Z" && Date.now() < deadline) await sleep(10);
+      assert.equal(kernelState(), "Z");
+      assert.equal(process.kill(pid, 0), true);
+
+      alice.send("@bob two");
+      clock.t += 11 * 60_000;
+      assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
+      assert.equal(spawns.length, 2);
+    } finally {
+      writeFileSync(release, "");
+      await exited;
+    }
   }));
 
 for (const [label, saved] of [["", {}], [" (state saved without a launch time)", { lastLaunchAt: undefined }]]) {

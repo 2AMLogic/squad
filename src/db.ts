@@ -528,6 +528,9 @@ CREATE TABLE IF NOT EXISTS blob_refs (
 -- Local to this database. Copies inherit the same origin even when their
 -- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
 CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;
+-- The local generation of message and review IDs. Clear/import advance the
+-- destination's generation with the content in the same transaction.
+CREATE TABLE IF NOT EXISTS room_content_generation AS SELECT 0 AS generation;
 -- Local MCP server processes holding this room open (#151). Local process
 -- state like relay_cursors: outside ROOM_TABLES, so clear/export/import
 -- ignore it and SCHEMA_VERSION does not move.
