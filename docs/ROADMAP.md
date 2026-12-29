@@ -105,8 +105,7 @@ What is implemented but **not** evidenced:
   still records no wake handle and reports `supportsResume` false
   (`src/opencode-agent.ts`), and `supervisor.md` still marks the adapter
   unverified.
-- The Antigravity adapter is tested against shims only, and `supervisor.md`
-  does not cover it.
+- The Antigravity adapter is tested against shims only.
 - The research-integration layer has no accepted week-long room trial (#78).
 
 ## Now

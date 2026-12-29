@@ -81,6 +81,8 @@ export interface WakerDeps {
   /** True while `pid` is a running process (an in-flight wake). */
   alive?: (pid: number) => boolean;
   host?: string;
+  /** Where the `SQUAD_<RUNTIME>_BIN` overrides are read from; defaults to `process.env`. */
+  env?: NodeJS.ProcessEnv;
   /** Short room name used in the wake prompt. */
   roomLabel?: string;
   cooldownMs: number;
@@ -285,7 +287,7 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       const prompt =
         `you have ${count} directed message${count === 1 ? "" : "s"} in ${roomLabel}; ` +
         "run `squad wait` to read them and act. " + WAIT_RESUME_INSTRUCTION;
-      const argv = resolveWakeCommand(handle, prompt);
+      const argv = resolveWakeCommand(handle, prompt, deps.env);
       if (!argv) return skip("no usable wake handle");
       if (state.wakePid && alive(state.wakePid)) return skip("a wake is already in flight");
       if (state.lastFiredAt && nowMs - Date.parse(state.lastFiredAt) < deps.cooldownMs) return skip("cooldown");

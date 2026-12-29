@@ -1,4 +1,4 @@
-# Supervisor design: one re-entry policy, three runtimes
+# Supervisor design: one re-entry policy, four runtimes
 
 Status: implemented (umbrella #230, closed). This began as a design note with no
 runtime code changes; the child issues listed at the end have all shipped
@@ -8,6 +8,11 @@ says so. A live Claude fresh launch and resume completed on 2026-12-06
 ([#265 comment](https://github.com/2AMLogic/squad/issues/265#issuecomment-7453635844),
 recorded under "Recorded live run" below). Live verification of the opencode
 adapter is still open on #265.
+
+Antigravity CLI (`agy`) was added as a fourth runtime after those child issues
+(#396-#399). It has its own entry under "Per-runtime contract"; its adapter is
+shim-tested and not live-verified. The problem statement below is the original
+three-runtime one.
 
 Facts below were originally measured against `main` @ `bde6f58` on 2026-11-03
 (kept as history; the "where it lives now" notes were checked against `main`
@@ -117,12 +122,52 @@ with credentials has since completed; see "Recorded live run" under Claude Code.
   `["opencode","run","--session",ref,prompt]`. The `wake_handles.runtime` CHECK
   is rebuilt on open for rooms created before opencode was allowed.
 
+### Antigravity CLI
+
+**Status: shim-tested, not live-verified.** The adapter
+(`src/antigravity-agent.ts`, #398) is tested against a fake `agy`
+(`tests/antigravity-agent.test.mjs`). No model turn has been run through it.
+
+- CLI: `agy` 1.5.18 (`agy --version`). Verified (help): `--conversation`
+  "Resume a previous conversation by ID"; `-p` "Short alias for --print";
+  `--output-format` "Output format for print mode (text, json, stream-json)".
+- Non-interactive launch: `agy -p "<prompt>" --output-format json [extra...]`.
+- Resume: `agy --conversation <id> -p "<prompt>" --output-format json
+  [extra...]`, with the id read from an earlier run. With no id recorded it
+  launches fresh rather than guessing a conversation.
+- **Known gap in `squad agent antigravity` resume:** it resumes only if
+  `agy --help` lists `--conversation` on **stdout** (`probeHelpFlag`). `agy`
+  1.5.18 writes its help to stderr, so the probe reports no resume support and
+  each supervised re-entry is a fresh launch. The waker does not probe.
+  Tracked on #504.
+- Turn end signal: process exit, then the JSON envelope on stdout (the whole
+  output, else its last non-empty line). `status: "SUCCESS"` is a completed
+  turn. `status: "ERROR"`, `is_error: true` or a non-empty `error` is a failed
+  one. Any other object is `unknown`, and output that is not a JSON object is
+  `missing`. This envelope is what the adapter expects
+  (`parseAntigravityResult`); it has not been checked against real `agy` output.
+- Wake-handle shape: `{runtime:"antigravity", session_ref:<conversation_id>}`,
+  recorded only from the envelope's `conversation_id`. The waker runs
+  `agy --conversation <id> -p "<prompt>"`.
+
+### Runtime binary overrides
+
+`squad agent <runtime>`, `squad doctor` and the waker take each runtime's binary
+from `SQUAD_CODEX_BIN`, `SQUAD_CLAUDE_BIN`, `SQUAD_OPENCODE_BIN` or
+`SQUAD_ANTIGRAVITY_BIN`, falling back to `codex`, `claude`, `opencode` or `agy`
+when the variable is unset or empty. The waker reads them from its own
+environment. The service unit written by `./install.sh --waker` sets only
+`SQUAD_DIR`, so a variable exported in your shell does not necessarily reach
+it. The waker launches in the wake handle's `cwd`, so give an absolute path or
+a name on `PATH`.
+
 ### Edge cases
 
 - **Runtime binary missing from PATH.** The adapter's launch step must fail
   closed with a room system line (`not woken: <persona> -- <bin> not found`)
   and count as a failure for backoff, as `waker.ts` already does for a failed
-  spawn. It must not loop at the minimum interval.
+  spawn. It must not loop at the minimum interval. As shipped, the waker's line
+  reads `not woken: <persona> -- wake failed: <error message>`.
 - **Persona with no usable wake handle** (none recorded, `no_wake`, other
   host, empty ref). Already handled in `wakeOnce`: skip, post the reason once.
   Unchanged. A persona started *by* the supervisor does not need a handle to
@@ -138,7 +183,7 @@ adapter is three small functions: `launch(persona, prompt)`,
 consult policy, relaunch, announce stop) is runtime-independent and is
 `supervise()` in `src/codex-reentry.ts`, which takes all I/O through
 `SuperviseDeps`. As shipped, the adapter interface is `AgentAdapter` in
-`src/agent.ts`, with Codex, Claude and opencode registered in `ADAPTERS`. Rejected: a new policy engine; it would duplicate
+`src/agent.ts`, with Codex, Claude, opencode and Antigravity registered in `ADAPTERS`. Rejected: a new policy engine; it would duplicate
 `reentry.ts`.
 
 ### 2. Claude Stop hook: keep, as the in-place keep-alive adapter
@@ -205,7 +250,7 @@ Nothing breaks and nothing needs re-running. Shipped status is noted per item:
 |---|---|
 | Claude Stop hook (`reentry-hook.ts`) | **Keep as adapter.** In-place keep-alive; policy via `decide()`. Shared state helpers adopted (0.19.26). |
 | `codex-reentry` | **Keep as adapter**, now `squad agent codex` (0.19.30); its loop is the generic supervisor loop. Old name stays as a deprecated alias (note: 0.19.33). |
-| Waker (`waker.ts`) | **Keep as adapter** for the "no live session" case. Runtime-generic through `resolveWakeCommand` (opencode added in 0.19.27). Not retired: nothing else wakes a persona with no process. |
+| Waker (`waker.ts`) | **Keep as adapter** for the "no live session" case. Runtime-generic through `resolveWakeCommand` (opencode added in 0.19.27, Antigravity in #398). Not retired: nothing else wakes a persona with no process. |
 
 ## Child issues
 
