@@ -5,7 +5,7 @@ import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { presenceState, type Message } from "./core.js";
-import { envNumber, immediate, squadDir } from "./db.js";
+import { envNumber, squadDir } from "./db.js";
 import { messageProse } from "./handoff.js";
 import {
   DEFAULT_REENTRY_MAX_ATTEMPTS,
@@ -74,7 +74,12 @@ export interface WakeProcess {
 /** A running process, with its start identity when the OS makes it available. */
 interface RunningProcess {
   start: string | null;
+  /** Start time in epoch ms, comparable with a recorded launch time. */
+  startedAt?: number | null;
 }
+
+/** How far after its recorded launch a wake may appear to have started (clock adjustments, coarse OS times). */
+const LAUNCH_SLACK_MS = 60_000;
 
 export interface WakerDeps {
   /** Room directory (holds squad.db); stop files and waker state live under it. */
@@ -147,7 +152,11 @@ export function probeProcess(pid: number): RunningProcess | null {
       if (fields[0] === "Z" || fields[0] === "X") return null;
       const ticks = fields[19];
       const bootId = ticks && readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      return { start: bootId ? `${bootId}:${ticks}` : null };
+      if (!bootId) return { start: null };
+      const btime = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1];
+      // /proc reports start times in USER_HZ ticks: 100 per second.
+      const startedAt = btime ? (Number(btime) + Number(ticks) / 100) * 1000 : null;
+      return { start: `${bootId}:${ticks}`, startedAt };
     }
     const details = execFileSync("ps", ["-o", "state=", "-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8",
@@ -156,7 +165,8 @@ export function probeProcess(pid: number): RunningProcess | null {
     }).trim();
     const [state = ""] = details.split(/\s+/, 1);
     if (state.startsWith("Z")) return null;
-    return { start: details.slice(state.length).trim() || null };
+    const start = details.slice(state.length).trim() || null;
+    return { start, startedAt: start ? Date.parse(`${start} UTC`) || null : null };
   } catch {
     // Signal zero succeeded. An unreadable process record cannot rule out a running wake.
     return { start: null };
@@ -300,12 +310,22 @@ function observeWakeCandidate(db: DatabaseSync, persona: string, nowMs: number):
   }
 }
 
-/** A clear or import during spawn invalidates the observation before it can be recorded. */
-function saveWatermarks(db: DatabaseSync, persona: string, generation: number, messageId: number, reviewId: number): boolean {
-  return db.prepare(`
-    INSERT OR REPLACE INTO waker_watermarks (persona, generation, message_id, review_id)
-    SELECT ?, generation, ?, ? FROM room_content_generation WHERE generation = ?
-  `).run(persona, messageId, reviewId, generation).changes === 1;
+function saveWatermarks(db: DatabaseSync, persona: string, generation: number, messageId: number, reviewId: number): void {
+  db.prepare(
+    "INSERT OR REPLACE INTO waker_watermarks (persona, generation, message_id, review_id) VALUES (?, ?, ?, ?)",
+  ).run(persona, generation, messageId, reviewId);
+}
+
+/** Take the room's writer lock, or return false if another connection keeps it past the busy timeout. */
+function beginWrite(db: DatabaseSync): boolean {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    return true;
+  } catch (error) {
+    // The low byte is the primary result code; 5 is SQLITE_BUSY.
+    if ((((error as { errcode?: number }).errcode ?? 0) & 0xff) === 5) return false;
+    throw error;
+  }
 }
 
 function postSystemLine(db: DatabaseSync, body: string, nowMs: number): void {
@@ -399,11 +419,16 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         "run `squad wait` to read them and act. " + WAIT_RESUME_INSTRUCTION;
       const argv = resolveWakeCommand(handle, prompt, deps.env);
       if (!argv) return skip("no usable wake handle");
+      const launchedAt = state.lastLaunchAt ?? state.lastFiredAt;
       if (state.wakePid) {
         // A different start time means the OS gave the number to another
         // process. An unreadable one proves nothing, so the guard holds.
         const current = probe(state.wakePid);
-        if (current && (!current.start || !state.wakeStart || current.start === state.wakeStart)) {
+        // With no saved identity, a holder that started after the launch
+        // (after a reboot, say) cannot be the wake; do not adopt it.
+        const laterHolder = !state.wakeStart && launchedAt !== null &&
+          (current?.startedAt ?? 0) > Date.parse(launchedAt) + LAUNCH_SLACK_MS;
+        if (current && !laterHolder && (!current.start || !state.wakeStart || current.start === state.wakeStart)) {
           // The first readable identity can still rule out a later holder.
           state.wakeStart ??= current.start;
           return skip("a wake is already in flight");
@@ -412,7 +437,6 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         state.wakeStart = null;
         saveState(deps.squadDir, persona, state, "waker");
       }
-      const launchedAt = state.lastLaunchAt ?? state.lastFiredAt;
       if (launchedAt && nowMs - Date.parse(launchedAt) < deps.cooldownMs) return skip("cooldown");
 
       const decision = decide({
@@ -428,52 +452,68 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       if (!decision.block) return skip(decision.reason);
       if (decision.sleepMs > 0) return skip("backing off after a failed wake", decision.nextState as WakerState);
 
-      const what = messageIds.length ? `@mention #${messageIds[0]}` : `review request #${reviewIds[0]}`;
-      let proc: WakeProcess;
-      try {
-        proc = await deps.spawn(argv, {
-          cwd: handle.cwd,
-          env: { SQUAD_PERSONA: persona, SQUAD_DIR: deps.squadDir },
-        });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        // A failed launch is not a wake: keep lastFiredAt so no cooldown applies,
-        // but the attempt still counts toward the cap and arms the failure backoff.
+      const launch = async (): Promise<WakeOutcome> => {
+        const what = messageIds.length ? `@mention #${messageIds[0]}` : `review request #${reviewIds[0]}`;
+        let proc: WakeProcess;
+        try {
+          proc = await deps.spawn(argv, {
+            cwd: handle.cwd,
+            env: { SQUAD_PERSONA: persona, SQUAD_DIR: deps.squadDir },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          // A failed launch is not a wake: keep lastFiredAt so no cooldown applies,
+          // but the attempt still counts toward the cap and arms the failure backoff.
+          saveState(deps.squadDir, persona, {
+            ...(decision.nextState as WakerState),
+            lastFiredAt: state.lastFiredAt,
+            failing: true,
+            nextFireAt: null,
+            lastError: message,
+            lastSkip: `wake failed: ${message}`,
+          }, "waker");
+          if (state.lastSkip !== `wake failed: ${message}`) {
+            postSystemLine(db, `not woken: ${persona} -- wake failed: ${message}`, nowMs);
+          }
+          return { persona, result: "failed", reason: message };
+        }
+
+        const running = proc.pid ? probe(proc.pid) : null;
         saveState(deps.squadDir, persona, {
           ...(decision.nextState as WakerState),
-          lastFiredAt: state.lastFiredAt,
-          failing: true,
-          nextFireAt: null,
-          lastError: message,
-          lastSkip: `wake failed: ${message}`,
+          attempt: 0,
+          failing: false,
+          roomGeneration: work.generation,
+          wakePid: running ? proc.pid : null,
+          wakeStart: running?.start ?? null,
+          lastLaunchAt: nowIso,
+          lastSkip: null,
+          lastError: null,
         }, "waker");
-        if (state.lastSkip !== `wake failed: ${message}`) {
-          postSystemLine(db, `not woken: ${persona} -- wake failed: ${message}`, nowMs);
-        }
-        return { persona, result: "failed", reason: message };
-      }
-
-      const running = proc.pid ? probe(proc.pid) : null;
-      saveState(deps.squadDir, persona, {
-        ...(decision.nextState as WakerState),
-        attempt: 0,
-        failing: false,
-        roomGeneration: work.generation,
-        wakePid: running ? proc.pid : null,
-        wakeStart: running?.start ?? null,
-        lastLaunchAt: nowIso,
-        lastSkip: null,
-        lastError: null,
-      }, "waker");
-      immediate(db, () => {
         // Directed IDs are observed in ascending order.
         const messageId = messageIds.at(-1) ?? work.wokenThrough;
         const reviewId = reviewIds.at(-1) ?? work.wokenReview;
-        if (saveWatermarks(db, persona, work.generation, messageId, reviewId)) {
-          postSystemLine(db, `woke ${persona} for ${what}`, nowMs);
-        }
-      });
-      return { persona, result: "woke", reason: what };
+        saveWatermarks(db, persona, work.generation, messageId, reviewId);
+        postSystemLine(db, `woke ${persona} for ${what}`, nowMs);
+        return { persona, result: "woke", reason: what };
+      };
+
+      // Launch only while holding the room's writer lock, so that progress can be
+      // recorded as soon as the child starts. A busy room defers the wake.
+      if (!beginWrite(db)) return { persona, result: "skipped", reason: "room database is busy" };
+      try {
+        // Waiting for the lock may have outlasted the observation above.
+        const current = observeWakeCandidate(db, persona, deps.now());
+        const stillDue = current !== null && current.generation === work.generation &&
+          (messageIds.some((id) => id > current.wokenThrough && current.messageIds.includes(id)) ||
+            reviewIds.some((id) => id > current.wokenReview && current.reviewIds.includes(id)));
+        const launched = stillDue ? await launch() : null;
+        db.exec("COMMIT");
+        return launched;
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
+      }
     });
     if (outcome) outcomes.push(outcome);
   }

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quiet-gap reset no longer lets `squad waker` launch a second process while the last wake is still running, or
   before its cooldown ends when the TTL is shorter than the cooldown. The in-flight check also spans the reset
   when the process's start time is unavailable (#508).
+- `squad waker` defers a launch while another writer keeps the room database locked, rather than launching and
+  failing to record it. When a saved PID has no start time, a process that started after the recorded launch (for
+  example after a reboot) is no longer treated as the wake.
 
 ## 0.19.81
 

@@ -680,7 +680,9 @@ Nothing wakes unless you run this command. Bounds: a per-persona cooldown
 `.squad/reentry/<persona>.stop` files, and `squad wake-handle opt-out`. A
 persona is never woken while it has a live session or an earlier wake is still
 running. The waker checks the process ID and uses its start time when available
-to detect PID reuse. A quiet gap as long as the TTL renews the attempt budget
+to detect PID reuse; without a saved start time, a process that started after
+the recorded launch is not treated as the wake. If another writer keeps the room
+database locked, the wake is deferred to a later pass. A quiet gap as long as the TTL renews the attempt budget
 while preserving the running-wake check, cooldown, and record of handled work.
 Clearing or importing a room starts a new record of handled work, so imported
 messages and reviews can wake personas even when they reuse earlier IDs. A

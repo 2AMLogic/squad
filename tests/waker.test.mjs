@@ -410,6 +410,68 @@ for (const [label, saved, current] of [
     }));
 }
 
+test("a legacy state does not adopt a process that started after its launch", () =>
+  setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+    delete deps.probeProcess;
+    const { startedAt } = probeProcess(process.pid);
+    const save = (launched) => saveState(dir, "bob", {
+      ...wakerState(dir), wakePid: process.pid, wakeStart: undefined, lastLaunchAt: undefined,
+      firstArmedAt: new Date(launched).toISOString(), lastFiredAt: new Date(launched).toISOString(),
+    }, "waker");
+    clock.t = Date.now();
+    alice.send("@bob one");
+
+    // Started just after the launch: this can be the wake, so it stays in flight.
+    save(startedAt - 1000);
+    assert.equal((await wakeOnce(db, deps)).outcomes[0].reason, "a wake is already in flight");
+    assert.equal(spawns.length, 0);
+
+    // Launched long before this process existed, as before a reboot.
+    save(startedAt - 2 * HOUR);
+    const after = (await wakeOnce(db, deps)).outcomes[0];
+    assert.equal(after.result, "woke", after.reason);
+    assert.equal(spawns.length, 1);
+  }));
+
+test("a busy room defers the launch, then wakes once", () =>
+  setup(async ({ db, deps, clock, alice, spawns }) => {
+    alice.send("@bob one");
+    const other = openDb();
+    try {
+      db.exec("PRAGMA busy_timeout = 20");
+      other.exec("BEGIN IMMEDIATE");
+      assert.equal((await wakeOnce(db, deps)).outcomes[0].reason, "room database is busy");
+      assert.equal(spawns.length, 0);
+      other.exec("ROLLBACK");
+      assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
+      clock.t += 11 * 60_000;
+      assert.deepEqual((await wakeOnce(db, deps)).outcomes, []);
+      assert.equal(spawns.length, 1);
+    } finally {
+      other.close();
+    }
+  }));
+
+test("work handled while waiting for the writer lock is not launched again", () =>
+  setup(async ({ db, deps, alice, spawns }) => {
+    const { id } = alice.send("@bob one");
+    // Another waker records this message just before this one gets the lock.
+    const racing = {
+      prepare: (sql) => db.prepare(sql),
+      get isTransaction() { return db.isTransaction; },
+      exec(sql) {
+        if (sql === "BEGIN IMMEDIATE") {
+          db.prepare(`INSERT INTO waker_watermarks (persona, generation, message_id, review_id)
+            SELECT 'bob', generation, ?, 0 FROM room_content_generation`).run(id);
+        }
+        db.exec(sql);
+      },
+    };
+    assert.deepEqual((await wakeOnce(racing, deps)).outcomes, []);
+    assert.equal(spawns.length, 0);
+    assert.equal(db.isTransaction, false);
+  }));
+
 test("default start-time probe tells a launched process from a later holder of its PID", () =>
   setup(async ({ db, dir, deps, clock, alice, spawns }) => {
     delete deps.probeProcess;
