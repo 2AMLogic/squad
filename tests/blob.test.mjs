@@ -14,8 +14,8 @@ import {
   blobConfigFromEnv,
   getBlob,
   putBlob,
-  readImageBytes,
-  readImageFile,
+  loadArtifact,
+  readFileBytes,
   safeBlobFilename,
   sniffImageType,
 } from "../dist/blobs.js";
@@ -220,7 +220,7 @@ function room(t) {
 /** The room's references as plain objects, oldest destination first. */
 const refs = (db) =>
   db
-    .prepare("SELECT sha256, room_id, event_id, size, content_type, filename, created_ts FROM blob_refs ORDER BY room_id")
+    .prepare("SELECT sha256, room_id, event_id, size, content_type, filename, created_ts, transport FROM blob_refs ORDER BY room_id")
     .all()
     .map((row) => ({ ...row }));
 
@@ -264,6 +264,16 @@ function rejects(promise, pattern, message) {
 
 // --- local validation ------------------------------------------------------
 
+test("a file whose bytes are no supported image is a generic file, whatever its name claims", (t) => {
+  for (const [name, data, type] of [
+    ["notes.png", Buffer.from("just text, despite the name"), "application/octet-stream"],
+    ["vector.svg", Buffer.from("<svg/>"), "application/octet-stream"],
+    ["cut.png", PNG_SIGNATURE.subarray(0, 7), "application/octet-stream"],
+    ["empty.json", Buffer.alloc(0), "application/json"],
+  ])
+    assert.equal(loadArtifact(scratchFile(t, name, data)).media_type, type, name);
+});
+
 test("an image is recognized by its bytes, whatever its file is called", (t) => {
   for (const [data, type] of [
     [png(), "image/png"],
@@ -290,7 +300,7 @@ test("an image is recognized by its bytes, whatever its file is called", (t) => 
     [WEBP, "image/webp", "sticker"],
   ]) {
     const path = scratchFile(t, name, data);
-    assert.deepEqual(readImageFile(path), { data, contentType: type }, name);
+    assert.deepEqual(loadArtifact(path), { name, media_type: type, data }, name);
   }
 });
 
@@ -311,7 +321,7 @@ test("the name sent to the daemon is a safe basename within safehoused's 255-byt
   for (const type of TYPES) assert.ok(!/[/\\\u0000-\u001f\u007f]/.test(safeBlobFilename("a/b\\c\x01", type)));
 });
 
-test("an image over 10 MiB, an empty file, a directory, a missing file and an unrecognized file are refused before any connection", async (t) => {
+test("a file over 10 MiB, a directory and a missing file are refused before any connection", async (t) => {
   const { db } = room(t);
   const daemon = await mockSafehoused(t);
   const config = configFor(daemon);
@@ -326,30 +336,11 @@ test("an image over 10 MiB, an empty file, a directory, a missing file and an un
     return true;
   });
 
-  const empty = join(dir, "empty.png");
-  writeFileSync(empty, "");
-  await rejects(putBlob(db, config, empty), /blob put: .*empty\.png is empty; it must hold a PNG, JPEG, WebP or GIF image/);
-
   await rejects(putBlob(db, config, dir), /blob put: .* is not a regular file/);
   await assert.rejects(putBlob(db, config, join(dir, "missing.png")), (err) => {
     assert.match(err.message, /^blob put: cannot read .*missing\.png: ENOENT: no such file or directory$/);
     return true;
   });
-
-  for (const [name, data] of [
-    ["notes.png", Buffer.from("just text, despite the name")],
-    ["logo.bmp", Buffer.from("BM\x00\x00\x00\x00")],
-    ["vector.png", Buffer.from("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>")],
-    ["cut.png", PNG_SIGNATURE.subarray(0, 7)],
-  ]) {
-    const path = join(dir, name);
-    writeFileSync(path, data);
-    await rejects(
-      putBlob(db, config, path),
-      /blob put: .* is not a PNG, JPEG, WebP or GIF image: its first bytes match none of those formats \(the file extension is not trusted\)\. Convert it to one of them first/,
-      name,
-    );
-  }
 
   assert.equal(daemon.requests.length, 0, "nothing is asked of the daemon for a file that cannot be put");
   assert.deepEqual(refs(db), []);
@@ -371,12 +362,12 @@ test("a file that grows after stat is read in chunks up to the cap plus one byte
     syncBuiltinESMExports();
   });
 
-  assert.deepEqual(readImageBytes(path, whole.length), whole, "a cap at exactly the length reads the whole file");
+  assert.deepEqual(readFileBytes(path, whole.length), whole, "a cap at exactly the length reads the whole file");
   truncateSync(path, 0);
   calls = 0;
   const cap = 96 * 1024;
   assert.throws(
-    () => readImageBytes(path, cap),
+    () => readFileBytes(path, cap),
     { message: `blob put: ${path} is ${cap + 1} bytes, over the limit of ${cap} bytes; resize or recompress it first` },
   );
 });
@@ -410,6 +401,7 @@ test("put authenticates, confirms the encrypted room and records a content-addre
     room_id: ROOM_ID,
     event_id: "$img_1",
     created_ts: put.created_ts,
+    transport: "image",
   };
   assert.deepEqual(put, { ...reference, deduplicated: false });
   assert.ok(!Number.isNaN(Date.parse(put.created_ts)));
@@ -417,7 +409,7 @@ test("put authenticates, confirms the encrypted room and records a content-addre
   // The reference is all the database keeps: no column can hold image bytes.
   assert.deepEqual(
     db.prepare("PRAGMA table_info(blob_refs)").all().map((c) => c.name).sort(),
-    ["content_type", "created_ts", "event_id", "filename", "room_id", "sha256", "size"],
+    ["content_type", "created_ts", "event_id", "filename", "room_id", "sha256", "size", "transport"],
   );
   assert.ok(ROOM_TABLES.includes("blob_refs"), "the references are room state: clear, export and import include them");
 
@@ -653,7 +645,7 @@ test("an unconfigured room reports that no target is configured and opens nothin
   assert.equal(blobConfigFromEnv({}), null);
   await rejects(
     putBlob(db, null, source),
-    /^blob put: no safehouse target is configured for this room\. Set SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM \(or "socket" and "room" in \.squad\/safehouse\.json\) to send images to or fetch them from its encrypted Matrix room$/,
+    /^blob put: no safehouse target is configured for this room\. Set SQUAD_RELAY_SAFEHOUSE_SOCKET and SQUAD_RELAY_SAFEHOUSE_ROOM \(or "socket" and "room" in \.squad\/safehouse\.json\) to send files to or fetch them from its encrypted Matrix room$/,
   );
   await rejects(getBlob(db, null, "0".repeat(64)), /^blob get: no safehouse target is configured for this room\. /);
   assert.deepEqual(refs(db), []);
@@ -689,11 +681,11 @@ test("a get is refused for an unknown hash, a malformed digest, or a hash of ano
   const unknown = "0".repeat(64);
   await rejects(
     getBlob(db, config, unknown),
-    /^blob get: no image with SHA-256 0{64} is referenced in !fleet:example\.org\. Put it first with squad blob put, or import the room that put it$/,
+    /^blob get: no blob with SHA-256 0{64} is referenced in !fleet:example\.org\. Put it first with squad blob put, or import the room that put it$/,
   );
   await rejects(
     getBlob(db, config, digest),
-    /^blob get: no image with SHA-256 [0-9a-f]{64} is referenced in !fleet:example\.org\. It is referenced in !other:example\.org, not in the configured room\. Put it first with squad blob put, or import the room that put it$/,
+    /^blob get: no blob with SHA-256 [0-9a-f]{64} is referenced in !fleet:example\.org\. It is referenced in !other:example\.org, not in the configured room\. Put it first with squad blob put, or import the room that put it$/,
   );
   assert.equal(daemon.fetches().length, 0);
 
@@ -703,7 +695,7 @@ test("a get is refused for an unknown hash, a malformed digest, or a hash of ano
   daemon.state.listing = { ok: true, rooms: [{ room_id: "!moved:example.org", encrypted: true }] };
   await rejects(
     getBlob(db, config, put.sha256),
-    /^blob get: no image with SHA-256 [0-9a-f]{64} is referenced in !moved:example\.org\. It is referenced in !fleet:example\.org, not in the configured room\. /,
+    /^blob get: no blob with SHA-256 [0-9a-f]{64} is referenced in !moved:example\.org\. It is referenced in !fleet:example\.org, not in the configured room\. /,
   );
 });
 
@@ -845,10 +837,10 @@ test("squad blob refuses bad usage and an unconfigured room without creating any
   for (const [args, expected] of [
     [["blob"], /^squad: usage: squad blob put <path> \| squad blob get <sha256>\n$/],
     [["blob", "list"], /^squad: usage: squad blob put <path> \| squad blob get <sha256>\n$/],
-    [["blob", "put"], /^squad: usage: squad blob put <path>  \(upload a PNG, JPEG, WebP or GIF of at most 10 MiB to this room's safehouse room; prints the SHA-256 to reference it by\)\n$/],
-    [["blob", "put", "--json", source], /^squad: usage: squad blob put <path>  \(upload a PNG/],
-    [["blob", "put", "   "], /^squad: usage: squad blob put <path>  \(upload a PNG/],
-    [["blob", "get"], /^squad: usage: squad blob get <sha256>  \(fetch a stored image into a private temporary directory; prints its path\)\n$/],
+    [["blob", "put"], /^squad: usage: squad blob put <path>  \(upload a file of at most 10 MiB to this room's safehouse room; prints the SHA-256 to reference it by\)\n$/],
+    [["blob", "put", "--json", source], /^squad: usage: squad blob put <path>  \(upload a file/],
+    [["blob", "put", "   "], /^squad: usage: squad blob put <path>  \(upload a file/],
+    [["blob", "get"], /^squad: usage: squad blob get <sha256>  \(fetch a stored blob into a private temporary directory; prints its path\)\n$/],
     [["blob", "get", "not-a-digest"], /^squad: blob get: "not-a-digest" is not a SHA-256 digest \(64 hexadecimal characters\)\n$/],
   ]) {
     const res = await cli(args, cliEnv(join(root, ".squad"), daemon));
@@ -909,7 +901,7 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
 
   const blank = await client.callTool({ name: "squad_blob_put", arguments: { path: "   " } });
   assert.equal(blank.isError, true);
-  assert.match(blank.content[0].text, /Image path cannot be blank/);
+  assert.match(blank.content[0].text, /File path cannot be blank/);
 
   // Unknown arguments and bad digests are tool errors, as for every other tool.
   for (const [name, args] of [
@@ -922,7 +914,7 @@ test("MCP exposes squad_blob_put and squad_blob_get with strict contracts", asyn
   }
   const missing = await client.callTool({ name: "squad_blob_get", arguments: { sha256: "1".repeat(64) } });
   assert.equal(missing.isError, true);
-  assert.match(missing.content[0].text, /blob get: no image with SHA-256 1{64} is referenced in !fleet:example\.org/);
+  assert.match(missing.content[0].text, /blob get: no blob with SHA-256 1{64} is referenced in !fleet:example\.org/);
 
   // A live server for a room without a safehouse target fails the call and touches nothing else.
   const bare = await connect(null);

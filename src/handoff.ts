@@ -4,14 +4,29 @@ export const MAX_HANDOFF_TITLE_LENGTH = 200;
 export const MAX_HANDOFF_ARTIFACTS = 20;
 export const MAX_HANDOFF_ARTIFACT_LENGTH = 512;
 
+/**
+ * One file attached to a handoff or evidence item (#455): inline `text` for a
+ * small text file, otherwise a digest that `squad blob get` retrieves.
+ */
+export interface HandoffAttachment {
+  name: string;
+  media_type: string;
+  size: number;
+  sha256: string;
+  text?: string;
+}
+
 export interface HandoffFields {
   title?: string | null;
   artifacts?: readonly string[] | null;
+  attachments?: readonly HandoffAttachment[] | null;
 }
 
 export interface ParsedHandoff {
   title: string | null;
   artifacts: string[];
+  /** Present only when the handoff attached files. */
+  attachments?: HandoffAttachment[];
   body: string;
 }
 
@@ -23,10 +38,34 @@ export interface HandoffView extends ParsedHandoff {
 
 const TITLE_PREFIX = "Title: ";
 const ARTIFACT_PREFIX = "Artifact: ";
+const ATTACHMENT_PREFIX = "Attachment: ";
+const ATTACHMENT_KEYS = ["name", "media_type", "size", "sha256", "text"];
 const HEADER_SEPARATOR = "\n\n";
 
 export function hasHandoffFields(fields?: HandoffFields): boolean {
-  return fields !== undefined && (fields.title != null || fields.artifacts != null);
+  return fields !== undefined && (fields.title != null || fields.artifacts != null || fields.attachments != null);
+}
+
+/** The single line an attachment is recorded as; JSON keeps any inline text on it. */
+export function formatAttachment({ name, media_type, size, sha256, text }: HandoffAttachment): string {
+  return `${ATTACHMENT_PREFIX}${JSON.stringify({ name, media_type, size, sha256, text })}`;
+}
+
+function parseAttachment(line: string): HandoffAttachment | null {
+  let value: Partial<HandoffAttachment>;
+  try {
+    value = JSON.parse(line.slice(ATTACHMENT_PREFIX.length)) as Partial<HandoffAttachment>;
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object" || Object.keys(value).some((key) => !ATTACHMENT_KEYS.includes(key)))
+    return null;
+  const { name, media_type, size, sha256, text } = value;
+  if (typeof name !== "string" || typeof media_type !== "string") return null;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) return null;
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  if (text !== undefined && typeof text !== "string") return null;
+  return value as HandoffAttachment;
 }
 
 function normalizeSingleLine(raw: string, label: string, maxLength: number): string {
@@ -38,12 +77,13 @@ function normalizeSingleLine(raw: string, label: string, maxLength: number): str
   return value;
 }
 
-function parseHeaderBlock(raw: string): { title: string | null; artifacts: string[]; body: string } | null {
+function parseHeaderBlock(raw: string): ParsedHandoff | null {
   const sep = raw.indexOf(HEADER_SEPARATOR);
   if (sep <= 0) return null;
   const lines = raw.slice(0, sep).split("\n");
   let title: string | null = null;
   const artifacts: string[] = [];
+  const attachments: HandoffAttachment[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (line.includes("\r")) return null;
@@ -59,10 +99,21 @@ function parseHeaderBlock(raw: string): { title: string | null; artifacts: strin
       artifacts.push(value);
       continue;
     }
+    if (line.startsWith(ATTACHMENT_PREFIX)) {
+      const attachment = parseAttachment(line);
+      if (!attachment) return null;
+      attachments.push(attachment);
+      continue;
+    }
     return null;
   }
-  if (title === null && artifacts.length === 0) return null;
-  return { title, artifacts, body: raw.slice(sep + HEADER_SEPARATOR.length) };
+  if (title === null && artifacts.length === 0 && attachments.length === 0) return null;
+  return {
+    title,
+    artifacts,
+    ...(attachments.length ? { attachments } : {}),
+    body: raw.slice(sep + HEADER_SEPARATOR.length),
+  };
 }
 
 export function formatHandoff(body: string, fields: HandoffFields = {}): string {
@@ -79,6 +130,12 @@ export function formatHandoff(body: string, fields: HandoffFields = {}): string 
         `${ARTIFACT_PREFIX}${normalizeSingleLine(artifact, "handoff artifact path", MAX_HANDOFF_ARTIFACT_LENGTH)}`,
       );
     }
+  }
+  if (fields.attachments !== undefined && fields.attachments !== null) {
+    if (fields.attachments.length > MAX_HANDOFF_ARTIFACTS) {
+      throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
+    }
+    headers.push(...fields.attachments.map(formatAttachment));
   }
   if (headers.length > 0) return `${headers.join("\n")}${HEADER_SEPARATOR}${body}`;
   if (body.startsWith(HEADER_SEPARATOR) || parseHeaderBlock(body) !== null) {

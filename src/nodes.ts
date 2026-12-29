@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   cardCreate,
@@ -15,6 +15,7 @@ import type {
   IntegrationSubmission,
 } from "./integration-ledger.js";
 import { rebuildNode } from "./node-review-executor.js";
+import { offloadPolicy, requireOffloaded } from "./offload.js";
 import {
   reviewRow,
   rowToReview,
@@ -153,6 +154,110 @@ function isLegacySnapshot(stored: unknown): stored is LegacySnapshot {
   const { evidence, transitions } = stored as Partial<LegacySnapshot>;
   return Array.isArray(evidence) && Array.isArray(transitions);
 }
+/**
+ * A revision whose card fields and node metadata live in the encrypted room
+ * (#455). The cutoffs stay here, as do the two card values that differ between
+ * a write and its retry, so equal content has one digest and one upload.
+ */
+interface ArchivedSnapshot {
+  archived: { sha256: string; size: number };
+  id: unknown;
+  created_ts: unknown;
+  evidence_cutoff: number;
+  transition_cutoff: number;
+}
+function isArchived(stored: unknown): stored is ArchivedSnapshot {
+  return !!stored && typeof stored === "object" && !!(stored as Partial<ArchivedSnapshot>).archived;
+}
+/** The bytes a snapshot uploads and the row that stands in for them. */
+function archiveForm(snapshot: Snapshot): { payload: Buffer; content_json: string } {
+  const { card, dependencies, artifacts, evidence_cutoff, transition_cutoff } = snapshot;
+  const payload = Buffer.from(
+    JSON.stringify({ card: { ...card, id: null, created_ts: null }, dependencies, artifacts }),
+  );
+  const stub: ArchivedSnapshot = {
+    archived: { sha256: createHash("sha256").update(payload).digest("hex"), size: payload.length },
+    id: card.id,
+    created_ts: card.created_ts,
+    evidence_cutoff,
+    transition_cutoff,
+  };
+  return { payload, content_json: JSON.stringify(stub) };
+}
+const snapshotName = (id: number) => `node-${id}-snapshot.json`;
+/** A revision read needs the archived bytes of `sha256` fetched first. */
+export class SnapshotArchived extends Error {
+  constructor(
+    readonly sha256: string,
+    id: number,
+    revision: number,
+  ) {
+    super(
+      `node: revision ${revision} of science card ${id} is archived in the encrypted room (SHA-256 ${sha256}); ` +
+        "read it with 'squad node revision' or squad_node_revision",
+    );
+  }
+}
+function restore(stub: ArchivedSnapshot, payload: Buffer): Snapshot {
+  if (createHash("sha256").update(payload).digest("hex") !== stub.archived.sha256)
+    throw new Error("node: the archived snapshot does not match its recorded SHA-256");
+  const { card, dependencies, artifacts } = JSON.parse(payload.toString("utf8")) as Snapshot;
+  return {
+    card: { ...card, id: stub.id, created_ts: stub.created_ts },
+    dependencies,
+    artifacts,
+    evidence_cutoff: stub.evidence_cutoff,
+    transition_cutoff: stub.transition_cutoff,
+  };
+}
+export interface ArchiveCandidate {
+  card_id: number;
+  revision: number;
+  filename: string;
+  payload: Buffer;
+  original: string;
+  replacement: string;
+}
+/** Stored compact revisions larger than `ceiling` bytes, oldest first; legacy ones are left as written. */
+export function revisionsOver(db: DatabaseSync, ceiling: number): { card_id: number; revision: number }[] {
+  return db
+    .prepare(
+      "SELECT card_id, revision FROM node_revisions WHERE LENGTH(CAST(content_json AS BLOB)) > ? ORDER BY card_id, revision",
+    )
+    .all(ceiling)
+    .map((row) => ({ card_id: Number(row.card_id), revision: Number(row.revision) }));
+}
+export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number): ArchiveCandidate | null {
+  const row = db
+    .prepare("SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ?")
+    .get(card_id, revision) as { content_json: string } | undefined;
+  if (!row) return null;
+  let stored: unknown;
+  try {
+    stored = JSON.parse(row.content_json);
+  } catch {
+    return null;
+  }
+  if (!stored || typeof stored !== "object" || isArchived(stored) || isLegacySnapshot(stored)) return null;
+  const snapshot = stored as Snapshot;
+  if (!snapshot.card) return null;
+  const { payload, content_json } = archiveForm(snapshot);
+  return {
+    card_id,
+    revision,
+    filename: snapshotName(card_id),
+    payload,
+    original: row.content_json,
+    replacement: content_json,
+  };
+}
+/** Swap an uploaded revision for its stub, unless it changed meanwhile. */
+export function archiveRevision(db: DatabaseSync, candidate: ArchiveCandidate): boolean {
+  const { changes } = db
+    .prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ? AND content_json = ?")
+    .run(candidate.replacement, candidate.card_id, candidate.revision, candidate.original);
+  return Number(changes) === 1;
+}
 /** The highest id the card's rows have reached; 0 before the first one. */
 function reached(db: DatabaseSync, sql: string, id: number): number {
   return (db.prepare(sql).get(id) as { id: number | null }).id ?? 0;
@@ -207,17 +312,30 @@ export function recordNodeRevision(
     .get(id) as { revision: number; content_json: string } | undefined;
   if (prior) {
     if (prior.content_json === serialized) return;
+    const stored: unknown = JSON.parse(prior.content_json);
+    // Nor is content already archived, whether or not the room still offloads.
+    if (isArchived(stored) && archiveForm(snapshot).content_json === prior.content_json) return;
     // A legacy revision embeds its lists: the same content in that format is still no change.
     if (
-      isLegacySnapshot(JSON.parse(prior.content_json)) &&
+      isLegacySnapshot(stored) &&
       JSON.stringify(expandRevision(db, id, snapshot)) === prior.content_json
     )
       return;
   }
+  let kept = serialized;
+  // Adoption runs inside every open of the room, so it never needs the network.
+  if (origin !== "adopted") {
+    const policy = offloadPolicy();
+    if (policy.active && Buffer.byteLength(serialized) > policy.inlineBytes) {
+      const form = archiveForm(snapshot);
+      requireOffloaded(form.payload, snapshotName(id), "application/json");
+      kept = form.content_json;
+    }
+  }
   db.prepare("INSERT INTO node_revisions VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     id,
     (prior?.revision ?? 0) + 1,
-    serialized,
+    kept,
     actor,
     session,
     new Date().toISOString(),
@@ -281,6 +399,18 @@ export interface NodeRevisionCompaction {
  * one batch, and a rerun skips what earlier batches already did.
  */
 const COMPACTION_BATCH = 50;
+/** The stored revision payloads and the database file, as a compaction report names them. */
+export function revisionStorage(db: DatabaseSync) {
+  const { bytes } = db
+    .prepare("SELECT COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS bytes FROM node_revisions")
+    .get() as { bytes: number };
+  return {
+    payload_bytes_after: bytes,
+    database_bytes_after:
+      (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size *
+      (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count,
+  };
+}
 /**
  * Recovery for rooms written by schema 11 and earlier (#378): rewrites each
  * revision that embeds its evidence and transition lists into the compact
@@ -294,19 +424,8 @@ const COMPACTION_BATCH = 50;
  * transaction.
  */
 export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
-  const databaseBytes = () =>
-    (db.prepare("PRAGMA page_size").get() as { page_size: number })
-      .page_size *
-    (db.prepare("PRAGMA page_count").get() as { page_count: number })
-      .page_count;
-  const payloadBytes = () =>
-    (
-      db
-        .prepare(
-          "SELECT COALESCE(SUM(LENGTH(CAST(content_json AS BLOB))), 0) AS bytes FROM node_revisions",
-        )
-        .get() as { bytes: number }
-    ).bytes;
+  const databaseBytes = () => revisionStorage(db).database_bytes_after;
+  const payloadBytes = () => revisionStorage(db).payload_bytes_after;
   const report: NodeRevisionCompaction = {
     legacy_revisions: 0,
     compacted: 0,
@@ -586,11 +705,16 @@ export function nodeGet(ctx: NodeContext, id: number) {
   return ctx.nodeTransaction(() => nodeGetSnapshot(ctx, id));
 }
 
-/** One revision's original content on demand (#378); a pure read like {@link nodeGet}. */
+/**
+ * One revision's original content on demand (#378); a pure read like
+ * {@link nodeGet}. An archived revision (#455) needs its `archived` bytes and
+ * throws {@link SnapshotArchived} without them.
+ */
 export function nodeRevision(
   ctx: NodeContext,
   id: number,
   revision: number,
+  archived?: Buffer,
 ): NodeRevisionDetail {
   return ctx.nodeTransaction(() => {
     if (!Number.isSafeInteger(id) || id < 1)
@@ -603,9 +727,14 @@ export function nodeRevision(
     if (!row)
       throw new Error(`node: no revision ${revision} for science card ${id}`);
     const { content_json, ...metadata } = row;
+    let stored = JSON.parse(String(content_json));
+    if (isArchived(stored)) {
+      if (!archived) throw new SnapshotArchived(stored.archived.sha256, id, revision);
+      stored = restore(stored, archived);
+    }
     return {
       ...metadata,
-      content: expandRevision(ctx.db, id, JSON.parse(String(content_json))),
+      content: expandRevision(ctx.db, id, stored),
     };
   });
 }

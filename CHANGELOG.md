@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.82
+
+- `squad blob put` / `get` now carry any file up to 10 MiB, not only images. Files other than PNG, JPEG, WebP and
+  GIF need a safehoused that advertises `send_file` and `fetch_file` (#455).
+- A room can opt in to offload with `.squad/offload.json` or `SQUAD_OFFLOAD=1`: large evidence files
+  (`squad card evidence --file`), handoff attachments (`squad send --handoff --attach`) and research-node
+  revision snapshots go to the encrypted Matrix room. `squad node compact` moves stored oversized revisions too.
+- Exports are schema v14 and older builds refuse them. This build still imports v11, v12 and v13 (#455).
+
 ## 0.19.81
 
 - `squad agent antigravity` now resumes its conversation with `agy` versions that print `--help` to stderr, such

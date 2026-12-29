@@ -26,6 +26,12 @@ import { pathToFileURL } from "node:url";
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
  *
+ * 13 -> 14 (#455): `blob_refs` gained `transport`, so a reference says whether
+ * the image or the file RPCs read it, its media type is no longer limited to
+ * images, and a node revision may name an archived snapshot in place of its
+ * card fields. A v13 importer would misread both. A v13 backup or room holds
+ * image references alone and is still read here.
+ *
  * 12 -> 13 (#454): backups carry `blob_refs`, the content-addressed
  * references to images put in the room's Safehouse room. A v12 importer would
  * lose them and `squad blob get` could no longer find those images. The
@@ -40,8 +46,8 @@ import { pathToFileURL } from "node:url";
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
  * export; a v10 export is refused by import like any other version mismatch.
  */
-export const SCHEMA_VERSION = 13;
-export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, SCHEMA_VERSION];
+export const SCHEMA_VERSION = 14;
+export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, 13, SCHEMA_VERSION];
 
 /**
  * Parses an env var as a non-negative finite number, falling back to
@@ -106,6 +112,19 @@ export const ROOM_TABLES = [
 export const ROOM_TABLES_BEFORE_BLOB_REFS: readonly string[] = ROOM_TABLES.filter(
   (table) => table !== "blob_refs",
 );
+
+/** `transport` comes last: a migrated table and a fresh one must list columns in one order for import. */
+const BLOB_REFS_COLUMNS = `(
+  sha256 TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  content_type TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  created_ts TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'image' CHECK (transport IN ('image', 'file')),
+  PRIMARY KEY (room_id, sha256)
+)`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS steward_reminders (
@@ -508,23 +527,14 @@ CREATE TRIGGER IF NOT EXISTS relay_message_identity_deleted AFTER DELETE ON mess
 BEGIN
   DELETE FROM relay_message_identities WHERE message_id = OLD.id;
 END;
--- References to images put in the room's Safehouse room (#454), one per
--- content hash per destination: what squad blob get reads to fetch the bytes.
--- Only the digest, the length, the media type, the name sent and the durable
--- Matrix locator are stored; the bytes live in the encrypted room and are
--- never inlined here. (room_id, sha256) is the primary key, so a repeated or
--- racing put keeps the first committed reference. Room state, so it travels
--- with an export and is emptied by clear.
-CREATE TABLE IF NOT EXISTS blob_refs (
-  sha256 TEXT NOT NULL,
-  room_id TEXT NOT NULL,
-  event_id TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
-  filename TEXT NOT NULL,
-  created_ts TEXT NOT NULL,
-  PRIMARY KEY (room_id, sha256)
-);
+-- References to bytes put in the room's Safehouse room (#454, #455), one per
+-- content hash per destination: what squad blob get reads to fetch them.
+-- Only the digest, the length, the media type, the name sent, the durable
+-- Matrix locator and the RPC pair that reads it are stored; the bytes live in
+-- the encrypted room and are never inlined here. (room_id, sha256) is the
+-- primary key, so a repeated or racing put keeps the first committed
+-- reference. Room state, so it travels with an export and is emptied by clear.
+CREATE TABLE IF NOT EXISTS blob_refs ${BLOB_REFS_COLUMNS};
 -- Local to this database. Copies inherit the same origin even when their
 -- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
 CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;
@@ -1211,6 +1221,34 @@ function ensureWakeHandlesRuntimeCheck(db: DatabaseSync): void {
   }
 }
 
+/**
+ * `blob_refs` as v13 created it admitted only image media types and had no
+ * `transport` (#455). SQLite cannot drop a CHECK, so the table is rebuilt in
+ * one transaction; every existing reference is an image.
+ */
+function ensureBlobRefsTransport(db: DatabaseSync): void {
+  const current = () =>
+    db.prepare("PRAGMA table_info(blob_refs)").all().some((column) => column.name === "transport");
+  if (current()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Another process may have rebuilt it while this one waited for the lock.
+    if (!current()) {
+      db.exec(`CREATE TABLE blob_refs_new ${BLOB_REFS_COLUMNS}`);
+      db.exec(
+        "INSERT INTO blob_refs_new (sha256, room_id, event_id, size, content_type, filename, created_ts) " +
+          "SELECT sha256, room_id, event_id, size, content_type, filename, created_ts FROM blob_refs",
+      );
+      db.exec("DROP TABLE blob_refs");
+      db.exec("ALTER TABLE blob_refs_new RENAME TO blob_refs");
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 function prepareRoomPath(): string {
   if (!warnedRoomSplit) {
     warnedRoomSplit = true;
@@ -1425,6 +1463,7 @@ function migrateDb(db: DatabaseSync): void {
   db.exec(`CREATE INDEX IF NOT EXISTS safehouse_events_retry_key
     ON safehouse_events (room_id, retry_key, message_id) WHERE retry_key IS NOT NULL`);
   ensureWakeHandlesRuntimeCheck(db);
+  ensureBlobRefsTransport(db);
   adoptNodes(db);
   db.exec(SEARCH_SCHEMA);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);

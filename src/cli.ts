@@ -38,7 +38,7 @@ import { WAKE_HANDLE_USAGE, runWakeHandle } from "./wake-handles.js";
 import { parseWakerArgs, runWakerCommand } from "./waker.js";
 import { HEAL_USAGE, formatHealReport, healRooms, parseHealArgs } from "./room-heal.js";
 import { formatPruneReport, parseDuration, relayFloorTargets, retentionMs } from "./retention.js";
-import { formatHandoff, parseHandoff, type ParsedHandoff } from "./handoff.js";
+import { formatHandoff, MAX_HANDOFF_ARTIFACTS, parseHandoff, type ParsedHandoff } from "./handoff.js";
 import {
   DEFAULT_SEARCH_LIMIT,
   MAX_SEARCH_LIMIT,
@@ -76,7 +76,17 @@ import {
   type RelayTargetConfig,
   type RelayTargetStatus,
 } from "./relay.js";
-import { blobConfigFromEnv, getBlob, putBlob, requireBlobTarget } from "./blobs.js";
+import {
+  archiveNodeRevisions,
+  blobConfigFromEnv,
+  getBlob,
+  loadArtifact,
+  putBlob,
+  requireBlobTarget,
+  withArchived,
+  withOffload,
+} from "./blobs.js";
+import { revisionStorage } from "./nodes.js";
 
 const REVIEW_OPEN_USAGE =
   "usage: squad review open --to <persona> [--priority low|normal|high|urgent] " +
@@ -152,13 +162,13 @@ const CARD_EDIT_USAGE =
 const SUB_USAGE: Record<string, string> = {
   "goals add": "usage: squad goals add <text...>",
   "blob put":
-    "usage: squad blob put <path>  (upload a PNG, JPEG, WebP or GIF of at most 10 MiB to this room's " +
+    "usage: squad blob put <path>  (upload a file of at most 10 MiB to this room's " +
     "safehouse room; prints the SHA-256 to reference it by)",
   "blob get":
-    "usage: squad blob get <sha256>  (fetch a stored image into a private temporary directory; prints its path)",
+    "usage: squad blob get <sha256>  (fetch a stored blob into a private temporary directory; prints its path)",
   "card create":
     "usage: squad card create [--title <text>] [--claim-kind empirical|formal] <question...>",
-  "card evidence": "usage: squad card evidence <id> <type> <provenance> [body...]",
+  "card evidence": "usage: squad card evidence <id> <type> <provenance> [body... | --file <path>]",
   "card transition": "usage: squad card transition <id> <phase> [note...]",
   "diverge open":
     "usage: squad diverge open [--card <id>] [--expect <p1,p2,...>] <topic...>",
@@ -170,7 +180,8 @@ const SUB_USAGE: Record<string, string> = {
   "node create": "usage: squad node create --json '<fields>'",
   "node revision": "usage: squad node revision <id> <revision>",
   "node compact": "usage: squad node compact",
-  "send --handoff": "usage: squad send --handoff [--title <text>] [--artifact <path>]... <text...>",
+  "send --handoff":
+    "usage: squad send --handoff [--title <text>] [--artifact <path>]... [--attach <path>]... <text...>",
   "send --reply": "usage: squad send --reply <message-id> <text...>",
   "send --retry": "usage: squad send --retry <delivery-id>",
 };
@@ -178,12 +189,15 @@ const SUB_USAGE: Record<string, string> = {
 export function parseHandoffSendArgs(args: string[]): {
   title: string | null;
   artifacts: string[];
+  /** Files to attach; present only when `--attach` was given. */
+  attach?: string[];
   body: string;
 } {
   const usage = SUB_USAGE["send --handoff"]!;
   if (args[0] !== "--handoff") throw new Error(usage);
   let title: string | null = null;
   const artifacts: string[] = [];
+  const attach: string[] = [];
   let i = 1;
   while (i < args.length) {
     const a = args[i]!;
@@ -203,6 +217,11 @@ export function parseHandoffSendArgs(args: string[]): {
       if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--artifact needs a value)`);
       artifacts.push(raw.trim());
       i++;
+    } else if (a === "--attach" || a.startsWith("--attach=")) {
+      const raw = a === "--attach" ? args[++i] : a.slice("--attach=".length);
+      if (raw === undefined || !raw.trim()) throw new Error(`${usage} (--attach needs a value)`);
+      attach.push(raw);
+      i++;
     } else {
       throw new Error(`${usage} (unrecognized flag '${a}')`);
     }
@@ -217,7 +236,9 @@ export function parseHandoffSendArgs(args: string[]): {
   } catch (err) {
     throw new Error(`${err instanceof Error ? err.message : String(err)}\n${usage}`);
   }
-  return { title, artifacts, body };
+  if (attach.length > MAX_HANDOFF_ARTIFACTS)
+    throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments\n${usage}`);
+  return { title, artifacts, ...(attach.length ? { attach } : {}), body };
 }
 
 const JOIN_USAGE =
@@ -491,7 +512,7 @@ const COMMAND_USAGE: Record<string, string> = {
   search: SEARCH_USAGE,
   send:
     "usage: squad send [--room <repo-path>] <text...> | " +
-    "squad send --handoff [--title <text>] [--artifact <path>]... <text...> | " +
+    "squad send --handoff [--title <text>] [--artifact <path>]... [--attach <path>]... <text...> | " +
     "squad send --reply <message-id> <text...> | " +
     "squad send --retry <delivery-id>",
   steward: "usage: squad steward <status|tick>",
@@ -508,7 +529,7 @@ Human CLI usage:
   squad bank <attempt-id> [--build-timeout-ms N]  Integrate exact committed work; selected paths must be clean against configured HEAD
   squad integration show|check|set|unset|submit|attempt|attempts (see docs/integration.md)
   squad send <text...>        Post a message to the room
-  squad send --handoff [--title <text>] [--artifact <path>]... <text...>
+  squad send --handoff [--title <text>] [--artifact <path>]... [--attach <path>]... <text...>
                                Post a prune-exempt turn/workstream handoff
                                summary (kind: 'handoff'). Preserved across
                                'squad prune' by default and surfaced in the
@@ -638,7 +659,7 @@ Human CLI usage:
   squad card show <id>        Full detail: card fields + evidence + transitions
   squad card transition <id> <phase> [note...]
                                Move a card to a new phase (validated)
-  squad card evidence <id> <type> <provenance> [body...]
+  squad card evidence <id> <type> <provenance> [body... | --file <path>]
                                Attach an evidence item (type: derivation,
                                formal-check, simulation, experiment, literature,
                                observation; provenance is one token — quote it
@@ -713,13 +734,15 @@ Human CLI usage:
   squad relay skip <target> --message <id>
                                Skip the last failed Safehouse send if still next
                                and post a system notice. Quote the target from status.
-  squad blob put <path>       Upload a PNG, JPEG, WebP or GIF of at most
-                               10 MiB to this room's configured safehouse
-                               room and print its reference: the SHA-256 to
-                               cite in evidence or a handoff, with size,
-                               type, name and the Matrix room and event ids.
-                               A hash that room already holds is not sent again
-  squad blob get <sha256>     Fetch a stored image back from that room into a
+  squad blob put <path>       Upload a file of at most 10 MiB to this room's
+                               configured safehouse room and print its
+                               reference: the SHA-256 to cite in evidence or a
+                               handoff, with size, type, name and the Matrix
+                               room and event ids. A file other than a PNG,
+                               JPEG, WebP or GIF needs a safehoused with
+                               send_file/fetch_file. A hash that room already
+                               holds is not sent again
+  squad blob get <sha256>     Fetch a stored blob back from that room into a
                                private temporary directory and print the path
   squad waker [--once]        Opt-in: wake personas with no live session that
                                have directed @mentions/review requests, by
@@ -809,6 +832,12 @@ Environment:
                   .squad/inbox-stop / .squad/inbox/<persona>.stop)
   SQUAD_CODEX_BIN      The codex binary 'squad codex-reentry' supervises
                   (default 'codex')
+  SQUAD_OFFLOAD        1 or 0: keep large evidence files, handoff
+                  attachments and research-node snapshots in the room's
+                  safehouse room instead of squad.db (default: "enabled" in
+                  .squad/offload.json, else off)
+  SQUAD_OFFLOAD_INLINE_BYTES  Largest such payload kept in squad.db while
+                  offload is on (default 65536)
   SQUAD_RELAY_ENDPOINT   OTLP/HTTP logs endpoint to relay room messages to,
                   e.g. https://collector.example/v1/logs. Unset = no OTLP
                   target. Enabling it sends message bodies off this machine
@@ -858,6 +887,11 @@ function fmtHandoff(time: string, sender: string, parsed: ParsedHandoff, suffix 
   }
   if (parsed.artifacts.length > 0) {
     lines.push(`  artifacts: ${parsed.artifacts.join(", ")}`);
+  }
+  for (const a of parsed.attachments ?? []) {
+    const head = `  attachment: ${a.name} (${a.media_type}, ${a.size} bytes)`;
+    if (a.text === undefined) lines.push(`${head}: squad blob get ${a.sha256}`);
+    else lines.push(head, ...a.text.split("\n").map((line) => `    ${line}`));
   }
   return lines.join("\n");
 }
@@ -2052,19 +2086,18 @@ export async function runCli(argv: string[]): Promise<void> {
         if (args[0] === "--json") {
           if (args.length !== 2)
             throw new Error(SUB_USAGE["node create"]);
-          result = squad.nodeCreate(JSON.parse(args[1]!));
+          const fields = JSON.parse(args[1]!);
+          result = await withOffload(db, () => squad.nodeCreate(fields));
         } else {
           if (args.some((arg) => arg.startsWith("--")))
             throw new Error("node: use --json for named fields");
           const question = args.join(" ");
-          result = squad.nodeCreate({ title: question, question });
+          result = await withOffload(db, () => squad.nodeCreate({ title: question, question }));
         }
-      } else if (action === "update" && args.length === 3)
-        result = squad.nodeUpdate(
-          integer(args[0]),
-          integer(args[1]),
-          JSON.parse(args[2]!),
-        );
+      } else if (action === "update" && args.length === 3) {
+        const id = integer(args[0]), expected = integer(args[1]), fields = JSON.parse(args[2]!);
+        result = await withOffload(db, () => squad.nodeUpdate(id, expected, fields));
+      }
       else if (action === "claim" && (args.length === 2 || args.length === 3))
         result = squad.nodeClaim(integer(args[0]), integer(args[1]), args[2]);
       else if (
@@ -2101,11 +2134,15 @@ export async function runCli(argv: string[]): Promise<void> {
           args[2]!,
           Number(args[3]),
         );
-      } else if (action === "revision" && args.length === 2)
-        result = squad.nodeRevision(integer(args[0]), integer(args[1]));
-      else if (action === "compact" && !args.length)
-        result = squad.nodeCompactRevisions();
-      else
+      } else if (action === "revision" && args.length === 2) {
+        const id = integer(args[0]), revision = integer(args[1]);
+        result = await withArchived(db, (archived) => squad.nodeRevision(id, revision, archived));
+      } else if (action === "compact" && !args.length) {
+        const report = squad.nodeCompactRevisions();
+        const archived = await archiveNodeRevisions(db);
+        result =
+          archived === null ? report : { ...report, ...revisionStorage(db), archived_revisions: archived };
+      } else
         throw new Error(COMMAND_USAGE.node);
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -2218,11 +2255,15 @@ export async function runCli(argv: string[]): Promise<void> {
         )
         .get(squad.persona, squad.persona);
       if (!known) squad.check();
+      const files = handoffArgs?.attach?.map((path) => loadArtifact(path, "send --handoff"));
       const m = handoffArgs
-        ? squad.send(handoffArgs.body, "handoff", {
-            ...(handoffArgs.title !== null ? { title: handoffArgs.title } : {}),
-            ...(handoffArgs.artifacts.length ? { artifacts: handoffArgs.artifacts } : {}),
-          })
+        ? await withOffload(db, () =>
+            squad.send(handoffArgs.body, "handoff", {
+              ...(handoffArgs.title !== null ? { title: handoffArgs.title } : {}),
+              ...(handoffArgs.artifacts.length ? { artifacts: handoffArgs.artifacts } : {}),
+              ...(files ? { files } : {}),
+            }),
+          )
         : squad.send(body);
       console.log(fmt(m));
       // Peek only: the notice must never consume what it announces. stderr
@@ -2522,11 +2563,13 @@ export async function runCli(argv: string[]): Promise<void> {
         if (!question) {
           throw new Error(SUB_USAGE["card create"]);
         }
-        const card = squad.cardCreate({
-          title: title || question,
-          question,
-          claim_kind: claimKind,
-        });
+        const card = await withOffload(db, () =>
+          squad.cardCreate({
+            title: title || question,
+            question,
+            claim_kind: claimKind,
+          }),
+        );
         console.log(`opened card #${card.id} [${card.phase}]: ${card.title}`);
       } else if (sub === "list") {
         const showAll = args.includes("--all");
@@ -2574,17 +2617,21 @@ export async function runCli(argv: string[]): Promise<void> {
         if (Number.isNaN(id) || !toPhase) {
           throw new Error(SUB_USAGE["card transition"]);
         }
-        const card = squad.cardTransition(id, toPhase, note);
+        const card = await withOffload(db, () => squad.cardTransition(id, toPhase, note));
         console.log(`card #${card.id} -> ${card.phase}`);
       } else if (sub === "evidence") {
         const id = parseInt(args[0] ?? "", 10);
         const type = args[1] as EvidenceType | undefined;
         const provenance = args[2];
-        const body = args.slice(3).join(" ").trim() || undefined;
-        if (Number.isNaN(id) || !type || !provenance) {
+        const inlineFlag = args[3]?.startsWith("--file=") ?? false;
+        const attached = args[3] === "--file" || inlineFlag;
+        const path = !attached ? undefined : inlineFlag ? args[3]!.slice("--file=".length) : args[4];
+        const body = attached ? undefined : args.slice(3).join(" ").trim() || undefined;
+        if (Number.isNaN(id) || !type || !provenance || (attached && (!path || args.length !== (inlineFlag ? 4 : 5)))) {
           throw new Error(SUB_USAGE["card evidence"]);
         }
-        const ev = squad.cardEvidenceAdd(id, type, provenance, body);
+        const file = path === undefined ? undefined : loadArtifact(path, "card evidence");
+        const ev = await withOffload(db, () => squad.cardEvidenceAdd(id, type, provenance, body, file));
         console.log(`added ${ev.type} evidence #${ev.id} to card #${id}: ${ev.provenance}`);
       } else if (sub === "edit") {
         const id = parseInt(args[0] ?? "", 10);
@@ -2615,7 +2662,7 @@ export async function runCli(argv: string[]): Promise<void> {
             fields[fieldKey] = raw;
           }
         }
-        const card = squad.cardUpdate(id, fields as CardUpdateFields);
+        const card = await withOffload(db, () => squad.cardUpdate(id, fields as CardUpdateFields));
         console.log(`card #${card.id} updated [${card.phase}]: ${card.title}`);
       } else {
         throw new Error(COMMAND_USAGE.card);

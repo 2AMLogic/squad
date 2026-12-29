@@ -1,0 +1,627 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+import { openDb } from "../dist/db.js";
+import { Squad } from "../dist/core.js";
+import {
+  blobConfigFromEnv,
+  getBlob,
+  loadArtifact,
+  putBlob,
+  withArchived,
+  withOffload,
+} from "../dist/blobs.js";
+import { parseHandoff } from "../dist/handoff.js";
+
+// Offload of evidence files, handoff attachments and node revision snapshots
+// (#455), against a mock safehoused speaking the pinned RPC shapes of
+// safehouse 5ff283e (safehoused/src/rpc.rs, rpc/file.rs): `hello` advertises
+// `ops` and `max_file_bytes`; `send_file` answers {event_id, room_id, sha256,
+// size}; `fetch_file` answers {event_id, size, sha256, data_base64} with a
+// null mimetype and no room id.
+
+const ROOM = "#fleet:example.org";
+const ROOM_ID = "!fleet:example.org";
+const MIB = 1024 * 1024;
+const CEILING = 1000;
+const CLI = resolve("dist/index.js");
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const png = (body) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(body)]);
+
+async function mockSafehoused(t) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-offload-sh-"));
+  const socketPath = join(dir, "s.sock");
+  const state = {
+    ops: ["hello", "members", "list_rooms", "send", "send_image", "fetch_media", "send_file", "fetch_file"],
+    maxFileBytes: 10 * MIB,
+    roomId: ROOM_ID,
+    encrypted: true,
+    /** "ack", "reject" or "lose" (stored, then the socket closes unanswered). */
+    upload: "ack",
+    ack: null,
+    fetch: null,
+  };
+  const requests = [];
+  const stored = new Map();
+  const sockets = [];
+  const server = createServer((sock) => {
+    sockets.push(sock);
+    let buffer = "";
+    sock.setEncoding("utf8");
+    sock.on("error", () => {});
+    sock.on("data", (chunk) => {
+      buffer += chunk;
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        handle(sock, JSON.parse(buffer.slice(0, nl)));
+        buffer = buffer.slice(nl + 1);
+      }
+    });
+  });
+  const handle = (sock, req) => {
+    requests.push(req);
+    const reply = (body) => sock.write(`${JSON.stringify({ id: req.id, ...body })}\n`);
+    if (req.op === "hello")
+      return reply({ ok: true, ops: state.ops, max_file_bytes: state.maxFileBytes, version: "0.0.0" });
+    if (req.op === "members") return reply({ ok: true, room_id: state.roomId, members: [] });
+    if (req.op === "list_rooms")
+      return reply({ ok: true, rooms: [{ room_id: state.roomId, encrypted: state.encrypted }] });
+    if (req.op === "send_file" || req.op === "send_image") {
+      if (state.upload === "reject") return reply({ ok: false, error: "M_TOO_LARGE: over the upload limit" });
+      const data = Buffer.from(req.op === "send_file" ? req.file_base64 : req.image_base64, "base64");
+      const eventId = `$e${stored.size + 1}`;
+      stored.set(eventId, { data, room: req.room, filename: req.filename, content_type: req.content_type });
+      if (state.upload === "lose") return sock.destroy();
+      const answer =
+        req.op === "send_file"
+          ? { ok: true, event_id: eventId, room_id: req.room, sha256: sha256(data), size: data.length }
+          : { ok: true, event_id: eventId, room_id: req.room };
+      return reply(state.ack ? state.ack(answer) : answer);
+    }
+    if (req.op === "fetch_file" || req.op === "fetch_media") {
+      const file = stored.get(req.event_id);
+      if (!file || file.room !== req.room) return reply({ ok: false, error: "M_NOT_FOUND" });
+      const common = { ok: true, event_id: req.event_id, size: file.data.length, data_base64: file.data.toString("base64") };
+      const answer =
+        req.op === "fetch_file"
+          ? { ...common, name: file.filename, mimetype: null, sha256: sha256(file.data) }
+          : { ...common, content_type: file.content_type };
+      return reply(state.fetch ? state.fetch(answer) : answer);
+    }
+    return reply({ ok: false, error: `unknown op ${req.op}` });
+  };
+  await new Promise((done) => server.listen(socketPath, done));
+  t.after(async () => {
+    for (const sock of sockets) sock.destroy();
+    await new Promise((done) => server.close(done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ops = (name) => requests.filter((r) => r.op === name);
+  return { socketPath, state, requests, stored, uploads: () => [...ops("send_file"), ...ops("send_image")] };
+}
+
+/** A scratch directory removed with the test. */
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-offload-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function file(t, name, data) {
+  const path = join(scratch(t), name);
+  writeFileSync(path, data);
+  return path;
+}
+
+const SAVED = [
+  "SQUAD_DIR",
+  "SQUAD_OFFLOAD",
+  "SQUAD_OFFLOAD_INLINE_BYTES",
+  "SQUAD_RELAY_SAFEHOUSE_SOCKET",
+  "SQUAD_RELAY_SAFEHOUSE_ROOM",
+  "SQUAD_RELAY_SAFEHOUSE_PERSONA",
+];
+
+/** A room on disk, opted in and targeted through its own config files when asked. */
+function room(t, { daemon, offload = true, inline = CEILING } = {}) {
+  const dir = join(scratch(t), ".squad");
+  const saved = SAVED.map((name) => [name, process.env[name]]);
+  for (const name of SAVED) delete process.env[name];
+  process.env.SQUAD_DIR = dir;
+  t.after(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const db = openDb();
+  t.after(() => {
+    if (db.isOpen) db.close();
+  });
+  if (daemon)
+    writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
+  if (offload) writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: inline }));
+  return { dir, db, squad: new Squad(db, "claude") };
+}
+
+const count = (db, table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+const snapshotOf = (db, ...tables) =>
+  Object.fromEntries(tables.map((t) => [t, db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }))]));
+const WRITTEN = ["messages", "science_cards", "science_card_evidence", "node_revisions", "node_metadata"];
+/** Everything SQLite holds for the room's content, to show offloaded bytes are not in it. */
+const dump = (db) => JSON.stringify(snapshotOf(db, ...WRITTEN, "blob_refs"));
+
+const addFile = (db, squad, cardId, path) => {
+  const artifact = loadArtifact(path, "card evidence");
+  return withOffload(db, () => squad.cardEvidenceAdd(cardId, "experiment", "run log", undefined, artifact));
+};
+const sendWith = (db, squad, body, paths) => {
+  const files = paths.map((path) => loadArtifact(path, "send --handoff"));
+  return withOffload(db, () => squad.send(body, "handoff", { artifacts: ["out/result.bin"], files }));
+};
+const get = (db, hash) => getBlob(db, blobConfigFromEnv(), hash);
+const readStaged = (t, got) => {
+  t.after(() => rmSync(dirname(got.path), { recursive: true, force: true }));
+  return readFileSync(got.path);
+};
+
+test("a multi-MiB opaque file and an empty one round-trip through send_file and fetch_file", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db } = room(t, { daemon, offload: false });
+  const data = randomBytes(5 * MIB);
+  const put = await putBlob(db, blobConfigFromEnv(), file(t, "dump.tar", data));
+  assert.equal(put.sha256, sha256(data));
+  assert.equal(put.size, data.length);
+  assert.equal(put.content_type, "application/x-tar");
+  assert.equal(put.filename, "dump.tar");
+  assert.equal(put.transport, "file");
+  assert.equal(put.room_id, ROOM_ID);
+  assert.deepEqual(Object.keys(daemon.uploads()[0]).sort(), ["file_base64", "filename", "id", "op", "room"]);
+
+  const got = await get(db, put.sha256);
+  assert.ok(readStaged(t, got).equals(data));
+  const fetch = daemon.requests.find((r) => r.op === "fetch_file");
+  assert.deepEqual([fetch.room, fetch.event_id, fetch.sha256], [ROOM_ID, put.event_id, put.sha256]);
+
+  const empty = await putBlob(db, blobConfigFromEnv(), file(t, "empty.bin", Buffer.alloc(0)));
+  assert.equal(empty.size, 0);
+  assert.equal(readStaged(t, await get(db, empty.sha256)).length, 0);
+  assert.ok(!dump(db).includes(data.subarray(0, 30).toString("base64")));
+});
+
+test("one reference per content and destination, across concurrent and retried puts", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db } = room(t, { daemon });
+  const path = file(t, "same.bin", randomBytes(4096));
+  const [a, b] = await Promise.all([putBlob(db, blobConfigFromEnv(), path), putBlob(db, blobConfigFromEnv(), path)]);
+  assert.equal(a.event_id, b.event_id);
+  const uploads = daemon.uploads().length;
+  assert.equal((await putBlob(db, blobConfigFromEnv(), path)).deduplicated, true);
+  assert.equal(daemon.uploads().length, uploads);
+  assert.equal(count(db, "blob_refs"), 1);
+
+  daemon.state.roomId = "!other:example.org";
+  await assert.rejects(get(db, a.sha256), /referenced in !fleet:example\.org, not in the configured room/);
+  const other = await putBlob(db, blobConfigFromEnv(), path);
+  assert.equal(other.deduplicated, false);
+  assert.equal(count(db, "blob_refs"), 2);
+});
+
+test("evidence: text at the ceiling stays inline, one byte above it and binary files are referenced", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const card = squad.cardCreate({ title: "t", question: "q" });
+
+  const at = "a".repeat(CEILING);
+  const inline = await addFile(db, squad, card.id, file(t, "at.log", at));
+  assert.equal(inline.body, at);
+  assert.equal(inline.provenance, "run log");
+  assert.equal(daemon.requests.length, 0, "nothing inline needs the socket");
+
+  const above = "b".repeat(CEILING + 1);
+  const offloaded = await addFile(db, squad, card.id, file(t, "above.log", above));
+  assert.deepEqual(JSON.parse(offloaded.body.slice("Attachment: ".length)), {
+    name: "above.log",
+    media_type: "application/octet-stream",
+    size: CEILING + 1,
+    sha256: sha256(above),
+  });
+  assert.equal(offloaded.provenance, "run log");
+
+  const binary = Buffer.concat([Buffer.from([0, 1, 2]), randomBytes(3 * MIB)]);
+  await addFile(db, squad, card.id, file(t, "trace.bin", binary));
+  const tiny = Buffer.from([0xff, 0x00]);
+  await addFile(db, squad, card.id, file(t, "tiny.bin", tiny));
+  const image = png("p".repeat(CEILING));
+  await addFile(db, squad, card.id, file(t, "plot.png", image));
+  assert.equal(daemon.requests.filter((r) => r.op === "send_image").length, 1, "images keep the image RPC");
+
+  for (const data of [Buffer.from(above), binary, tiny, image])
+    assert.ok(readStaged(t, await get(db, sha256(data))).equals(data));
+  assert.ok(!dump(db).includes(above));
+  assert.equal(squad.cardGet(card.id).evidence.length, 5);
+
+  // Inline prose over the ceiling is not a supplied file: refused, not uploaded.
+  const before = dump(db);
+  const uploads = daemon.uploads().length;
+  assert.throws(() => squad.cardEvidenceAdd(card.id, "experiment", "p", "x".repeat(CEILING + 1)), /attach the file/);
+  assert.equal(squad.cardEvidenceAdd(card.id, "experiment", "p", "x".repeat(CEILING)).body.length, CEILING);
+  assert.notEqual(dump(db), before);
+  assert.equal(daemon.uploads().length, uploads);
+
+  // The synchronous write alone never stores what it has not uploaded.
+  const artifact = loadArtifact(file(t, "new.log", "z".repeat(CEILING + 1)));
+  const rows = count(db, "science_card_evidence");
+  assert.throws(() => squad.cardEvidenceAdd(card.id, "experiment", "p", undefined, artifact), /nothing was written/);
+  assert.equal(count(db, "science_card_evidence"), rows);
+});
+
+test("handoffs: attachments stay inline at the ceiling and are referenced above it", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const at = "line one\nline two\r\n" + "c".repeat(CEILING - 19);
+  const above = "d".repeat(CEILING + 1);
+  const binary = randomBytes(2 * MIB);
+  const message = await sendWith(db, squad, "done", [
+    file(t, "at.txt", at),
+    file(t, "above.txt", above),
+    file(t, "model.bin", binary),
+  ]);
+  const parsed = parseHandoff(message.body);
+  assert.equal(parsed.body, "done");
+  assert.deepEqual(parsed.artifacts, ["out/result.bin"]);
+  assert.deepEqual(
+    parsed.attachments.map((a) => [a.name, a.size, a.sha256, a.text !== undefined]),
+    [
+      ["at.txt", CEILING, sha256(at), true],
+      ["above.txt", CEILING + 1, sha256(above), false],
+      ["model.bin", binary.length, sha256(binary), false],
+    ],
+  );
+  assert.equal(parsed.attachments[0].text, at);
+  assert.ok(!dump(db).includes(above));
+  const fetches = daemon.requests.length;
+  assert.equal(squad.recentHandoffs()[0].attachments.length, 3);
+  assert.equal(daemon.requests.length, fetches, "summaries download nothing");
+  assert.ok(readStaged(t, await get(db, sha256(binary))).equals(binary));
+  assert.equal(count(db, "messages"), 1, "a refused attempt leaves no message");
+
+  await assert.rejects(withOffload(db, () => squad.send("e".repeat(CEILING + 1), "handoff")), /inline ceiling/);
+  // A body that merely looks like an attachment header stays a body.
+  const lookalike = `Attachment: ${JSON.stringify({ name: "x", media_type: "text/plain", size: 1, sha256: "0".repeat(64) })}\n\nhi`;
+  const escaped = squad.send(lookalike, "handoff");
+  assert.deepEqual(parseHandoff(escaped.body), { title: null, artifacts: [], body: lookalike });
+});
+
+test("snapshots: inline at the ceiling, archived above it, and read back identically", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon, inline: 10 * MIB });
+  const card = squad.cardCreate({ title: "t", question: "q" });
+  const stored = (revision) =>
+    db.prepare("SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ?").get(card.id, revision)
+      .content_json;
+  const ceiling = Buffer.byteLength(stored(1)) + 100;
+  writeFileSync(join(process.env.SQUAD_DIR, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: ceiling }));
+  await withOffload(db, () => squad.cardUpdate(card.id, { math_model: "" }));
+  const base = Buffer.byteLength(stored(2));
+  const exactly = "m".repeat(ceiling - base);
+  await withOffload(db, () => squad.cardUpdate(card.id, { math_model: exactly }));
+  assert.equal(Buffer.byteLength(stored(3)), ceiling);
+  assert.equal(daemon.requests.length, 0);
+
+  const above = `${exactly}m`;
+  await withOffload(db, () => squad.cardUpdate(card.id, { math_model: above }));
+  const stub = JSON.parse(stored(4));
+  assert.ok(stub.archived.sha256);
+  assert.ok(!stored(4).includes("mmmm"));
+  assert.equal(daemon.uploads().length, 1);
+
+  const large = "L".repeat(3 * MIB);
+  await withOffload(db, () => squad.cardUpdate(card.id, { math_model: large }));
+  const read = (revision) => withArchived(db, (bytes) => squad.nodeRevision(card.id, revision, bytes));
+  const fifth = await read(5);
+  assert.equal(fifth.content.card.math_model, large);
+  assert.equal(fifth.content.card.id, card.id);
+  assert.equal(fifth.content.card.created_ts, card.created_ts);
+  assert.ok(!stored(5).includes("LLLL"));
+
+  // Evidence after the archive changes the cutoff alone: same bytes, no second upload.
+  const uploads = daemon.uploads().length;
+  await withOffload(db, () => squad.cardEvidenceAdd(card.id, "experiment", "run", "short"));
+  assert.equal(daemon.uploads().length, uploads);
+  assert.equal((await read(6)).content.evidence.length, 1);
+  assert.equal((await read(5)).content.evidence.length, 0, "the earlier cutoff is unchanged");
+
+  const offline = daemon.requests.length;
+  assert.equal(squad.nodeGet(card.id).revisions.length, 6);
+  // An edit that changes nothing adds no revision and needs no socket.
+  squad.cardUpdate(card.id, { math_model: large });
+  assert.equal(daemon.requests.length, offline, "listing downloads nothing");
+  assert.equal(count(db, "node_revisions"), 6);
+  assert.throws(() => squad.nodeRevision(card.id, 5), /archived in the encrypted room/);
+
+  daemon.state.fetch = (reply) => ({ ...reply, data_base64: Buffer.alloc(reply.size).toString("base64") });
+  await assert.rejects(read(5), /SHA-256/);
+});
+
+test("an upload that cannot be completed writes nothing, and a retry records one reference", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const card = squad.cardCreate({ title: "t", question: "q" });
+  const source = file(t, "big.log", "f".repeat(CEILING + 1));
+  const before = dump(db);
+  const attempts = [
+    () => addFile(db, squad, card.id, source),
+    () => sendWith(db, squad, "done", [source]),
+    () => withOffload(db, () => squad.cardUpdate(card.id, { math_model: "g".repeat(CEILING) })),
+  ];
+  const ok = { ...daemon.state };
+  const failures = [
+    [{ ops: ["hello", "send_image", "fetch_media"], maxFileBytes: undefined }, /does not advertise send_file/],
+    [{ maxFileBytes: 0 }, /max_file_bytes/],
+    [{ maxFileBytes: "10" }, /max_file_bytes/],
+    [{ maxFileBytes: 100 }, /over safehoused's limit of 100 bytes/],
+    [{ encrypted: false }, /encryption is unconfirmed/],
+    [{ upload: "reject" }, /refused the file: M_TOO_LARGE/],
+    [{ upload: "lose" }, /whether the file reached the room is unknown/],
+    [{ ack: (r) => ({ ...r, room_id: "!other:example.org" }) }, /instead of !fleet/],
+    [{ ack: (r) => ({ ...r, event_id: "nope" }) }, /without a Matrix event id/],
+    [{ ack: (r) => ({ ...r, sha256: "0".repeat(64) }) }, /different SHA-256 or length/],
+    [{ ack: (r) => ({ ...r, size: r.size - 1 }) }, /different SHA-256 or length/],
+  ];
+  for (const [change, expected] of failures) {
+    Object.assign(daemon.state, ok, change);
+    for (const attempt of attempts) await assert.rejects(attempt, expected);
+    assert.equal(dump(db), before, String(expected));
+  }
+  assert.equal(readFileSync(source, "utf8").length, CEILING + 1);
+
+  Object.assign(daemon.state, ok);
+  for (const attempt of attempts) await attempt();
+  assert.equal(count(db, "blob_refs"), 2, "one for the file, one for the snapshot");
+
+  // Over the client's own cap: refused before anything is read into a request.
+  assert.throws(() => loadArtifact(file(t, "huge.bin", Buffer.alloc(10 * MIB + 1))), /over the limit/);
+  process.env.SQUAD_RELAY_SAFEHOUSE_SOCKET = join(scratch(t), "gone.sock");
+  await assert.rejects(addFile(db, squad, card.id, file(t, "n.log", "n".repeat(CEILING + 1))), /nothing was written/);
+});
+
+test("retrieval publishes nothing for a mismatched, corrupted, malformed or missing file", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db } = room(t, { daemon });
+  const put = await putBlob(db, blobConfigFromEnv(), file(t, "x.bin", randomBytes(2048)));
+  const staged = () => readdirSync(tmpdir()).filter((n) => /^squad-blob-[A-Za-z0-9]{6}$/.test(n)).length;
+  const before = staged();
+  for (const [change, expected] of [
+    [(r) => ({ ...r, event_id: "$other" }), /answered for event/],
+    [(r) => ({ ...r, sha256: "0".repeat(64) }), /reported SHA-256/],
+    [(r) => ({ ...r, size: 1 }), /reported 1 bytes/],
+    [(r) => ({ ...r, data_base64: "!".repeat(r.data_base64.length) }), /not valid base64/],
+    [(r) => ({ ...r, data_base64: r.data_base64.slice(4) }), /shorter than/],
+    [(r) => ({ ...r, data_base64: Buffer.alloc(2048).toString("base64") }), /SHA-256 is/],
+    [() => ({ ok: false, error: "M_NOT_FOUND" }), /M_NOT_FOUND/],
+  ]) {
+    daemon.state.fetch = change;
+    await assert.rejects(get(db, put.sha256), expected);
+  }
+  daemon.state.fetch = null;
+  daemon.state.ops = ["hello", "send_image", "fetch_media"];
+  await assert.rejects(get(db, put.sha256), /does not advertise/);
+  assert.equal(staged(), before);
+});
+
+test("with offload off or no target, writes stay local and open no socket", async (t) => {
+  const daemon = await mockSafehoused(t);
+  for (const options of [{ daemon, offload: false }, { offload: true }]) {
+    await t.test(options.offload ? "opted in, no target" : "target, not opted in", async (t) => {
+      const { db, squad } = room(t, options);
+      const card = squad.cardCreate({ title: "t", question: "q", math_model: "m".repeat(5000) });
+      const long = "b".repeat(5000);
+      assert.equal(squad.cardEvidenceAdd(card.id, "experiment", "p", long).body, long);
+      squad.send(long, "handoff", { artifacts: ["missing/file.txt"] });
+      const small = await addFile(db, squad, card.id, file(t, "s.log", "small"));
+      assert.equal(small.body, "small");
+      assert.equal(squad.nodeRevision(card.id, 3).content.card.math_model.length, 5000);
+      // A file with no inline form has nowhere to go.
+      await assert.rejects(addFile(db, squad, card.id, file(t, "b.bin", Buffer.from([0]))), /offload, which is off here/);
+      assert.equal(count(db, "blob_refs"), 0);
+      assert.equal(daemon.requests.length, 0);
+    });
+  }
+});
+
+test("an unusable offload setting is reported", async (t) => {
+  const { dir, squad } = room(t, { offload: false });
+  for (const text of ["{", '{"enabled":"yes"}', '{"enabled":true,"inline":1}', '{"inline_bytes":0}']) {
+    writeFileSync(join(dir, "offload.json"), text);
+    assert.throws(() => squad.cardCreate({ title: "t", question: "q" }), /offload: invalid setting/, text);
+  }
+});
+
+test("mixed references and archived revisions survive export, import and clear; a v13 room is upgraded", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const source = room(t, { daemon });
+  const card = source.squad.cardCreate({ title: "t", question: "q" });
+  const image = png("an image");
+  await putBlob(source.db, blobConfigFromEnv(), file(t, "i.png", image));
+  const data = randomBytes(2048);
+  await addFile(source.db, source.squad, card.id, file(t, "d.bin", data));
+  await withOffload(source.db, () => source.squad.cardUpdate(card.id, { math_model: "m".repeat(CEILING) }));
+  const backup = join(scratch(t), "backup.db");
+  await source.squad.exportRoom(backup);
+
+  const dest = room(t, { daemon });
+  assert.equal(dest.squad.importRoom(backup).blob_refs, 3);
+  assert.ok(readStaged(t, await get(dest.db, sha256(image))).equals(image));
+  assert.ok(readStaged(t, await get(dest.db, sha256(data))).equals(data));
+  const revision = await withArchived(dest.db, (bytes) => dest.squad.nodeRevision(card.id, 3, bytes));
+  assert.equal(revision.content.card.math_model, "m".repeat(CEILING));
+  assert.equal(revision.content.evidence.length, 1);
+  dest.squad.clear();
+  assert.equal(count(dest.db, "blob_refs"), 0);
+
+  // Reshape the backup's blob_refs as v13 wrote it: image references only, no transport.
+  const old = new DatabaseSync(backup);
+  old.exec(`
+    CREATE TABLE v13 (sha256 TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, size INTEGER NOT NULL,
+      content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
+      filename TEXT NOT NULL, created_ts TEXT NOT NULL, PRIMARY KEY (room_id, sha256));
+    INSERT INTO v13 SELECT sha256, room_id, event_id, size, content_type, filename, created_ts
+      FROM blob_refs WHERE transport = 'image';
+    DROP TABLE blob_refs; ALTER TABLE v13 RENAME TO blob_refs; PRAGMA user_version = 13;`);
+  old.close();
+  const imported = room(t, { daemon });
+  assert.equal(imported.squad.importRoom(backup).blob_refs, 1);
+  assert.ok(readStaged(t, await get(imported.db, sha256(image))).equals(image));
+
+  // Opening that v13 database rebuilds the table in place.
+  imported.db.close();
+  const upgraded = join(scratch(t), ".squad");
+  process.env.SQUAD_DIR = upgraded;
+  openDb().close();
+  writeFileSync(join(upgraded, "squad.db"), readFileSync(backup));
+  for (const suffix of ["-wal", "-shm", "-state"]) rmSync(join(upgraded, `squad.db${suffix}`), { force: true });
+  writeFileSync(join(upgraded, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
+  const reopened = openDb();
+  t.after(() => reopened.close());
+  assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 14);
+  assert.deepEqual(
+    reopened.prepare("SELECT transport FROM blob_refs").all().map((r) => r.transport),
+    ["image"],
+  );
+  assert.ok(readStaged(t, await get(reopened, sha256(image))).equals(image));
+  const put = await putBlob(reopened, blobConfigFromEnv(), file(t, "after.bin", "after upgrade"));
+  assert.equal(put.transport, "file");
+});
+
+/** Run the CLI without blocking the event loop the mock daemon answers on. */
+function cli(args, env) {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, ["--no-warnings=ExperimentalWarning", CLI, ...args], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill(), 30_000);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      done({ status, stdout, stderr });
+    });
+  });
+}
+
+const envFor = (dir, extra = {}) => ({
+  PATH: process.env.PATH,
+  HOME: dirname(dir),
+  TMPDIR: tmpdir(),
+  SQUAD_DIR: dir,
+  SQUAD_PERSONA: "claude",
+  SQUAD_OFFLOAD: "1",
+  SQUAD_OFFLOAD_INLINE_BYTES: String(CEILING),
+  ...extra,
+});
+
+test("the CLI offloads evidence, attachments and snapshots, and reads them back", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const dir = join(scratch(t), ".squad");
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const run = async (...args) => {
+    const result = await cli(args, env);
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    return result.stdout;
+  };
+  const data = randomBytes(2 * MIB);
+  const source = file(t, "run.bin", data);
+  const put = JSON.parse(await run("blob", "put", source));
+  const got = JSON.parse(await run("blob", "get", put.sha256));
+  assert.ok(readStaged(t, got).equals(data));
+
+  await run("card", "create", "does", "it", "offload");
+  await run("card", "evidence", "1", "experiment", "bench", "--file", source);
+  await run("card", "evidence", "1", "experiment", "bench", `--file=${file(t, "o.log", "o".repeat(CEILING + 1))}`);
+  assert.match(await run("card", "show", "1"), new RegExp(`#1 \\[experiment\\] bench .*Attachment: .*${put.sha256}`));
+  const note = file(t, "note.txt", "short note");
+  await run("send", "--handoff", "--attach", source, "--attach", note, "finished");
+  const read = await run("read");
+  assert.match(read, new RegExp(`attachment: run\\.bin \\(application/octet-stream, ${data.length} bytes\\): squad blob get ${put.sha256}`));
+  assert.match(read, /attachment: note\.txt \(text\/plain, 10 bytes\)\n {4}short note/);
+
+  await run("card", "edit", "1", "--math-model", "M".repeat(CEILING));
+  const revision = JSON.parse(await run("node", "revision", "1", "4"));
+  assert.equal(revision.content.card.math_model, "M".repeat(CEILING));
+  assert.equal(revision.content.evidence.length, 2);
+  await run("node", "create", "--json", JSON.stringify({ title: "n", question: "N".repeat(CEILING) }));
+  await run("node", "update", "2", "1", JSON.stringify({ dependencies: [1] }));
+  await run("card", "transition", "2", "DIVERGE");
+  assert.ok(JSON.parse(await run("node", "revision", "2", "3")).content.card.phase === "DIVERGE");
+
+  for (const args of [
+    ["card", "evidence", "1", "experiment", "bench", "--file"],
+    ["card", "evidence", "1", "experiment", "bench", "--file", source, "and a body"],
+    ["send", "--handoff", "--attach"],
+  ])
+    assert.match((await cli(args, env)).stderr, /usage: squad/, args.join(" "));
+
+  // `node compact` archives the oversized revisions written before the room opted in.
+  await cli(["card", "create", "P".repeat(CEILING)], { ...env, SQUAD_OFFLOAD: "0" });
+  const report = JSON.parse(await run("node", "compact"));
+  assert.equal(report.archived_revisions, 1);
+  assert.ok(report.payload_bytes_after < report.payload_bytes_before);
+  assert.equal(JSON.parse(await run("node", "revision", "3", "1")).content.card.question, "P".repeat(CEILING));
+});
+
+test("the MCP tools offload evidence, attachments and snapshots, and read them back", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const dir = join(scratch(t), ".squad");
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const client = new Client({ name: "offload-test", version: "0.0.0" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env }));
+  t.after(() => client.close());
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, `${name}: ${JSON.stringify(result)}`);
+    return JSON.parse(result.content[0].text);
+  };
+  const data = randomBytes(2 * MIB);
+  const source = file(t, "run.bin", data);
+  const put = await call("squad_blob_put", { path: source });
+  assert.ok(readStaged(t, await call("squad_blob_get", { sha256: put.sha256 })).equals(data));
+
+  const card = await call("squad_card_create", { title: "t", question: "Q".repeat(CEILING) });
+  const evidence = await call("squad_card_evidence_add", {
+    card_id: card.id,
+    type: "experiment",
+    provenance: "bench",
+    file: source,
+  });
+  assert.match(evidence.body, new RegExp(put.sha256));
+  const message = await call("squad_send", { body: "finished", kind: "handoff", attachments: [source] });
+  assert.equal(parseHandoff(message.body).attachments[0].sha256, put.sha256);
+  await call("squad_card_update", { id: card.id, math_model: "m" });
+  await call("squad_card_transition", { id: card.id, to_phase: "DIVERGE" });
+  const node = await call("squad_node_create", { title: "n", question: "N".repeat(CEILING) });
+  await call("squad_node_update", { id: node.id, expected_revision: 1, dependencies: [card.id] });
+  assert.equal((await call("squad_node_revision", { id: card.id, revision: 1 })).content.card.question, "Q".repeat(CEILING));
+  assert.equal((await call("squad_node_revision", { id: node.id, revision: 2 })).content.dependencies[0], card.id);
+
+  daemon.state.upload = "reject";
+  const refused = await client.callTool({
+    name: "squad_card_evidence_add",
+    arguments: { card_id: card.id, type: "experiment", provenance: "p", file: file(t, "r.bin", randomBytes(64)) },
+  });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /nothing was written: blob put: safehoused refused the file/);
+  const chat = await client.callTool({
+    name: "squad_send",
+    arguments: { body: "x", attachments: [source] },
+  });
+  assert.equal(chat.isError, true);
+});

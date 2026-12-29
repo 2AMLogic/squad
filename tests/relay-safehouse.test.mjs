@@ -2083,7 +2083,7 @@ test("restoring a room export preserves inbound provenance for relay and later d
   await squad.exportRoom(legacyPath);
   const legacySnapshot = new DatabaseSync(legacyPath);
   try {
-    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, 13,
+    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION,
       "a v11 importer must reject a backup carrying Matrix provenance");
     legacySnapshot.exec("PRAGMA user_version = 11");
     legacySnapshot.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");

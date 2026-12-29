@@ -42,7 +42,8 @@ Shipped and covered by the `node:test` suite under `tests/`, run by CI on Node
   remainder is in § Blocked and waiting). A room that names a local
   [safehouse](https://github.com/rjwalters/safehouse) daemon ships outbound
   messages to its encrypted Matrix room (#428), pulls inbound envelopes before
-  reads (#433), and stores images by content hash (#454). Squad holds no key
+  reads (#433), stores files by content hash (#454, #455) and can offload large
+  evidence files, handoff attachments and node snapshots (#455). Squad holds no key
   and speaks no Matrix; with no socket configured, nothing leaves the machine
   (`src/relay.ts`, `src/safehouse-inbox.ts`, `src/blobs.ts`;
   `tests/relay-safehouse.test.mjs`, `tests/blob.test.mjs`).
@@ -113,7 +114,7 @@ What is implemented but **not** evidenced:
 ## Now
 
 Two safehouse relay follow-ups, #474 and #475, are filed but not yet approved
-to build. #453, #455, #265 and #78 are blocked (see
+to build. #453, #265 and #78 are blocked (see
 below). The claude live run is recorded in `docs/supervisor.md`.
 
 ## Next
@@ -141,16 +142,10 @@ Direction only. Each needs its question answered first.
 
 ## Blocked and waiting
 
-- **#455 (`loom:blocked`)**: offload of generic evidence, handoff attachments
-  and archived snapshots waits for a backend that accepts arbitrary encrypted
-  bytes. Rechecked on 2026-12-23 at Safehouse main `473bb714`: `send_image`
-  accepts only PNG, JPEG, WebP and GIF, `fetch_media` serves only images, PDF
-  and UTF-8 text, both cap at 10 MiB, and no open Safehouse issue adds
-  arbitrary-byte upload. It clears when a Safehouse contract for arbitrary
-  bytes, or a configured ciphertext CAS backend, is named on the issue.
 - **#453 (`loom:blocked`, `loom:architect`)**: the epic #416 phase that holds
-  the image increment (#454, closed) and #455. It stays open until #455 is
-  delivered, so epic #416 has those two issues open.
+  the image increment (#454, closed) and the generic offload of #455, which
+  Safehouse's `send_file` / `fetch_file` (safehouse#388) unblocked. It closes
+  once #455 is delivered.
 - **#265 (`loom:blocked`)**: the claude half is recorded. The opencode half
   needs a person at a host with the opencode binary and a provider with quota;
   the dispatch hosts have neither. The park date on the issue (a quota reset on

@@ -1,4 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
+import { formatAttachment } from "./handoff.js";
+import { assertInline, storeArtifact, type Artifact } from "./offload.js";
 
 /**
  * Science Card domain: card types, the phase-transition graph, the SUPPORTED
@@ -566,7 +568,9 @@ export function cardTransition(ctx: CardContext, id: number, toPhase: CardPhase,
 /**
  * Adds an evidence item to a card and announces it in chat as a system
  * message. Requires a `type` from the fixed enum and non-empty
- * `provenance`; rejects otherwise.
+ * `provenance`; rejects otherwise. A supplied `file` takes the place of
+ * `body` (#455): its text when small enough to keep inline, else an
+ * `Attachment:` line naming the offloaded bytes by digest.
  */
 export function cardEvidenceAdd(
   ctx: CardContext,
@@ -574,6 +578,7 @@ export function cardEvidenceAdd(
   type: EvidenceType,
   provenance: string,
   body?: string | null,
+  file?: Artifact,
 ): CardEvidence {
   if (!EVIDENCE_TYPES.includes(type)) {
     throw new Error(`invalid evidence type "${type}" (must be one of ${EVIDENCE_TYPES.join(", ")})`);
@@ -583,6 +588,13 @@ export function cardEvidenceAdd(
   }
   const card = ctx.db.prepare("SELECT id FROM science_cards WHERE id = ?").get(cardId);
   if (!card) throw new Error(`no science card with id ${cardId}`);
+  if (file) {
+    if (body != null) throw new Error("evidence takes either a body or a file, not both");
+    const stored = storeArtifact(file);
+    body = stored.text ?? formatAttachment(stored);
+  } else if (body != null) {
+    assertInline("evidence body", body);
+  }
   const ts = now();
   const { lastInsertRowid } = ctx.db
     .prepare(

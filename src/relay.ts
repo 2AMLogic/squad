@@ -975,6 +975,8 @@ const overlongReplyLine = (): SafehouseRequestError =>
 export class SafehouseConnection {
   private readonly socket: Socket;
   private buffer = "";
+  /** The accepted `hello` reply, which advertises what this daemon can do. */
+  hello: SafehouseReply = {};
   /** The first thing that went wrong; every later request reports it. */
   private failure: Error | null = null;
   private pending: {
@@ -1035,6 +1037,7 @@ export class SafehouseConnection {
         `relay: safehoused rejected persona "${config.persona}": ${hello.error ?? "no reason given"}`,
       );
     }
+    connection.hello = hello;
     return connection;
   }
 

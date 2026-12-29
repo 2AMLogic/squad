@@ -16,7 +16,7 @@ import {
   type DbHandle,
 } from "./db.js";
 import { opportunisticRelay, opportunisticSafehouseSync } from "./relay.js";
-import { blobConfigFromEnv, getBlob, putBlob } from "./blobs.js";
+import { blobConfigFromEnv, getBlob, loadArtifact, putBlob, withArchived, withOffload } from "./blobs.js";
 import {
   readExternalRoom,
   resolveContextRoom,
@@ -190,12 +190,20 @@ export async function runMcpServer(): Promise<void> {
     } catch {}
   };
 
+  // A write that offloads awaits its upload (#455), and another call can move
+  // this server to a replacement room meanwhile: bind the room, and the
+  // database that receives the reference, before the first await.
+  const offloading = <T>(write: (room: Squad) => T, signal?: AbortSignal): Promise<T> => {
+    const room = squad;
+    return withOffload(handle!.db, () => write(room), { signal });
+  };
+
   // Resolve the caller after the tool wrapper has selected the active room.
   const ownRoom = () => squad.roomDir ?? canonicalRoomDir(squadDir());
   const externalRoom = (room: string | undefined): ExternalRoom | null =>
     room === undefined ? null : resolveContextRoom(room, ownRoom(), { flag: "room" });
 
-  const server = new McpServer({ name: "squad", version: "0.19.81" });
+  const server = new McpServer({ name: "squad", version: "0.19.82" });
   const registerToolBase = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     registerToolBase(name, config, (async (...args: unknown[]) => {
@@ -356,7 +364,7 @@ export async function runMcpServer(): Promise<void> {
         .object({ ...cardCreateSchema, ...nodeMetadataSchema })
         .strict(),
     },
-    async (fields) => json(squad.nodeCreate(fields)),
+    async (fields, extra) => json(await offloading((room) => room.nodeCreate(fields), extra.signal)),
   );
   server.registerTool(
     "squad_node_get",
@@ -379,7 +387,11 @@ export async function runMcpServer(): Promise<void> {
         "Read one stored revision's original content on demand: the card fields as of that revision, the node metadata, and the evidence and transitions the card had reached then. squad_node_get lists the revisions; use this for one revision's content. Does not mutate room state.",
       inputSchema: { id: z.number().int().positive(), revision: z.number().int().positive() },
     },
-    async ({ id, revision }) => json(squad.nodeRevision(id, revision)),
+    async ({ id, revision }, extra) => {
+      const room = squad;
+      const read = (archived?: Buffer) => room.nodeRevision(id, revision, archived);
+      return json(await withArchived(handle!.db, read, { signal: extra.signal }));
+    },
   );
   server.registerTool(
     "squad_node_list",
@@ -403,8 +415,8 @@ export async function runMcpServer(): Promise<void> {
         })
         .strict(),
     },
-    async ({ id, expected_revision, ...fields }) =>
-      json(squad.nodeUpdate(id, expected_revision, fields)),
+    async ({ id, expected_revision, ...fields }, extra) =>
+      json(await offloading((room) => room.nodeUpdate(id, expected_revision, fields), extra.signal)),
   );
   server.registerTool(
     "squad_node_claim",
@@ -652,21 +664,35 @@ export async function runMcpServer(): Promise<void> {
           .max(MAX_HANDOFF_ARTIFACTS)
           .optional()
           .describe("Optional artifact path list (only valid with kind: 'handoff')"),
+        attachments: z
+          .array(z.string().regex(/\S/, "File path cannot be blank"))
+          .max(MAX_HANDOFF_ARTIFACTS)
+          .optional()
+          .describe(
+            "Optional paths of files on this machine to attach (only valid with kind: 'handoff'). UTF-8 text at " +
+              "or below the room's inline ceiling travels in the message; in a room that offloads, anything else " +
+              "is uploaded to its encrypted Matrix room, where members can see it, and is named by sha256",
+          ),
       },
     },
-    async ({ body, reply_to, kind, title, artifacts }) => {
+    async ({ body, reply_to, kind, title, artifacts, attachments }, extra) => {
       const messageKind = kind ?? "chat";
       if (reply_to !== undefined) {
-        if (messageKind !== "chat" || title !== undefined || artifacts !== undefined) {
-          throw new Error("squad_send: reply_to cannot be combined with kind 'handoff', title, or artifacts");
+        if (messageKind !== "chat" || title !== undefined || artifacts !== undefined || attachments !== undefined) {
+          throw new Error(
+            "squad_send: reply_to cannot be combined with kind 'handoff', title, artifacts, or attachments",
+          );
         }
         return json(squad.reply(reply_to, body));
       }
       if (messageKind === "handoff") {
-        return json(squad.send(body, "handoff", { title, artifacts }));
+        const files = attachments?.map((path) => loadArtifact(path, "squad_send"));
+        return json(
+          await offloading((room) => room.send(body, "handoff", { title, artifacts, files }), extra.signal),
+        );
       }
-      if (title !== undefined || artifacts !== undefined) {
-        throw new Error("squad_send: title and artifacts are only allowed when kind is 'handoff'");
+      if (title !== undefined || artifacts !== undefined || attachments !== undefined) {
+        throw new Error("squad_send: title, artifacts and attachments are only allowed when kind is 'handoff'");
       }
       return json(squad.send(body, "chat"));
     },
@@ -921,7 +947,7 @@ export async function runMcpServer(): Promise<void> {
         "investigation progresses.",
       inputSchema: cardCreateSchema,
     },
-    async (fields) => json(squad.cardCreate(fields)),
+    async (fields, extra) => json(await offloading((room) => room.cardCreate(fields), extra.signal)),
   );
 
   server.registerTool(
@@ -966,7 +992,7 @@ export async function runMcpServer(): Promise<void> {
         post_mortems: z.array(z.string()).optional().describe("Post-mortems, if any"),
       },
     },
-    async ({ id, ...fields }) => json(squad.cardUpdate(id, fields)),
+    async ({ id, ...fields }, extra) => json(await offloading((room) => room.cardUpdate(id, fields), extra.signal)),
   );
 
   server.registerTool(
@@ -1018,7 +1044,8 @@ export async function runMcpServer(): Promise<void> {
         note: z.string().optional().describe("Optional note recorded with the transition"),
       },
     },
-    async ({ id, to_phase, note }) => json(squad.cardTransition(id, to_phase, note)),
+    async ({ id, to_phase, note }, extra) =>
+      json(await offloading((room) => room.cardTransition(id, to_phase, note), extra.signal)),
   );
 
   server.registerTool(
@@ -1035,10 +1062,26 @@ export async function runMcpServer(): Promise<void> {
           .min(1)
           .describe("Where the evidence comes from (file path, run log, paper citation, etc.)"),
         body: z.string().optional().describe("Evidence content or summary"),
+        file: z
+          .string()
+          .regex(/\S/, "File path cannot be blank")
+          .optional()
+          .describe(
+            "Path of a file on this machine holding the evidence, instead of body. UTF-8 text at or below the " +
+              "room's inline ceiling is stored as the body; in a room that offloads, anything else is uploaded " +
+              "to its encrypted Matrix room and the body records its sha256 for squad_blob_get",
+          ),
       },
     },
-    async ({ card_id, type, provenance, body }) =>
-      json(squad.cardEvidenceAdd(card_id, type, provenance, body)),
+    async ({ card_id, type, provenance, body, file }, extra) => {
+      const artifact = file === undefined ? undefined : loadArtifact(file, "squad_card_evidence_add");
+      return json(
+        await offloading(
+          (room) => room.cardEvidenceAdd(card_id, type, provenance, body, artifact),
+          extra.signal,
+        ),
+      );
+    },
   );
 
   server.registerTool(
@@ -1302,14 +1345,14 @@ export async function runMcpServer(): Promise<void> {
     "squad_blob_put",
     {
       description:
-        "Share an image in this room's configured encrypted Matrix room through Safehouse. Each new " +
+        "Share a file in this room's configured encrypted Matrix room through Safehouse. Each new " +
         "upload posts an attachment visible to room members. Call only when the user asks to share " +
-        "the image there. Accepts a PNG, JPEG, WebP or GIF recognized by its bytes, from 1 byte to " +
-        "10 MiB. A put that finds a local reference for this hash and room returns it with deduplicated " +
+        "the file there. Accepts any file up to 10 MiB; one other than a PNG, JPEG, WebP or GIF needs a " +
+        "safehoused that advertises send_file and fetch_file, and may be held to a lower limit. A put that finds a local reference for this hash and room returns it with deduplicated " +
         "true without uploading again. Concurrent first puts can post multiple attachments. " +
         "The put adds no local Squad message. It returns a reference (sha256, size, content_type, " +
-        "filename, room_id, event_id) and stores no image bytes in squad.db. Cite the sha256 in evidence " +
-        "or a handoff and fetch the image with squad_blob_get. It records no reference when the room " +
+        "filename, room_id, event_id, transport) and stores no file bytes in squad.db. Cite the sha256 in " +
+        "evidence or a handoff and fetch the file with squad_blob_get. It records no reference when the room " +
         "has no Safehouse target, the daemon is unreachable or refuses the " +
         "persona or the upload, the room is not confirmed encrypted, or the acknowledgement does not " +
         "name the resolved room.",
@@ -1317,8 +1360,8 @@ export async function runMcpServer(): Promise<void> {
         .object({
           path: z
             .string()
-            .regex(/\S/, "Image path cannot be blank")
-            .describe("Path of the image file on this machine to upload"),
+            .regex(/\S/, "File path cannot be blank")
+            .describe("Path of the file on this machine to upload"),
         })
         .strict(),
     },
@@ -1329,13 +1372,13 @@ export async function runMcpServer(): Promise<void> {
     "squad_blob_get",
     {
       description:
-        "Fetch a stored image back from this room's configured encrypted Safehouse room into a " +
+        "Fetch a stored blob back from this room's configured encrypted Safehouse room into a " +
         "private temporary file and return its reference with the file's path. sha256 is the digest " +
         "squad_blob_put returned. The file appears only after the fetched bytes matched the stored " +
-        "event id, media type, byte length and SHA-256; a stored or fetched file name is never used " +
+        "event id, byte length and SHA-256 (and an image's media type); a stored or fetched file name is never used " +
         "as a path, and a failed fetch stages nothing. Fails when the room has no Safehouse target, " +
         "the hash is not referenced in the configured room, the daemon is unreachable, or the stored " +
-        "image no longer matches its reference.",
+        "bytes no longer match their reference.",
       inputSchema: z
         .object({
           sha256: z

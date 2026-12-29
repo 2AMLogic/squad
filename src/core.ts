@@ -19,6 +19,7 @@ import { resolveIntegration, validateIntegration, type IntegrationInput, type In
 import type { AgentIdentity } from "./identity.js";
 import * as sessions from "./sessions.js";
 import type { IdentityCollision, LeaveResult, Member, PersonaRequestResult, Session } from "./sessions.js";
+import { assertInline, storeArtifact, type Artifact } from "./offload.js";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
@@ -72,6 +73,7 @@ import {
   DEFAULT_JOIN_HANDOFFS,
   MAX_JOIN_HANDOFFS,
   formatHandoff,
+  MAX_HANDOFF_ARTIFACTS,
   hasHandoffFields,
   parseHandoff,
   type HandoffFields,
@@ -379,8 +381,8 @@ export class Squad {
   }
 
   /** One revision's original content, including the evidence and transitions the card had reached; a pure read like `nodeGet`. */
-  nodeRevision(id: number, revision: number) {
-    return nodes.nodeRevision(this.nodeContext(), id, revision);
+  nodeRevision(id: number, revision: number, archived?: Buffer) {
+    return nodes.nodeRevision(this.nodeContext(), id, revision, archived);
   }
 
   /** Rewrites the full snapshots older builds stored into the compact form and returns the freed space to the filesystem (#378). */
@@ -693,11 +695,22 @@ export class Squad {
    * table's last message overall, so two different personas posting the same
    * body never collapse into each other's row.
    */
-  send(body: string, kind: MessageKind = "chat", handoff?: HandoffFields): Message {
-    if (kind !== "handoff" && hasHandoffFields(handoff)) {
-      throw new Error("squad send: title and artifacts are only allowed when kind is 'handoff'");
+  send(body: string, kind: MessageKind = "chat", handoff?: HandoffFields & { files?: readonly Artifact[] }): Message {
+    const { files, ...fields } = handoff ?? {};
+    if (kind !== "handoff" && (hasHandoffFields(fields) || files !== undefined)) {
+      throw new Error("squad send: title, artifacts and attachments are only allowed when kind is 'handoff'");
     }
-    const storedBody = kind === "handoff" ? formatHandoff(body, handoff) : body;
+    let storedBody = kind === "handoff" ? formatHandoff(body, fields) : body;
+    if (kind === "handoff") {
+      // Offload limits apply before anything is written (#455): a file that
+      // still has to be uploaded stops the send here.
+      assertInline("handoff body", body);
+      if (files?.length) {
+        if (files.length > MAX_HANDOFF_ARTIFACTS)
+          throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
+        storedBody = formatHandoff(body, { ...fields, attachments: files.map(storeArtifact) });
+      }
+    }
     this.touch();
     const ts = now();
     if (kind === "system") {
@@ -1230,10 +1243,16 @@ export class Squad {
   }
 
   /** Adds an evidence item to a card; see `cards.cardEvidenceAdd`. */
-  cardEvidenceAdd(cardId: number, type: EvidenceType, provenance: string, body?: string | null): CardEvidence {
+  cardEvidenceAdd(
+    cardId: number,
+    type: EvidenceType,
+    provenance: string,
+    body?: string | null,
+    file?: Artifact,
+  ): CardEvidence {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body);
+      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body, file);
       recordNodeRevision(this.db, cardId, this.persona, this.sessionId, "edited");
       return result;
     });
@@ -1319,8 +1338,9 @@ export class Squad {
    *    import is not a merge; run `squad clear` first
    *
    * On success, rows from the source version's room tables are copied with their ids.
-   * Image references (blob_refs) travel with the room like any other table;
-   * a v11 or v12 export predates them and imports with no references.
+   * Blob references (blob_refs) travel with the room like any other table;
+   * a v11 or v12 export predates them and imports with no references, and a
+   * v13 export's references are all images.
    * Safehouse provenance in the export is restored and known Matrix
    * redactions are reapplied. SQLite's AUTOINCREMENT bookkeeping picks up from the
    * imported max id per table, so a post-import `squad send` etc. can never
@@ -1389,7 +1409,19 @@ export class Squad {
         // room.
         this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of sourceRoomTables) {
-          this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
+          // A table that has gained columns since is copied by name, leaving
+          // the new ones at their defaults (v13 blob_refs has no transport).
+          let columns = "*";
+          let into: string = t;
+          if (t === "blob_refs") {
+            columns = this.db
+              .prepare(`PRAGMA import_src.table_info(${t})`)
+              .all()
+              .map((column) => `"${column.name}"`)
+              .join(", ");
+            into = `${t} (${columns})`;
+          }
+          this.db.exec(`INSERT INTO main.${into} SELECT ${columns} FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }
         if (srcTables.has("safehouse_events")) {

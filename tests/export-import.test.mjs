@@ -311,7 +311,7 @@ test("import rejects a schema-9 export (pre-session_id messages) with the clear 
   const dest = freshRoom("claude");
   assert.throws(
     () => dest.squad.importRoom(exportPath),
-    /schema version mismatch \(export is v9, this squad build expects v11 or v12 or v13\)/,
+    /schema version mismatch \(export is v9, this squad build expects v11 or v12 or v13 or v14\)/,
   );
   for (const t of ROOM_TABLES) {
     assert.equal(dest.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n, 0, `${t} untouched after rejected import`);
@@ -438,7 +438,7 @@ test("image references are room state: clear empties them, they travel alone, an
   assert.deepEqual(dest.squad.importRoom(path), counts);
 });
 
-test("opening a v12 room adds blob_refs and stamps v13 without touching its rows; only v11 to v13 are readable", () => {
+test("opening a v12 room adds blob_refs and stamps v13 without touching its rows; only v11 to v14 are readable", () => {
   const { db } = freshRoom("claude");
   db.prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('claude', 'chat', 'older room', '2026-01-01T00:00:00.000Z')").run();
   db.exec("DROP TABLE blob_refs; PRAGMA user_version = 12");
