@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -80,6 +80,8 @@ export interface WakerDeps {
   now: () => number;
   /** True while `pid` is a running process (an in-flight wake). */
   alive?: (pid: number) => boolean;
+  /** Start identity of the process holding `pid`, or null when it cannot be read. */
+  identity?: (pid: number) => string | null;
   host?: string;
   /** Where the `SQUAD_<RUNTIME>_BIN` overrides are read from; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
@@ -137,6 +139,29 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * What tells one holder of a pid from the next: its OS start time (with the
+ * boot id on Linux, where the time counts from boot). Null when unreadable.
+ */
+export function processStart(pid: number): string | null {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // Field 22; the command name before the last ")" may hold spaces.
+      const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      return ticks ? `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${ticks}` : null;
+    }
+    const started = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return started || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Per-persona waker state: a re-entry arm cycle plus what was last woken for. */
 export interface WakerState extends ReentryState {
   /** A spawn failed; the next wake waits out `decide()`'s failure backoff. */
@@ -145,8 +170,10 @@ export interface WakerState extends ReentryState {
   wokenThrough?: number;
   /** Highest directed review request id already woken for. */
   wokenReview?: number;
-  /** Pid of the last launched wake process, for the in-flight check; cleared once a session is seen live. */
+  /** Pid of the last launched wake process, for the in-flight check. */
   wakePid?: number | null;
+  /** `processStart` of that launch; absent in older states and where unreadable. */
+  wakeStart?: string | null;
   /** The last skip reason posted to the room; an identical one is not re-posted. */
   lastSkip?: string | null;
   lastError?: string | null;
@@ -165,16 +192,6 @@ export function hasLiveSession(db: DatabaseSync, persona: string, nowMs: number)
     .prepare("SELECT last_seen, lease_expires_at FROM sessions WHERE persona = ? AND left_ts IS NULL")
     .all(persona) as unknown as Array<{ last_seen: string; lease_expires_at: string }>;
   return rows.some((r) => presenceState(r.last_seen, r.lease_expires_at, nowMs) !== "stale");
-}
-
-/**
- * A live session takes over from the pid as the in-flight guard: presence
- * excludes a second wake from here, so the pid is forgotten before the OS
- * reuses its number. Call under the persona lock.
- */
-function retireWakePid(dir: string, persona: string, nowIso: string): void {
-  const state = loadState<WakerState>(dir, persona, nowIso, "waker");
-  if (state.wakePid) saveState(dir, persona, { ...state, wakePid: null }, "waker");
 }
 
 /** The persona's read high-water mark across its durable cursor and any session cursors. */
@@ -261,21 +278,13 @@ function candidatePersonas(db: DatabaseSync): string[] {
 export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeResult> {
   const outcomes: WakeOutcome[] = [];
   const alive = deps.alive ?? pidAlive;
+  const identity = deps.identity ?? processStart;
   const host = deps.host ?? hostname();
   const roomLabel = deps.roomLabel ?? (basename(deps.squadDir) === ".squad" ? basename(dirname(deps.squadDir)) : basename(deps.squadDir));
 
   for (const persona of candidatePersonas(db)) {
     const startMs = deps.now();
-    if (hasLiveSession(db, persona, startMs)) {
-      const nowIso = new Date(startMs).toISOString();
-      // Unlocked peek first: no lock churn on every pass once no pid is left to retire.
-      if (loadState<WakerState>(deps.squadDir, persona, nowIso, "waker").wakePid) {
-        await withPersonaLock(deps.squadDir, persona, startMs, async () =>
-          retireWakePid(deps.squadDir, persona, nowIso),
-        );
-      }
-      continue;
-    }
+    if (hasLiveSession(db, persona, startMs)) continue;
     const peek = observeDirectedWork(db, persona, startMs);
     if (!peek.messageIds.length && !peek.reviewIds.length) continue;
 
@@ -292,10 +301,7 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       }
 
       // Re-observe under the lock: another waker may have just handled it.
-      if (hasLiveSession(db, persona, nowMs)) {
-        retireWakePid(deps.squadDir, persona, nowIso);
-        return null;
-      }
+      if (hasLiveSession(db, persona, nowMs)) return null;
       const work = observeDirectedWork(db, persona, nowMs);
       const messageIds = work.messageIds.filter((id) => id > (state.wokenThrough ?? 0));
       const reviewIds = work.reviewIds.filter((id) => id > (state.wokenReview ?? 0));
@@ -319,7 +325,12 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         "run `squad wait` to read them and act. " + WAIT_RESUME_INSTRUCTION;
       const argv = resolveWakeCommand(handle, prompt, deps.env);
       if (!argv) return skip("no usable wake handle");
-      if (state.wakePid && alive(state.wakePid)) return skip("a wake is already in flight");
+      if (state.wakePid && alive(state.wakePid)) {
+        // A different start time means the OS gave the number to another
+        // process. An unreadable one proves nothing, so the guard holds.
+        const current = state.wakeStart ? identity(state.wakePid) : null;
+        if (!current || current === state.wakeStart) return skip("a wake is already in flight");
+      }
       if (state.lastFiredAt && nowMs - Date.parse(state.lastFiredAt) < deps.cooldownMs) return skip("cooldown");
 
       const decision = decide({
@@ -348,6 +359,7 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
           wokenThrough: Math.max(state.wokenThrough ?? 0, ...messageIds),
           wokenReview: Math.max(state.wokenReview ?? 0, ...reviewIds),
           wakePid: proc.pid,
+          wakeStart: proc.pid ? identity(proc.pid) : null,
           lastSkip: null,
           lastError: null,
         }, "waker");
