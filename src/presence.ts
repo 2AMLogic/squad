@@ -2,9 +2,8 @@ import { envNumber } from "./db.js";
 
 /**
  * Presence domain: the lease windows and the single derived-presence rule
- * shared by peer state and advisory-claim staleness. Extracted from
- * `core.ts`, which re-exports every type and constant; `touch()`,
- * `collidingSessions()` and `members()` use it from here.
+ * shared by session leases and peer state in `sessions.ts` and advisory
+ * claims in `board.ts`. The public helpers and types are re-exported by `core.ts`.
  */
 
 /**

@@ -16,19 +16,13 @@ import { recordNodeRevision, bindNodes, type NodeMetadata } from "./nodes.js";
 import { executeIntegration, type BankOptions } from "./integration-executor.js";
 import { IntegrationLedger, type IntegrationSubmission, type IntegrationFilter } from "./integration-ledger.js";
 import { resolveIntegration, validateIntegration, type IntegrationInput, type IntegrationState } from "./integration.js";
-import {
-  automaticLabel,
-  automaticPersona,
-  isReservedPersona,
-  reserveAutomaticPersona,
-  reservedPersonaReason,
-  type AgentIdentity,
-} from "./identity.js";
+import type { AgentIdentity } from "./identity.js";
+import * as sessions from "./sessions.js";
+import type { IdentityCollision, LeaveResult, Member, PersonaRequestResult, Session } from "./sessions.js";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { hostname } from "node:os";
 import {
   canonicalRoomDir,
   immediate,
@@ -69,7 +63,6 @@ import type {
   CardUpdateFields,
   EvidenceType,
 } from "./cards.js";
-import { presenceState, staleMinutes, type PresenceState } from "./presence.js";
 import * as diverge from "./diverge.js";
 import type { DivergenceRound, DivergenceStatus, DivergenceSubmission } from "./diverge.js";
 import * as reviews from "./reviews.js";
@@ -95,6 +88,19 @@ export type {
   ReplyResult,
   RouteDirection,
 } from "./deliveries.js";
+
+export {
+  PERSONA_REFINEMENT_SEPARATOR,
+  SHORT_SESSION_ID_LENGTH,
+  isPersonaRefinement,
+  shortSessionId,
+  type IdentityCollision,
+  type LeaveResult,
+  type Member,
+  type MemberSession,
+  type PersonaRequestResult,
+  type Session,
+} from "./sessions.js";
 
 export type MessageKind = "chat" | "system" | "handoff";
 
@@ -138,113 +144,6 @@ export interface Message {
    * message, so their payloads are unchanged.
    */
   route?: MessageRoute;
-}
-
-/**
- * One connection's presence lease. A row per *session* (an MCP server process,
- * a CLI invocation), not per persona: the same persona can legitimately be in
- * the room twice. Renewed by `touch()` on every operation; ended explicitly by
- * `leave()`, which stamps `left_ts`.
- */
-export interface Session {
-  session_id: string;
-  persona: string;
-  joined_at: string;
-  last_seen: string;
-  lease_expires_at: string;
-  /** Set when the session left explicitly; null while the session is live. */
-  left_ts: string | null;
-}
-
-/**
- * A persona present in the room: the live sessions of one persona rolled up,
- * annotated with derived presence so a peer can tell a pause from a death
- * without asking.
- */
-export interface Member {
-  persona: string;
-  /** First time this persona was ever seen (survives leaving and rejoining). */
-  first_seen: string;
-  /** Freshest last_seen across this persona's live sessions. */
-  last_seen: string;
-  /** When the freshest lease runs out; past this the persona reads as stale. */
-  lease_expires_at: string;
-  state: PresenceState;
-  /** How many live sessions this persona holds (usually 1). */
-  sessions: number;
-  /**
-   * One entry per live session, freshest first — present only when
-   * `sessions > 1`, i.e. when unrelated agents share this persona and the
-   * rolled-up presence cannot say which of them is active (#120, #136).
-   * Omitted for a single-session persona, whose payload is unchanged.
-   */
-  sessions_detail?: MemberSession[];
-}
-
-/**
- * One live session of a shared persona, as listed in
- * `Member.sessions_detail`. `session_id` is the full presence-session id —
- * the same value `Message.session_id` records — so a message can be matched
- * to the seat that posted it; `shortSessionId()` gives its display form.
- */
-export interface MemberSession {
-  session_id: string;
-  joined_at: string;
-  last_seen: string;
-  lease_expires_at: string;
-  state: PresenceState;
-}
-
-/** Characters of a session id shown wherever a session is displayed. */
-export const SHORT_SESSION_ID_LENGTH = 8;
-
-/**
- * The display form of a presence-session id (its first
- * SHORT_SESSION_ID_LENGTH characters), used by `squad who` to tell apart
- * the sessions of a shared persona. Full ids are stored and returned in
- * payloads; this is only how they are rendered for a human.
- */
-export function shortSessionId(sessionId: string): string {
-  return sessionId.slice(0, SHORT_SESSION_ID_LENGTH);
-}
-
-/** What `leave()` did: the sessions it ended, or an empty result for a no-op. */
-export interface LeaveResult {
-  persona: string;
-  /** Session ids ended by this call (empty when the caller held none). */
-  sessions_ended: string[];
-  /** When they ended, or null for a no-op. */
-  left_ts: string | null;
-  /** Live sessions this persona still holds after the call. */
-  sessions_remaining: number;
-}
-
-/**
- * The outcome of a requested rename (see `Squad.requestPersona`): whether it
- * took effect, the identity in force afterwards, and — when it did not — why.
- */
-export interface PersonaRequestResult {
-  /** The connection's identity after the request (unchanged when refused). */
-  persona: string;
-  /** True when the rename took effect. */
-  applied: boolean;
-  /** Present only when the rename was refused: the reason, for the caller. */
-  note?: string;
-}
-
-/**
- * Another connection is already in the room under the identity you just
- * joined as. Co-named sessions are filtered out of each other's messages by
- * self-suppression (`check()` excludes your own sender), so this is reported
- * rather than left to be discovered as unexplained silence (#50).
- */
-export interface IdentityCollision {
-  /** The contested identity. */
-  persona: string;
-  /** Other sessions currently holding it with an unexpired lease. */
-  session_ids: string[];
-  /** Human-readable warning, including the way out. */
-  note: string;
 }
 
 /** What `join()` returns: the caller's lease plus a full room snapshot. */
@@ -375,109 +274,22 @@ export {
 
 const now = () => new Date().toISOString();
 
-/**
- * Session rows older than this are swept on join: a session nobody has touched
- * for a day is long past stale, and without a sweep every process that ever
- * connected would accumulate a row forever.
- */
-const SESSION_RETENTION_HOURS = 24;
-
-/**
- * The one separator a refined persona may use. A pinned identity
- * (`SQUAD_PERSONA`) is a *namespace*, not an exact name: `codex` may join as
- * `codex-2`, never as `fable`.
- *
- * `-` only, deliberately. Issue #50 also floated `codex/sol3`, but `/` is
- * outside the charset the MCP `persona` argument validates against
- * (`^[a-z0-9][a-z0-9_-]{0,127}$`), so such a request is rejected by input
- * validation before any refinement logic sees it — and a persona string is
- * interpolated into chat announcements, claim listings, and CLI output, where
- * a path-like separator reads as a path. `_` is left out for the same reason
- * one separator is better than two: `<pinned>-<n>` is the single convention
- * documented in the fanout skill, so there is nothing to guess.
- */
-export const PERSONA_REFINEMENT_SEPARATOR = "-";
-
-/**
- * Does `requested` refine `pinned`? True for the pinned name itself and for
- * `<pinned>-<suffix>`; false for everything else. This is what keeps the pin's
- * anti-impersonation property while letting N sessions of one agent hold
- * distinct identities: `codex` -> `codex-2` is a refinement, `codex` -> `fable`
- * is not, and neither is `codex` -> `codex2` (a different name that merely
- * looks similar). Compared case-insensitively, matching the case-insensitive
- * regex the `persona` argument is validated with.
- */
-export function isPersonaRefinement(pinned: string, requested: string): boolean {
-  const base = pinned.toLowerCase();
-  const want = requested.toLowerCase();
-  if (want === base) return true;
-  const prefix = base + PERSONA_REFINEMENT_SEPARATOR;
-  return want.startsWith(prefix) && want.length > prefix.length;
-}
-
 export class Squad {
-  /** This connection's session, created lazily on first touch. */
-  private _sessionId: string | null = null;
-
-  /**
-   * The session id the caller supplied (`SQUAD_SESSION_ID`, or the `session_id`
-   * a hook receives on stdin) — the stable name of one *logical* session across
-   * the many short-lived processes an agent runs (#124). Null when the caller
-   * gave nothing, in which case every connection mints its own on first touch,
-   * exactly as before.
-   *
-   * Only meaningful for an explicit persona: an automatic identity's
-   * `sessionId` is its *resume token* (it keys `agent_identities`, see
-   * `identityId`), a different thing from a presence session row.
-   */
-  private readonly pinnedSessionId: string | null;
+  private sessionState: sessions.SessionState;
 
   constructor(
     private db: DatabaseSync,
     persona?: string,
     identity: AgentIdentity = {},
   ) {
-    this.automaticIdentity = persona === undefined
-      ? { ...identity, sessionId: identity.sessionId ?? randomUUID() }
-      : null;
-    const supplied = identity.sessionId?.trim();
-    this.pinnedSessionId = persona !== undefined && supplied ? supplied : null;
-    // Seed the session *before* the first touch(), so a pinned caller reuses
-    // its one row instead of inserting a phantom live row per process — which
-    // over-reported `squad who` session counts and made join() warn a pinned
-    // persona about an `identity_collision` with its own earlier CLI calls.
-    this._sessionId = this.pinnedSessionId;
-    if (persona !== undefined) {
-      // An explicit identity (a `SQUAD_PERSONA` pin, a CLI default, an
-      // already-resolved rename) must not be a reserved room-wide target.
-      // This is the loud entry point: a misconfigured pin fails at open time
-      // rather than silently shadowing `@repo` for every other agent.
-      if (isReservedPersona(persona)) throw new Error(reservedPersonaReason(persona));
-      this._persona = persona;
-    } else {
-      const reserved = reserveAutomaticPersona(db, this.automaticIdentity!);
-      this._persona = reserved.persona;
-      // Only a name this connection just minted, with no trusted SQUAD_MODEL,
-      // may still take a self-reported label — and only until first published.
-      this.labelOpen = reserved.minted && !this.automaticIdentity!.model?.trim();
-    }
+    this.sessionState = sessions.createSessionState(db, persona, identity);
   }
-
-  private _persona: string;
-  private automaticIdentity: AgentIdentity | null;
 
   /** Continue the same MCP session in a replacement room. Calls in flight
    * keep the original Squad and its database until they finish. */
   withDb(db: DatabaseSync): Squad {
     const next = Object.assign(Object.create(Squad.prototype) as Squad, this);
-    if (this.automaticIdentity) {
-      const reserved = reserveAutomaticPersona(db, this.automaticIdentity, {
-        prefer: this._persona,
-      });
-      next._persona = reserved.persona;
-      next.labelOpen =
-        this.labelOpen && reserved.minted && !this.automaticIdentity.model?.trim();
-    }
+    next.sessionState = sessions.copySessionState(db, this.sessionState);
     next.db = db;
     next._roomDir = undefined;
     return next;
@@ -520,21 +332,19 @@ export class Squad {
       // A relay hook can never fail the room operation that triggered it.
     }
   }
-  /** Whether a self-reported model may still relabel this automatic identity. */
-  private labelOpen = false;
 
   /** Automatic resume token; explicit personas must resume through SQUAD_PERSONA. */
   get identityId(): string | null {
-    return this.automaticIdentity?.sessionId ?? null;
+    return this.sessionState.automaticIdentity?.sessionId ?? null;
   }
 
   get persona(): string {
-    return this._persona;
+    return this.sessionState.persona;
   }
 
   /** This connection's session id, or null before its first operation. */
   get sessionId(): string | null {
-    return this._sessionId;
+    return this.sessionState.sessionId;
   }
 
   /** SAVEPOINTs preserve a read snapshot without writes and nest inside callers. */
@@ -625,8 +435,8 @@ export class Squad {
       persona: () => this.persona,
       sessionId: () => this.sessionId,
       identityId: this.identityId,
-      provider: this.automaticIdentity?.provider ?? null,
-      model: this.automaticIdentity?.model ?? null,
+      provider: this.sessionState.automaticIdentity?.provider ?? null,
+      model: this.sessionState.automaticIdentity?.model ?? null,
       nodeTransaction: (fn) => this.nodeTransaction(fn),
       touch: () => this.touch(),
       send: (body, kind) => this.send(body, kind),
@@ -662,8 +472,8 @@ export class Squad {
       outlineStatusFrom: (snapshot, configuration) =>
         this.outlineStatusFrom(snapshot, configuration),
       ensureSession: () => {
-        if (!this._sessionId) this.touch();
-        return this._sessionId!;
+        if (!this.sessionId) this.touch();
+        return this.sessionId!;
       },
       messageInserted: () => this.messageInserted(),
     };
@@ -817,260 +627,57 @@ export class Squad {
     }
   }
 
-  /**
-   * Apply a self-reported model (the `squad_join` `model` argument) as the
-   * label of this connection's automatic name. Trusted `SQUAD_MODEL` always
-   * wins; a resumed or already-published name never changes; the server
-   * always draws a fresh suffix, so the model cannot pick or collide a name.
-   */
-  requestModelLabel(model: string): PersonaRequestResult {
-    const identity = this.automaticIdentity;
-    if (!identity) return { persona: this._persona, applied: false };
-    const wanted = automaticLabel({ ...identity, model: undefined, label: model });
-    const tail = this._persona.startsWith(`${wanted}-`) ? this._persona.slice(wanted.length + 1) : "";
-    if (/^[a-f0-9]+$/.test(tail)) return { persona: this._persona, applied: false };
-    if (!this.labelOpen) {
-      const reason = identity.model?.trim()
-        ? "SQUAD_MODEL launcher metadata takes precedence"
-        : "an established automatic name is never renamed";
-      return {
-        persona: this._persona,
-        applied: false,
-        note: `model '${model}' not applied to '${this._persona}': ${reason}.`,
-      };
-    }
-    const next = { ...identity, label: model };
-    this._persona = reserveAutomaticPersona(this.db, next, { relabelFrom: this._persona }).persona;
-    this.automaticIdentity = next;
-    this.labelOpen = false;
-    return { persona: this._persona, applied: true };
-  }
-
-  /** Rename this connection's identity (used by persona autofill on join). */
-  setPersona(persona: string): void {
-    this.automaticIdentity = null;
-    this.labelOpen = false;
-    this._persona = persona;
-  }
-
-  /**
-   * Apply a requested identity, honouring a pinned one as a namespace rather
-   * than an exact name (#50). With nothing pinned any valid name is accepted,
-   * as before. With `pinned` set, only a *refinement* of it is accepted — the
-   * pin itself, or `<pinned>-<suffix>` — so N sessions of one pinned agent can
-   * differentiate (`codex-1`, `codex-2`, …) and stop being filtered out of
-   * each other's messages as self-authored, while an unrelated name is still
-   * refused exactly as it was.
-   *
-   * Renaming only ever affects this connection's in-memory identity; the next
-   * `touch()` writes the session row under the new name.
-   */
-  requestPersona(requested: string, pinned?: string | null): PersonaRequestResult {
-    if (requested === this._persona) return { persona: this._persona, applied: false };
-    if (isReservedPersona(requested)) {
-      return {
-        persona: this._persona,
-        applied: false,
-        note: `${reservedPersonaReason(requested)} Rename ignored.`,
-      };
-    }
-    if (pinned && !isPersonaRefinement(pinned, requested)) {
-      return {
-        persona: this._persona,
-        applied: false,
-        note:
-          `persona is pinned to '${pinned}' by config and '${requested}' is not a refinement ` +
-          `of your pinned identity; rename ignored. To run several sessions as this agent, ` +
-          `join as '${pinned}${PERSONA_REFINEMENT_SEPARATOR}<suffix>' ` +
-          `(e.g. '${pinned}${PERSONA_REFINEMENT_SEPARATOR}2').`,
-      };
-    }
-    this.setPersona(requested);
-    return { persona: this._persona, applied: true };
-  }
-
-  /**
-   * Update presence and renew this connection's lease. Called by every
-   * operation, so "the lease renews on any tool call" needs no separate
-   * heartbeat. Creates the session on first call; a session ended by leave()
-   * is never resurrected — the next operation opens a fresh one, unless the
-   * caller named the session itself (see `pinnedSessionId`), in which case the
-   * name *is* the session and re-entering under it reopens that one row.
-   */
-  touch(): void {
-    // A room clear removes reservations. Restore this still-connected agent
-    // before publishing again; any collision is resolved under the same lock.
-    if (this.automaticIdentity && !this.db.prepare(
-      "SELECT 1 FROM agent_identities WHERE identity_id = ?",
-    ).get(this.identityId!.toLowerCase())) {
-      this._persona = automaticPersona(this.db, this.automaticIdentity, { prefer: this._persona });
-    }
-    this.labelOpen = false;
-    const ts = now();
-    this.db
-      .prepare(
-        `INSERT INTO members (persona, first_seen, last_seen) VALUES (?, ?, ?)
-         ON CONFLICT(persona) DO UPDATE SET last_seen = excluded.last_seen`,
-      )
-      .run(this.persona, ts, ts);
-    if (!this._sessionId) this._sessionId = this.pinnedSessionId ?? randomUUID();
-    // A minted id that already ended in this room (a connection returning to a
-    // room it left during a moved-room handoff) is never resurrected: draw a
-    // fresh session instead of renewing the lease on a departed row.
-    else if (
-      this._sessionId !== this.pinnedSessionId &&
-      this.db
-        .prepare("SELECT 1 FROM sessions WHERE session_id = ? AND left_ts IS NOT NULL")
-        .get(this._sessionId)
-    )
-      this._sessionId = randomUUID();
-    const expires = new Date(Date.parse(ts) + staleMinutes() * 60_000).toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO sessions (session_id, persona, joined_at, last_seen, lease_expires_at, left_ts)
-         VALUES (?, ?, ?, ?, ?, NULL)
-         ON CONFLICT(session_id) DO UPDATE SET
-           persona = excluded.persona,
-           last_seen = excluded.last_seen,
-           lease_expires_at = excluded.lease_expires_at`,
-      )
-      .run(this._sessionId, this.persona, ts, ts, expires);
-    // A caller-supplied session id outlives the process that first used it, so
-    // a later operation under that id is the same logical session re-entering
-    // after a `leave()` — reopen its row rather than leaving presence dead
-    // until the retention sweep. The upsert above deliberately leaves `left_ts`
-    // alone, so a *minted* id is still never resurrected: leave() nulls
-    // `_sessionId` and the next touch() draws a new one.
-    if (this.pinnedSessionId && this._sessionId === this.pinnedSessionId)
-      this.db
-        .prepare("UPDATE sessions SET left_ts = NULL WHERE session_id = ? AND left_ts IS NOT NULL")
-        .run(this._sessionId);
-  }
-
-  /** Record this process as an MCP server holding the room open (#151). */
-  registerHolder(pid: number = process.pid): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO mcp_holders (host, pid, started_at) VALUES (?, ?, ?)")
-      .run(hostname(), pid, now());
-  }
-
-  /** Remove this process's holder row. */
-  unregisterHolder(pid: number = process.pid): void {
-    this.db.prepare("DELETE FROM mcp_holders WHERE host = ? AND pid = ?").run(hostname(), pid);
-  }
-
-  /**
-   * Live local holders of the room: rows for this host whose pid still exists.
-   * Dead pids are pruned. Rows from other hosts are skipped (unverifiable).
-   */
-  listHolders(): Array<{ host: string; pid: number; started_at: string | null }> {
-    const host = hostname();
-    const rows = this.db
-      .prepare("SELECT host, pid, started_at FROM mcp_holders WHERE host = ? ORDER BY started_at, pid")
-      .all(host) as unknown as Array<{ host: string; pid: number; started_at: string | null }>;
-    const live: typeof rows = [];
-    for (const r of rows) {
-      let alive = true;
-      try {
-        process.kill(r.pid, 0);
-      } catch (e) {
-        alive = (e as NodeJS.ErrnoException).code === "EPERM";
-      }
-      if (alive) live.push(r);
-      else this.db.prepare("DELETE FROM mcp_holders WHERE host = ? AND pid = ?").run(r.host, r.pid);
-    }
-    return live;
-  }
-
-  /** This connection's session row, or null before its first operation. */
-  session(): Session | null {
-    if (!this._sessionId) return null;
-    const row = this.db
-      .prepare("SELECT * FROM sessions WHERE session_id = ?")
-      .get(this._sessionId) as unknown as Session | undefined;
-    return row ?? null;
-  }
-
-  /** Live (not explicitly left) session ids held by this persona. */
-  private liveSessionIds(): string[] {
-    const rows = this.db
-      .prepare("SELECT session_id FROM sessions WHERE persona = ? AND left_ts IS NULL")
-      .all(this.persona) as unknown as Array<{ session_id: string }>;
-    return rows.map((r) => r.session_id);
-  }
-
-  /**
-   * Sessions *other than this connection's* that currently hold this identity
-   * with an unexpired lease — the co-naming that makes two agents invisible to
-   * each other (#50).
-   *
-   * Two things this deliberately does not count: this connection's own session
-   * (so an idempotent re-join never collides with itself — `join()` calls
-   * `touch()`, which creates exactly that row), and sessions whose lease has
-   * expired (a dead process that never called `leave()` is not a live twin).
-   */
-  collidingSessions(): string[] {
-    const rows = this.db
-      .prepare(
-        `SELECT session_id, last_seen, lease_expires_at FROM sessions
-          WHERE persona = ? AND left_ts IS NULL AND session_id IS NOT ?`,
-      )
-      .all(this.persona, this._sessionId) as unknown as Array<{
-      session_id: string;
-      last_seen: string;
-      lease_expires_at: string | null;
-    }>;
-    return rows
-      .filter((r) => presenceState(r.last_seen, r.lease_expires_at) !== "stale")
-      .map((r) => r.session_id);
-  }
-
-  /**
-   * End this connection's session: the explicit "I'm done, stop waiting on me"
-   * signal, announced in chat so peers see it in their normal check loop. A
-   * connection that never opened a session (e.g. a fresh CLI process) leaves
-   * every live session this persona holds instead — the way a human closes out
-   * a persona left behind by a dead process. MCP cleanup uses ownSessionOnly
-   * so it can only end this connection's live session. Claims are deliberately
-   * left alone: they go stale on their own and releasing another's work is
-   * an explicit act.
-   */
-  leave({ ownSessionOnly = false }: { ownSessionOnly?: boolean } = {}): LeaveResult {
-    const live = this.liveSessionIds();
-    const own = this._sessionId && live.includes(this._sessionId) ? this._sessionId : null;
-    if (live.length === 0 || (ownSessionOnly && own === null)) {
-      return { persona: this.persona, sessions_ended: [], left_ts: null, sessions_remaining: live.length };
-    }
-    const mine = own === null ? live : [own];
-    const leavingRoom = live.every((id) => mine.includes(id));
-
-    // Announce *before* ending the session: send() touches, which would
-    // otherwise re-open a lease for a persona that just left.
-    if (leavingRoom) {
-      const held = this.db
-        .prepare("SELECT path FROM claims WHERE persona = ? ORDER BY id ASC")
-        .all(this.persona) as unknown as Array<{ path: string }>;
-      const note = held.length
-        ? ` — still holding ${held.map((c) => c.path).join(", ")}; claims are advisory, take them over if you need them`
-        : "";
-      this.send(`${this.persona} left the room${note}`, "system");
-    }
-
-    // Re-resolve when leaving wholesale: the announcement's touch() may have
-    // opened a session that must go too.
-    const targets = leavingRoom && !ownSessionOnly ? this.liveSessionIds() : mine;
-    const ts = now();
-    const end = this.db.prepare(
-      "UPDATE sessions SET left_ts = ?, lease_expires_at = ? WHERE session_id = ?",
-    );
-    for (const id of targets) end.run(ts, ts, id);
-    this._sessionId = null;
+  private sessionContext(): sessions.SessionContext {
     return {
-      persona: this.persona,
-      sessions_ended: targets,
-      left_ts: ts,
-      sessions_remaining: this.liveSessionIds().length,
+      db: this.db,
+      state: this.sessionState,
+      send: (body, kind) => this.send(body, kind),
     };
+  }
+
+  /** Apply a self-reported model label to a newly minted automatic identity. */
+  requestModelLabel(model: string): PersonaRequestResult {
+    return sessions.requestModelLabel(this.sessionContext(), model);
+  }
+
+  setPersona(persona: string): void {
+    sessions.setPersona(this.sessionContext(), persona);
+  }
+
+  /** Rename this connection, allowing refinements within a pinned namespace. */
+  requestPersona(requested: string, pinned?: string | null): PersonaRequestResult {
+    return sessions.requestPersona(this.sessionContext(), requested, pinned);
+  }
+
+  /** Publish this connection's presence and renew its lease. */
+  touch(): void {
+    sessions.touch(this.sessionContext());
+  }
+
+  registerHolder(pid: number = process.pid): void {
+    sessions.registerHolder(this.sessionContext(), pid);
+  }
+
+  unregisterHolder(pid: number = process.pid): void {
+    sessions.unregisterHolder(this.sessionContext(), pid);
+  }
+
+  listHolders(): Array<{ host: string; pid: number; started_at: string | null }> {
+    return sessions.listHolders(this.sessionContext());
+  }
+
+  session(): Session | null {
+    return sessions.session(this.sessionContext());
+  }
+
+  /** Other sessions holding this persona with an unexpired lease. */
+  collidingSessions(): string[] {
+    return sessions.collidingSessions(this.sessionContext());
+  }
+
+  /** End this session, or all sessions of the persona when a fresh CLI leaves. */
+  leave(options: { ownSessionOnly?: boolean } = {}): LeaveResult {
+    return sessions.leave(this.sessionContext(), options);
   }
 
   /**
@@ -1117,7 +724,7 @@ export class Squad {
       .prepare(
         "INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, ?, ?, ?, 1, ?)",
       )
-      .run(this.persona, kind, storedBody, ts, this._sessionId);
+      .run(this.persona, kind, storedBody, ts, this.sessionId);
     this.messageInserted();
     return {
       id: Number(lastInsertRowid),
@@ -1126,7 +733,7 @@ export class Squad {
       body: storedBody,
       ts,
       occurrences: 1,
-      session_id: this._sessionId,
+      session_id: this.sessionId,
     };
   }
 
@@ -1230,8 +837,8 @@ export class Squad {
    * seeds from the persona's real last read rather than 0.
    */
   private cursor(): number {
-    // touch() always assigns _sessionId before cursor()/setCursor() run.
-    const sessionId = this._sessionId;
+    // touch() always assigns the session id before cursor()/setCursor() run.
+    const sessionId = this.sessionId;
     if (!sessionId) return 0;
     const row = this.db
       .prepare("SELECT last_seen_id FROM session_cursors WHERE session_id = ?")
@@ -1261,7 +868,7 @@ export class Squad {
    * backwards and re-mark read messages as unread for a future session.
    */
   private setCursor(id: number): void {
-    const sessionId = this._sessionId;
+    const sessionId = this.sessionId;
     if (!sessionId) return;
     this.db
       .prepare(
@@ -1316,7 +923,7 @@ export class Squad {
    * is no session, and so no cursor, to read against: it returns [] then.
    */
   peekUnread(): Message[] {
-    if (!this._sessionId) return [];
+    if (!this.sessionId) return [];
     return this.withRoutes(this.unreadSince(this.cursor()));
   }
 
@@ -1386,108 +993,17 @@ export class Squad {
     return board.release(this.boardContext(), path);
   }
 
-  /**
-   * Everyone in the room — one entry per persona holding a live session,
-   * freshest first, each with derived presence. A persona that left explicitly
-   * is gone from this list (its departure is in the chat log); one that simply
-   * stopped answering is still listed, as `stale`.
-   */
+  /** Roll up non-departed sessions by persona, including expired leases. */
   members(): Member[] {
-    const rows = this.db
-      .prepare(
-        `SELECT s.persona AS persona,
-                MIN(s.joined_at) AS session_first_seen,
-                MAX(s.last_seen) AS last_seen,
-                MAX(s.lease_expires_at) AS lease_expires_at,
-                COUNT(*) AS sessions,
-                m.first_seen AS member_first_seen
-           FROM sessions s LEFT JOIN members m ON m.persona = s.persona
-          WHERE s.left_ts IS NULL
-          GROUP BY s.persona
-          ORDER BY MAX(s.last_seen) DESC`,
-      )
-      .all() as unknown as Array<{
-      persona: string;
-      session_first_seen: string;
-      last_seen: string;
-      lease_expires_at: string;
-      sessions: number;
-      member_first_seen: string | null;
-    }>;
-    const nowMs = Date.now();
-    // Per-session breakdown for shared personas only (#136). Same liveness
-    // filter as the rollup above (left_ts IS NULL), so a left session is
-    // gone from both and a lease-expired one is in both, as `stale`.
-    const shared = rows.filter((r) => r.sessions > 1).map((r) => r.persona);
-    const detail = new Map<string, MemberSession[]>();
-    if (shared.length > 0) {
-      const sessionRows = this.db
-        .prepare(
-          `SELECT session_id, persona, joined_at, last_seen, lease_expires_at
-             FROM sessions
-            WHERE left_ts IS NULL
-              AND persona IN (${shared.map(() => "?").join(", ")})
-            ORDER BY last_seen DESC, session_id ASC`,
-        )
-        .all(...shared) as unknown as Array<{
-        session_id: string;
-        persona: string;
-        joined_at: string;
-        last_seen: string;
-        lease_expires_at: string;
-      }>;
-      for (const s of sessionRows) {
-        const list = detail.get(s.persona) ?? [];
-        list.push({
-          session_id: s.session_id,
-          joined_at: s.joined_at,
-          last_seen: s.last_seen,
-          lease_expires_at: s.lease_expires_at,
-          state: presenceState(s.last_seen, s.lease_expires_at, nowMs),
-        });
-        detail.set(s.persona, list);
-      }
-    }
-    return rows.map((r) => {
-      const member: Member = {
-        persona: r.persona,
-        first_seen: r.member_first_seen ?? r.session_first_seen,
-        last_seen: r.last_seen,
-        lease_expires_at: r.lease_expires_at,
-        state: presenceState(r.last_seen, r.lease_expires_at, nowMs),
-        sessions: r.sessions,
-      };
-      const sessions = detail.get(r.persona);
-      if (sessions) member.sessions_detail = sessions;
-      return member;
-    });
+    return sessions.members(this.sessionContext());
   }
 
-  /** members() minus yourself: the peers whose presence you actually need. */
   peers(): Member[] {
-    return this.members().filter((m) => m.persona !== this.persona);
+    return sessions.peers(this.sessionContext());
   }
 
-  /**
-   * Sweep session rows nobody has touched in SESSION_RETENTION_HOURS, plus
-   * any session_cursors rows left behind for a session that's gone — mirrors
-   * the sessions table's own retention rationale so cursor rows don't
-   * accumulate forever either. Safe to prune in lockstep because it is not
-   * where cursor durability lives: setCursor() mirrors every advance into the
-   * never-pruned persona-keyed `cursors` table, so a persona whose sessions
-   * have all aged out still seeds its next session from where it actually
-   * left off (see cursor()).
-   */
   private pruneSessions(): void {
-    const cutoff = new Date(Date.now() - SESSION_RETENTION_HOURS * 3_600_000).toISOString();
-    this.db
-      .prepare("DELETE FROM sessions WHERE last_seen < ? AND session_id IS NOT ?")
-      .run(cutoff, this._sessionId);
-    this.db
-      .prepare(
-        "DELETE FROM session_cursors WHERE session_id NOT IN (SELECT session_id FROM sessions)",
-      )
-      .run();
+    sessions.pruneSessions(this.sessionContext());
   }
 
   /**
@@ -1572,7 +1088,7 @@ export class Squad {
                 `${colliding.length} other live session${colliding.length === 1 ? "" : "s"}. ` +
                 `Same-named sessions are filtered out of each other's messages as ` +
                 `self-authored, so you would be mutually invisible — re-join with a refined ` +
-                `persona like '${this.persona}${PERSONA_REFINEMENT_SEPARATOR}2' to be heard.`,
+                `persona like '${this.persona}${sessions.PERSONA_REFINEMENT_SEPARATOR}2' to be heard.`,
             },
           }
         : {}),
@@ -1650,7 +1166,7 @@ export class Squad {
   private insertMessage(body: string, ts: string): number {
     const { lastInsertRowid } = this.db
       .prepare("INSERT INTO messages (sender, kind, body, ts, occurrences, session_id) VALUES (?, 'chat', ?, ?, 1, ?)")
-      .run(this.persona, body, ts, this._sessionId);
+      .run(this.persona, body, ts, this.sessionId);
     return Number(lastInsertRowid);
   }
 
