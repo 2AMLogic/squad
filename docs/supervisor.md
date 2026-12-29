@@ -135,11 +135,9 @@ with credentials has since completed; see "Recorded live run" under Claude Code.
 - Resume: `agy --conversation <id> -p "<prompt>" --output-format json
   [extra...]`, with the id read from an earlier run. With no id recorded it
   launches fresh rather than guessing a conversation.
-- **Known gap in `squad agent antigravity` resume:** it resumes only if
-  `agy --help` lists `--conversation` on **stdout** (`probeHelpFlag`). `agy`
-  1.5.18 writes its help to stderr, so the probe reports no resume support and
-  each supervised re-entry is a fresh launch. The waker does not probe.
-  Tracked on #504.
+- Resume probe: `squad agent antigravity` resumes only if `agy --help` exits 0
+  and lists `--conversation` on stdout or stderr (`agy` 1.5.18 uses stderr).
+  The waker does not probe.
 - Turn end signal: process exit, then the JSON envelope on stdout (the whole
   output, else its last non-empty line). `status: "SUCCESS"` is a completed
   turn. `status: "ERROR"`, `is_error: true` or a non-empty `error` is a failed
