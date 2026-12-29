@@ -97,6 +97,148 @@ test("an in-flight wake blocks a second one", () =>
     assert.equal(r.outcomes[0].reason, "a wake is already in flight");
   }));
 
+const HOUR = 3_600_000;
+const wakerState = (dir) => loadState(dir, "bob", new Date(T0).toISOString(), "waker");
+
+for (const [label, open] of [
+  ["pending", () => {}],
+  ["claimed", (bob, id) => bob.reviewClaim(id)],
+]) {
+  test(`handled work stays handled across quiet-gap TTL resets (${label} review)`, () =>
+    setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+      alice.send("@bob one");
+      const { id } = alice.reviewOpen("bob", "look at x", { ttlSeconds: 7 * 24 * 3600 });
+      const reviewer = new Squad(db, "bob", { sessionId: "bob-r" });
+      open(reviewer, id);
+      reviewer.leave();
+      assert.equal(db.prepare("SELECT status FROM review_requests WHERE id = ?").get(id).status, label);
+      await wakeOnce(db, deps);
+      assert.equal(spawns.length, 1);
+      const first = wakerState(dir);
+
+      // At the TTL boundary and well beyond, nothing new means no wake.
+      for (const t of [T0 + 4 * HOUR, T0 + 4 * HOUR + 1, T0 + 40 * HOUR]) {
+        clock.t = t;
+        await wakeOnce(db, deps);
+        assert.equal(spawns.length, 1);
+      }
+
+      // A newer message alone wakes once, on a fresh cycle.
+      const oneShot = { ...deps, maxAttempts: 1 };
+      alice.send("@bob two");
+      await wakeOnce(db, oneShot);
+      await wakeOnce(db, oneShot);
+      assert.equal(spawns.length, 2);
+      let state = wakerState(dir);
+      assert.equal(state.totalFired, 1);
+      assert.equal(state.firstArmedAt, new Date(clock.t).toISOString());
+      assert.ok(state.wokenThrough > first.wokenThrough);
+      assert.equal(state.wokenReview, id);
+
+      // So does a newer review alone, after another quiet gap.
+      clock.t += 5 * HOUR;
+      const next = alice.reviewOpen("bob", "look at y");
+      const through = state.wokenThrough;
+      await wakeOnce(db, oneShot);
+      await wakeOnce(db, oneShot);
+      assert.equal(spawns.length, 3);
+      state = wakerState(dir);
+      assert.equal(state.totalFired, 1);
+      assert.equal(state.firstArmedAt, new Date(clock.t).toISOString());
+      assert.equal(state.wokenThrough, through);
+      assert.equal(state.wokenReview, next.id);
+    }));
+}
+
+/** Run `fn` with the default PID probe seeing `code` (or success) from signal zero. */
+async function withSignalZero(code, fn) {
+  const real = process.kill;
+  process.kill = (pid, signal) => {
+    if (signal !== 0) return real.call(process, pid, signal);
+    if (code) throw Object.assign(new Error(code), { code });
+    return true;
+  };
+  try {
+    await fn();
+  } finally {
+    process.kill = real;
+  }
+}
+
+for (const [code, spawned] of [["EPERM", 2], ["ESRCH", 2], [null, 1]]) {
+  test(`default PID probe: signal zero ${code ?? "succeeding"} leaves ${spawned} spawn(s)`, () =>
+    setup(async ({ db, deps, clock, alice, spawns }) => {
+      delete deps.alive;
+      deps.spawn = async (argv) => { spawns.push(argv); return { pid: 4242 }; };
+      alice.send("@bob one");
+      await wakeOnce(db, deps);
+      clock.t += 11 * 60_000; // past cooldown, inside the TTL
+      alice.send("@bob two");
+      await withSignalZero(code, () => wakeOnce(db, deps));
+      assert.equal(spawns.length, spawned);
+    }));
+}
+
+test("a wake seen live is complete: its reused PID does not block new work", () =>
+  setup(async ({ db, dir, deps, clock, alice, bob, spawns }) => {
+    deps.spawn = async (argv) => { spawns.push(argv); return { pid: 4242 }; };
+    deps.alive = () => true; // the number belongs to some running process throughout
+    alice.send("@bob one");
+    await wakeOnce(db, deps);
+    clock.t += 60_000;
+    bob.check(); // the woken session joins and reads
+    db.prepare("UPDATE sessions SET last_seen = ?, lease_expires_at = ? WHERE session_id = 'bob-s'")
+      .run(new Date(clock.t).toISOString(), new Date(clock.t + 30 * 60_000).toISOString());
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 1); // live-session exclusion
+    assert.equal(wakerState(dir).wakePid, null);
+    clock.t += 31 * 60_000; // the session goes stale
+    alice.send("@bob two");
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 2);
+  }));
+
+test("a session that turns live while the waker holds the lock also completes the wake", () =>
+  setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+    deps.spawn = async (argv) => { spawns.push(argv); return { pid: 4242 }; };
+    alice.send("@bob one");
+    await wakeOnce(db, deps);
+    clock.t += 11 * 60_000;
+    alice.send("@bob two");
+    let flipped = false;
+    const now = () => {
+      // bob.lock exists only inside the waker's critical section for bob.
+      if (!flipped && existsSync(join(dir, "waker", "bob.lock"))) {
+        flipped = true;
+        db.prepare("UPDATE sessions SET left_ts = NULL, last_seen = ?, lease_expires_at = ? WHERE session_id = 'bob-s'")
+          .run(new Date(clock.t).toISOString(), new Date(clock.t + 30 * 60_000).toISOString());
+      }
+      return clock.t;
+    };
+    await wakeOnce(db, { ...deps, now });
+    assert.ok(flipped, "the session went live under the lock, not before it");
+    assert.equal(spawns.length, 1);
+    assert.equal(wakerState(dir).wakePid, null);
+  }));
+
+test("a pid is retired only under the persona lock, never past a held one", () =>
+  setup(async ({ db, dir, deps, clock, alice, bob, spawns }) => {
+    deps.spawn = async (argv) => { spawns.push(argv); return { pid: 4242 }; };
+    alice.send("@bob one");
+    await wakeOnce(db, deps);
+    bob.check(); // live from here on
+    db.prepare("UPDATE sessions SET last_seen = ?, lease_expires_at = ? WHERE session_id = 'bob-s'")
+      .run(new Date(clock.t).toISOString(), new Date(clock.t + 30 * 60_000).toISOString());
+    const lock = join(dir, "waker", "bob.lock");
+    writeFileSync(lock, String(Date.now())); // another waker holds it
+    await wakeOnce(db, deps);
+    assert.equal(wakerState(dir).wakePid, 4242);
+    rmSync(lock);
+    await wakeOnce(db, deps);
+    assert.equal(wakerState(dir).wakePid, null);
+    assert.equal(spawns.length, 1);
+  }));
+
 test("cooldown holds a second wake; elapses afterwards", () =>
   setup(async ({ db, deps, alice, spawns, clock, lines }) => {
     alice.send("@bob one");

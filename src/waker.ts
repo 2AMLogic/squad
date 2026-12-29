@@ -124,12 +124,16 @@ export function spawnDetached(
   });
 }
 
+/**
+ * Signal zero on the waker's own child never EPERMs (same uid), so EPERM means
+ * the OS reused the pid for a process the waker may not signal: not ours.
+ */
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+  } catch {
+    return false;
   }
 }
 
@@ -141,7 +145,7 @@ export interface WakerState extends ReentryState {
   wokenThrough?: number;
   /** Highest directed review request id already woken for. */
   wokenReview?: number;
-  /** Pid of the last launched wake process, for the in-flight check. */
+  /** Pid of the last launched wake process, for the in-flight check; cleared once a session is seen live. */
   wakePid?: number | null;
   /** The last skip reason posted to the room; an identical one is not re-posted. */
   lastSkip?: string | null;
@@ -161,6 +165,16 @@ export function hasLiveSession(db: DatabaseSync, persona: string, nowMs: number)
     .prepare("SELECT last_seen, lease_expires_at FROM sessions WHERE persona = ? AND left_ts IS NULL")
     .all(persona) as unknown as Array<{ last_seen: string; lease_expires_at: string }>;
   return rows.some((r) => presenceState(r.last_seen, r.lease_expires_at, nowMs) !== "stale");
+}
+
+/**
+ * A live session takes over from the pid as the in-flight guard: presence
+ * excludes a second wake from here, so the pid is forgotten before the OS
+ * reuses its number. Call under the persona lock.
+ */
+function retireWakePid(dir: string, persona: string, nowIso: string): void {
+  const state = loadState<WakerState>(dir, persona, nowIso, "waker");
+  if (state.wakePid) saveState(dir, persona, { ...state, wakePid: null }, "waker");
 }
 
 /** The persona's read high-water mark across its durable cursor and any session cursors. */
@@ -252,7 +266,16 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
 
   for (const persona of candidatePersonas(db)) {
     const startMs = deps.now();
-    if (hasLiveSession(db, persona, startMs)) continue;
+    if (hasLiveSession(db, persona, startMs)) {
+      const nowIso = new Date(startMs).toISOString();
+      // Unlocked peek first: no lock churn on every pass once no pid is left to retire.
+      if (loadState<WakerState>(deps.squadDir, persona, nowIso, "waker").wakePid) {
+        await withPersonaLock(deps.squadDir, persona, startMs, async () =>
+          retireWakePid(deps.squadDir, persona, nowIso),
+        );
+      }
+      continue;
+    }
     const peek = observeDirectedWork(db, persona, startMs);
     if (!peek.messageIds.length && !peek.reviewIds.length) continue;
 
@@ -260,12 +283,19 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       const nowMs = deps.now();
       const nowIso = new Date(nowMs).toISOString();
       let state = loadState<WakerState>(deps.squadDir, persona, nowIso, "waker");
-      // A quiet gap as long as the TTL starts a new arm cycle (lastSkip carries over).
+      // A quiet gap as long as the TTL renews the wake budget. It does not make
+      // handled work new again, so the watermarks carry over with lastSkip.
       const cycle = resetOnQuietGap(state, nowMs, deps.ttlMinutes);
-      if (cycle !== state) state = { ...cycle, lastSkip: state.lastSkip };
+      if (cycle !== state) {
+        const { lastSkip, wokenThrough, wokenReview } = state;
+        state = { ...cycle, lastSkip, wokenThrough, wokenReview };
+      }
 
       // Re-observe under the lock: another waker may have just handled it.
-      if (hasLiveSession(db, persona, nowMs)) return null;
+      if (hasLiveSession(db, persona, nowMs)) {
+        retireWakePid(deps.squadDir, persona, nowIso);
+        return null;
+      }
       const work = observeDirectedWork(db, persona, nowMs);
       const messageIds = work.messageIds.filter((id) => id > (state.wokenThrough ?? 0));
       const reviewIds = work.reviewIds.filter((id) => id > (state.wokenReview ?? 0));
