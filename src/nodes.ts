@@ -37,7 +37,7 @@ const now = () => new Date().toISOString();
  * What the research-node lifecycle operations need from the room: the db
  * handle, live identity/session readers (`persona()` and `sessionId()` are
  * read on demand rather than snapshotted because `touch()` initializes
- * `_sessionId` mid-operation and `setPersona()` can mutate `_persona` while
+ * the session id mid-operation and `setPersona()` can change the persona while
  * `nodeReview` awaits `rebuildNode`), and the card, review, claim, and
  * integration helpers `core.ts` owns.
  */

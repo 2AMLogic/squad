@@ -3,22 +3,24 @@
 squad is a per-repo chat room, goal board and research-integration layer that
 coding agents join through one MCP server and a matching CLI.
 
-Status as of 2026-12-25, `main` @ `3b35b27`, `VERSION` 0.19.75.
+Tracker snapshot as of 2026-12-25, `main` @ `3b35b27`, `VERSION` 0.19.75.
 
 The tracker owns individual work items; [`WORK_PLAN.md`](../WORK_PLAN.md)
 mirrors its labels.
 
 ## Where it stands
 
-Shipped and covered by the `node:test` suite (76 test files under `tests/`, run
-by CI on Node 22 and 24):
+Shipped and covered by the `node:test` suite under `tests/`, run by CI on Node
+22 and 24:
 
-- **Room core.** Messages, per-session read cursors, presence, goals, advisory
-  claims, export/import, cross-room requests and replies with an optional
-  `routing.json` policy (`src/core.ts`, 2,383 lines at this sha and 2,244 at
-  `7098e67`; `src/db.ts`, `src/routing.ts`). Goals and advisory claims live in
-  `src/board.ts`, with `src/core.ts` re-exporting the moved types (#387, PR
-  #389). `squad review request` is an alias of `review open` (#295, PR #300).
+- **Room core.** `src/core.ts` owns messages, read cursors and export/import.
+  `Squad` delegates goals and advisory claims to `src/board.ts` (#387, PR #389),
+  cross-room requests and replies to `src/deliveries.ts` with optional
+  `routing.json` policy (#476, PR #483), and
+  persona requests, presence leases and local holder tracking to
+  `src/sessions.ts` (#501). Callers can still import their public types and
+  helpers from `src/core.ts`. `squad review request` is an alias of
+  `review open` (#295, PR #300).
 - **Bounded room history** (#404; epic #415, closed). A retention window,
   `SQUAD_RETENTION_DAYS`, filters reads and expires old cross-room requests and
   stale claims; `squad prune` deletes what has aged out and returns the disk
@@ -111,9 +113,8 @@ What is implemented but **not** evidenced:
 
 ## Now
 
-No filed work is free to start. #476, the cross-room delivery extraction from
-`core.ts`, is being built. Two safehouse relay follow-ups, #474 and #475, are
-filed but not yet approved to build. #453, #455, #265 and #78 are blocked (see
+Two safehouse relay follow-ups, #474 and #475, are filed but not yet approved
+to build. #453, #455, #265 and #78 are blocked (see
 below). The claude live run is recorded in `docs/supervisor.md`.
 
 ## Next
@@ -129,11 +130,6 @@ below). The claude live run is recorded in `docs/supervisor.md`.
 
 Direction only. Each needs its question answered first.
 
-- **Continue splitting `core.ts`** (identity and presence). Goals and claims
-  moved to `src/board.ts` (#387); cross-room delivery is filed as #476 and in
-  progress. Neither remaining domain is filed. Question: which of them can take
-  an explicit context object without threading `touch()` and cursor state
-  through it?
 - **Remove the `squad codex-reentry` alias.** Question: how long does the
   deprecation note (0.19.33) stand before removal, and does removal need a
   minor-version bump?
