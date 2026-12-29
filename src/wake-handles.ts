@@ -118,28 +118,42 @@ export function setNoWake(db: DatabaseSync, persona: string, noWake: boolean): b
 }
 
 /**
+ * Per runtime, the env var overriding its binary and the default name. Mirrors
+ * each adapter's `AgentArgSpec`, so the waker and `squad agent <runtime>`
+ * launch the same program.
+ */
+const WAKE_BINS: Record<WakeRuntime, { env: string; bin: string }> = {
+  codex: { env: "SQUAD_CODEX_BIN", bin: "codex" },
+  claude: { env: "SQUAD_CLAUDE_BIN", bin: "claude" },
+  opencode: { env: "SQUAD_OPENCODE_BIN", bin: "opencode" },
+  antigravity: { env: "SQUAD_ANTIGRAVITY_BIN", bin: "agy" },
+};
+
+/**
  * The argv (program first) that resumes the handle's session with `prompt`.
  * Always an array -- never a shell string -- so neither a persona name nor a
  * prompt can reach a shell. Null for an unknown runtime or missing session
- * ref.
+ * ref. The program is `SQUAD_<RUNTIME>_BIN` from `env` when non-empty, as in
+ * `parseAgentArgs`.
  */
 export function resolveWakeCommand(
   handle: Pick<WakeHandle, "runtime" | "session_ref">,
   prompt = "",
+  env: NodeJS.ProcessEnv = process.env,
 ): string[] | null {
   const ref = typeof handle.session_ref === "string" ? handle.session_ref.trim() : "";
-  if (!ref) return null;
+  if (!ref || !isWakeRuntime(handle.runtime)) return null;
+  const spec = WAKE_BINS[handle.runtime];
+  const bin = env[spec.env] || spec.bin;
   switch (handle.runtime) {
     case "codex":
-      return ["codex", "exec", "resume", ref, ...(prompt ? [prompt] : [])];
+      return [bin, "exec", "resume", ref, ...(prompt ? [prompt] : [])];
     case "claude":
-      return ["claude", "--resume", ref, "-p", prompt];
+      return [bin, "--resume", ref, "-p", prompt];
     case "opencode":
-      return ["opencode", "run", "--session", ref, ...(prompt ? [prompt] : [])];
+      return [bin, "run", "--session", ref, ...(prompt ? [prompt] : [])];
     case "antigravity":
-      return ["agy", "--conversation", ref, "-p", prompt];
-    default:
-      return null;
+      return [bin, "--conversation", ref, "-p", prompt];
   }
 }
 

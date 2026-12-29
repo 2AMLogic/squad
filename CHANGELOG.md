@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.80
+
+- `squad waker` now honors `SQUAD_CODEX_BIN`, `SQUAD_CLAUDE_BIN`, `SQUAD_OPENCODE_BIN` and
+  `SQUAD_ANTIGRAVITY_BIN`, as `squad agent <runtime>` does. The service installed by `./install.sh --waker`
+  does not copy these variables from your shell (#502).
+
 ## 0.19.79
 
 - `squad relay status` and `squad doctor --room` identify the targets holding back pruning. Operators can

@@ -30,6 +30,7 @@ function setup(fn, over = {}) {
     maxAttempts: 48,
     rand: () => 0.5,
     roomLabel: "room",
+    env: {}, // no SQUAD_*_BIN overrides inherited from the host
     ...over,
   };
   // "bob" has a handle and has left; "alice" is the sender.
@@ -213,6 +214,92 @@ test("spawn failure backs off, posts once, and does not start a cooldown", () =>
     const r3 = await wakeOnce(db, deps);
     assert.equal(r3.outcomes[0].result, "woke");
     assert.equal(lines().filter((l) => /wake failed/.test(l)).length, 1);
+  }));
+
+/** Give bob an antigravity handle in place of the claude one `setup` records. */
+const useAntigravity = (db) =>
+  wh.upsertWakeHandle(db, { persona: "bob", runtime: "antigravity", sessionRef: "conv-bob", cwd: "/w" });
+
+test("antigravity handle: a directed @mention resumes the conversation with agy", () =>
+  setup(async ({ db, deps, alice, spawns, lines }) => {
+    useAntigravity(db);
+    alice.send("hey @bob please look");
+    const r = await wakeOnce(db, deps);
+    assert.equal(r.outcomes[0].result, "woke");
+    assert.equal(spawns.length, 1);
+    const { argv, opts } = spawns[0];
+    assert.deepEqual(argv.slice(0, 4), ["agy", "--conversation", "conv-bob", "-p"]);
+    assert.equal(argv.length, 5);
+    assert.match(argv[4], /1 directed message in room/);
+    assert.equal(opts.cwd, "/w");
+    assert.equal(opts.env.SQUAD_PERSONA, "bob");
+    assert.match(lines()[0], /^woke bob for @mention #\d+$/);
+  }));
+
+test("antigravity handle: a pending review request resumes the conversation with agy", () =>
+  setup(async ({ db, deps, alice, spawns, lines }) => {
+    useAntigravity(db);
+    alice.reviewOpen("bob", "look at x");
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 1);
+    assert.deepEqual(spawns[0].argv.slice(0, 4), ["agy", "--conversation", "conv-bob", "-p"]);
+    assert.equal(spawns[0].argv.length, 5);
+    assert.match(lines()[0], /woke bob for review request #1/);
+  }));
+
+test("antigravity handle: a rejected spawn records a failure and backs off", () =>
+  setup(async ({ db, dir, deps, alice, spawns, lines }) => {
+    useAntigravity(db);
+    deps.spawn = async (argv) => {
+      spawns.push(argv);
+      throw new Error("spawn agy ENOENT");
+    };
+    alice.send("@bob one");
+    const r1 = await wakeOnce(db, deps);
+    assert.equal(r1.outcomes[0].result, "failed");
+    const state = loadState(dir, "bob", new Date(T0).toISOString(), "waker");
+    assert.equal(state.failing, true);
+    assert.equal(state.lastError, "spawn agy ENOENT");
+    const r2 = await wakeOnce(db, deps);
+    assert.equal(r2.outcomes[0].reason, "backing off after a failed wake");
+    assert.equal(spawns.length, 1);
+    assert.equal(lines()[0], "not woken: bob -- wake failed: spawn agy ENOENT");
+  }));
+
+for (const [runtime, binEnv, defaultBin] of [
+  ["codex", "SQUAD_CODEX_BIN", "codex"],
+  ["claude", "SQUAD_CLAUDE_BIN", "claude"],
+  ["opencode", "SQUAD_OPENCODE_BIN", "opencode"],
+  ["antigravity", "SQUAD_ANTIGRAVITY_BIN", "agy"],
+]) {
+  for (const [label, env, expected] of [
+    ["set", { [binEnv]: `/opt/${runtime}/bin` }, `/opt/${runtime}/bin`],
+    ["empty", { [binEnv]: "" }, defaultBin],
+    ["unset", {}, defaultBin],
+  ]) {
+    test(`wakeOnce launches the ${runtime} binary with ${binEnv} ${label}`, () =>
+      setup(async ({ db, deps, alice, spawns }) => {
+        wh.upsertWakeHandle(db, { persona: "bob", runtime, sessionRef: "ref-bob", cwd: "/w" });
+        alice.send("@bob one");
+        await wakeOnce(db, { ...deps, env });
+        assert.equal(spawns.length, 1);
+        assert.equal(spawns[0].argv[0], expected);
+      }));
+  }
+}
+
+test("wakeOnce reads SQUAD_<RUNTIME>_BIN from process.env when no env is injected", () =>
+  setup(async ({ db, deps, alice, spawns }) => {
+    const prior = process.env.SQUAD_CLAUDE_BIN;
+    process.env.SQUAD_CLAUDE_BIN = "/from/process/claude";
+    try {
+      alice.send("@bob one");
+      await wakeOnce(db, { ...deps, env: undefined });
+      assert.equal(spawns[0].argv[0], "/from/process/claude");
+    } finally {
+      if (prior === undefined) delete process.env.SQUAD_CLAUDE_BIN;
+      else process.env.SQUAD_CLAUDE_BIN = prior;
+    }
   }));
 
 test("a pending review request is directed work; replies to a departed requester's review count", () =>

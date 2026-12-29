@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const { openDb, ROOM_TABLES, SCHEMA_VERSION } = await import("../dist/db.js");
 const wh = await import("../dist/wake-handles.js");
+const { getAdapter } = await import("../dist/agent.js");
 
 const entry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 
@@ -51,32 +52,66 @@ test("opt-out survives re-upsert; opt-in reverses; clear removes", () =>
   }));
 
 test("resolveWakeCommand returns argv arrays for all four runtimes, null otherwise", () => {
-  assert.deepEqual(wh.resolveWakeCommand({ runtime: "codex", session_ref: "S" }, "go"), [
+  assert.deepEqual(wh.resolveWakeCommand({ runtime: "codex", session_ref: "S" }, "go", {}), [
     "codex", "exec", "resume", "S", "go",
   ]);
-  assert.deepEqual(wh.resolveWakeCommand({ runtime: "claude", session_ref: "S" }, "go"), [
+  assert.deepEqual(wh.resolveWakeCommand({ runtime: "claude", session_ref: "S" }, "go", {}), [
     "claude", "--resume", "S", "-p", "go",
   ]);
-  assert.deepEqual(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "ses_1" }, "go"), [
+  assert.deepEqual(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "ses_1" }, "go", {}), [
     "opencode", "run", "--session", "ses_1", "go",
   ]);
-  assert.deepEqual(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "conv_1" }, "go"), [
+  assert.deepEqual(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "conv_1" }, "go", {}), [
     "agy", "--conversation", "conv_1", "-p", "go",
   ]);
-  assert.equal(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "  " }, "go"), null);
-  assert.equal(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "  " }, "go"), null);
-  assert.equal(wh.resolveWakeCommand({ runtime: "claude", session_ref: "" }), null);
-  assert.equal(wh.resolveWakeCommand({ runtime: "bash", session_ref: "S" }), null);
+  assert.equal(wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "  " }, "go", {}), null);
+  assert.equal(wh.resolveWakeCommand({ runtime: "opencode", session_ref: "  " }, "go", {}), null);
+  assert.equal(wh.resolveWakeCommand({ runtime: "claude", session_ref: "" }, "", {}), null);
+  assert.equal(wh.resolveWakeCommand({ runtime: "bash", session_ref: "S" }, "", {}), null);
 });
 
 test("hostile prompt and session ref stay single argv elements", () => {
   const nasty = `it's "x"; touch pwned $(id) \`id\` a b`;
-  const argv = wh.resolveWakeCommand({ runtime: "claude", session_ref: "a b;c" }, nasty);
+  const argv = wh.resolveWakeCommand({ runtime: "claude", session_ref: "a b;c" }, nasty, {});
   assert.equal(argv[2], "a b;c");
   assert.equal(argv[4], nasty);
   assert.equal(argv.length, 5);
-  const agyArgv = wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "a b;c" }, nasty);
+  const agyArgv = wh.resolveWakeCommand({ runtime: "antigravity", session_ref: "a b;c" }, nasty, {});
   assert.deepEqual(agyArgv, ["agy", "--conversation", "a b;c", "-p", nasty]);
+});
+
+test("SQUAD_<RUNTIME>_BIN replaces only argv[0], with the same fallback as `squad agent <runtime>`", () => {
+  const cases = [
+    ["codex", "SQUAD_CODEX_BIN", "codex"],
+    ["claude", "SQUAD_CLAUDE_BIN", "claude"],
+    ["opencode", "SQUAD_OPENCODE_BIN", "opencode"],
+    ["antigravity", "SQUAD_ANTIGRAVITY_BIN", "agy"],
+  ];
+  const prior = cases.map(([, name]) => [name, process.env[name]]);
+  try {
+    for (const [runtime, name, defaultBin] of cases) {
+      const handle = { runtime, session_ref: "S" };
+      const base = wh.resolveWakeCommand(handle, "go", {});
+      for (const [value, expected] of [
+        ["/opt/x/bin", "/opt/x/bin"],
+        ["  ", "  "], // untrimmed, as parseAgentArgs uses it
+        ["", defaultBin],
+        [undefined, defaultBin],
+      ]) {
+        const env = value === undefined ? {} : { [name]: value };
+        assert.deepEqual(wh.resolveWakeCommand(handle, "go", env), [expected, ...base.slice(1)]);
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+        assert.equal(getAdapter(runtime).parseArgs([]).bin, expected);
+        assert.equal(wh.resolveWakeCommand(handle, "go")[0], expected);
+      }
+    }
+  } finally {
+    for (const [name, value] of prior) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test("handle on another host is listed but not usable here", () =>
