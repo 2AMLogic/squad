@@ -296,6 +296,55 @@ test("default start-time probe tells a launched process from a later holder of i
     assert.equal(spawns.length, 2);
   }));
 
+test("a running wake stays in flight across the quiet-gap reset, until it exits", () =>
+  setup(async ({ db, deps, clock, alice, spawns }) => {
+    const proc = fakeProcess(deps, spawns, 4242);
+    alice.send("@bob one");
+    await wakeOnce(db, deps);
+    alice.send("@bob two");
+    for (const t of [T0 + 4 * HOUR - 60_000, T0 + 4 * HOUR, T0 + 40 * HOUR]) {
+      clock.t = t;
+      const r = await wakeOnce(db, deps);
+      assert.equal(r.outcomes[0].reason, "a wake is already in flight");
+    }
+    assert.equal(spawns.length, 1);
+    proc.start = "someone else"; // the wake exited and its number was reused
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 2);
+  }));
+
+test("a PID saved without a start time is dropped by the quiet-gap reset", () =>
+  setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+    fakeProcess(deps, spawns, 4242);
+    alice.send("@bob one");
+    await wakeOnce(db, deps);
+    saveState(dir, "bob", { ...wakerState(dir), wakeStart: undefined }, "waker");
+    clock.t += 4 * HOUR;
+    alice.send("@bob two");
+    await wakeOnce(db, deps);
+    assert.equal(spawns.length, 2);
+  }));
+
+for (const [label, saved] of [["", {}], [" (state saved without a launch time)", { lastLaunchAt: undefined }]]) {
+  test(`a TTL shorter than the cooldown does not cut the cooldown short${label}`, () =>
+    setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+      const d = { ...deps, ttlMinutes: 5 };
+      alice.send("@bob one");
+      await wakeOnce(db, d);
+      saveState(dir, "bob", { ...wakerState(dir), ...saved }, "waker");
+      alice.send("@bob two");
+      for (const minute of [4, 5, 9]) {
+        clock.t = T0 + minute * 60_000;
+        const r = await wakeOnce(db, d);
+        assert.equal(r.outcomes[0].reason, "cooldown");
+      }
+      assert.equal(spawns.length, 1);
+      clock.t = T0 + 10 * 60_000;
+      await wakeOnce(db, d);
+      assert.equal(spawns.length, 2);
+    }));
+}
+
 test("cooldown holds a second wake; elapses afterwards", () =>
   setup(async ({ db, deps, alice, spawns, clock, lines }) => {
     alice.send("@bob one");

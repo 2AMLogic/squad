@@ -174,6 +174,8 @@ export interface WakerState extends ReentryState {
   wakePid?: number | null;
   /** `processStart` of that launch; absent in older states and where unreadable. */
   wakeStart?: string | null;
+  /** When that launch happened, for the cooldown; absent in older states. */
+  lastLaunchAt?: string | null;
   /** The last skip reason posted to the room; an identical one is not re-posted. */
   lastSkip?: string | null;
   lastError?: string | null;
@@ -293,11 +295,22 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       const nowIso = new Date(nowMs).toISOString();
       let state = loadState<WakerState>(deps.squadDir, persona, nowIso, "waker");
       // A quiet gap as long as the TTL renews the wake budget. It does not make
-      // handled work new again, so the watermarks carry over with lastSkip.
+      // handled work new again, end a running wake or cut its cooldown short, so
+      // what records those carries over.
       const cycle = resetOnQuietGap(state, nowMs, deps.ttlMinutes);
       if (cycle !== state) {
-        const { lastSkip, wokenThrough, wokenReview } = state;
-        state = { ...cycle, lastSkip, wokenThrough, wokenReview };
+        const { lastSkip, wokenThrough, wokenReview, wakePid, wakeStart } = state;
+        state = {
+          ...cycle,
+          lastSkip,
+          wokenThrough,
+          wokenReview,
+          // Not as lastFiredAt: that would reset the new cycle again on every pass.
+          lastLaunchAt: state.lastLaunchAt ?? state.lastFiredAt,
+          // A pid with no start time cannot be told from a later holder of the
+          // number, so the reset stays the limit on how long it can block.
+          ...(wakeStart ? { wakePid, wakeStart } : {}),
+        };
       }
 
       // Re-observe under the lock: another waker may have just handled it.
@@ -331,7 +344,8 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         const current = state.wakeStart ? identity(state.wakePid) : null;
         if (!current || current === state.wakeStart) return skip("a wake is already in flight");
       }
-      if (state.lastFiredAt && nowMs - Date.parse(state.lastFiredAt) < deps.cooldownMs) return skip("cooldown");
+      const launchedAt = state.lastLaunchAt ?? state.lastFiredAt;
+      if (launchedAt && nowMs - Date.parse(launchedAt) < deps.cooldownMs) return skip("cooldown");
 
       const decision = decide({
         state,
@@ -360,6 +374,7 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
           wokenReview: Math.max(state.wokenReview ?? 0, ...reviewIds),
           wakePid: proc.pid,
           wakeStart: proc.pid ? identity(proc.pid) : null,
+          lastLaunchAt: nowIso,
           lastSkip: null,
           lastError: null,
         }, "waker");

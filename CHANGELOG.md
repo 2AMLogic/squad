@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A reused process ID no longer makes `squad waker` report "a wake is already in flight" for a wake that has
   finished: it records the launched process's start time with the ID, and ignores an ID that it may not signal or
   that now belongs to a process with another start time (#508).
+- A quiet-gap reset no longer lets `squad waker` launch a second process while the last wake is still running, or
+  before its cooldown ends when the TTL is shorter than the cooldown (#508).
 
 ## 0.19.81
 

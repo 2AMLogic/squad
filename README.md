@@ -681,7 +681,8 @@ Nothing wakes unless you run this command. Bounds: a per-persona cooldown
 persona is never woken while it has a live session or an earlier wake is still
 running, identified by its process ID and start time so that a reused ID does not
 count. A quiet gap as long as the TTL renews the
-attempt budget, but work already woken for is not woken for again. Each wake and
+attempt budget, but work already woken for is not woken for again, and a running
+wake and its cooldown still count. Each wake and
 each skip-with-reason is posted as a `waker` system line (an identical skip is
 posted once). State lives in `.squad/waker/`.
 
