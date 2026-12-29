@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -43,7 +43,7 @@ function setup(fn, over = {}) {
   wh.upsertWakeHandle(db, { persona: "bob", runtime: "claude", sessionRef: "sess-bob", cwd: "/w" });
   const lines = () => db.prepare("SELECT body FROM messages WHERE sender = ? ORDER BY id").all(WAKER_SENDER).map((r) => r.body);
   return Promise.resolve(fn({ db, dir, deps, clock, spawns, alice, bob, lines })).finally(() => {
-    db.close();
+    if (db.isOpen) db.close();
     delete process.env.SQUAD_DIR;
     rmSync(dir, { recursive: true, force: true });
   });
@@ -101,6 +101,9 @@ test("an in-flight wake blocks a second one", () =>
 
 const HOUR = 3_600_000;
 const wakerState = (dir) => loadState(dir, "bob", new Date(T0).toISOString(), "waker");
+const watermarks = (db) => db.prepare(
+  "SELECT message_id, review_id FROM waker_watermarks WHERE persona = 'bob'",
+).get();
 
 for (const [label, open] of [
   ["pending", () => {}],
@@ -119,9 +122,15 @@ for (const [label, open] of [
       assert.equal(db.prepare("SELECT status FROM review_requests WHERE id = ?").get(id).status, label);
       await wakeOnce(db, deps);
       assert.equal(spawns.length, 1);
-      const first = wakerState(dir);
-      // Older state files still describe this room if its contents were never replaced.
-      if (label === "pending") saveState(dir, "bob", { ...first, roomGeneration: undefined }, "waker");
+      const first = watermarks(db);
+      if (label === "pending") {
+        // Recreate a pre-upgrade room whose only watermarks are in the JSON file.
+        db.exec("DELETE FROM waker_watermarks");
+        saveState(dir, "bob", {
+          ...wakerState(dir), roomGeneration: undefined, lastLaunchAt: undefined,
+          wokenThrough: first.message_id, wokenReview: first.review_id,
+        }, "waker");
+      }
 
       // At the TTL boundary and well beyond, nothing new means no wake.
       for (const t of [T0 + 4 * HOUR, T0 + 4 * HOUR + 1, T0 + 40 * HOUR]) {
@@ -129,6 +138,9 @@ for (const [label, open] of [
         await wakeOnce(db, deps);
         assert.equal(spawns.length, 1);
       }
+      assert.deepEqual(watermarks(db), first);
+      assert.equal(wakerState(dir).wokenThrough, undefined);
+      assert.equal(wakerState(dir).wokenReview, undefined);
 
       // A newer message alone wakes once, on a fresh cycle.
       const oneShot = { ...deps, maxAttempts: 1 };
@@ -139,21 +151,21 @@ for (const [label, open] of [
       let state = wakerState(dir);
       assert.equal(state.totalFired, 1);
       assert.equal(state.firstArmedAt, new Date(clock.t).toISOString());
-      assert.ok(state.wokenThrough > first.wokenThrough);
-      assert.equal(state.wokenReview, id);
+      const second = watermarks(db);
+      assert.ok(second.message_id > first.message_id);
+      assert.equal(second.review_id, id);
 
       // So does a newer review alone, after another quiet gap.
       clock.t += 5 * HOUR;
       const next = alice.reviewOpen("bob", "look at y");
-      const through = state.wokenThrough;
       await wakeOnce(db, oneShot);
       await wakeOnce(db, oneShot);
       assert.equal(spawns.length, 3);
       state = wakerState(dir);
       assert.equal(state.totalFired, 1);
       assert.equal(state.firstArmedAt, new Date(clock.t).toISOString());
-      assert.equal(state.wokenThrough, through);
-      assert.equal(state.wokenReview, next.id);
+      assert.equal(watermarks(db).message_id, second.message_id);
+      assert.equal(watermarks(db).review_id, next.id);
     }));
 }
 
@@ -191,12 +203,59 @@ test("an imported room wakes once for overlapping message and review IDs", () =>
     const result = await wakeOnce(db, deps);
     assert.equal(result.outcomes[0].result, "woke");
     assert.match(spawns[1].argv[4], /you have 2 directed messages/);
-    assert.equal(wakerState(dir).wokenThrough, importedMention.id);
-    assert.equal(wakerState(dir).wokenReview, importedReview.id);
+    assert.equal(watermarks(db).message_id, importedMention.id);
+    assert.equal(watermarks(db).review_id, importedReview.id);
     clock.t += 40 * HOUR;
     assert.deepEqual((await wakeOnce(db, deps)).outcomes, []);
     assert.equal(spawns.length, 2);
   }));
+
+for (const legacy of [false, true]) {
+  test(`restoring a same-origin checkpoint wakes reused IDs once (${legacy ? "file-only" : "database"} watermarks)`, () =>
+    setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+      const checkpoint = join(dir, "checkpoint.sqlite");
+      if (!legacy) {
+        // This work was handled before the checkpoint and remains unread after restore.
+        alice.send("@bob already handled");
+        alice.reviewOpen("bob", "already handled");
+        await wakeOnce(db, deps);
+        clock.t += HOUR;
+      }
+      await alice.exportRoom(checkpoint);
+      const oldMention = alice.send("@bob before restore");
+      const oldReview = alice.reviewOpen("bob", "before restore");
+      assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
+      if (legacy) {
+        saveState(dir, "bob", {
+          ...wakerState(dir), roomGeneration: undefined, lastLaunchAt: undefined,
+          wokenThrough: oldMention.id, wokenReview: oldReview.id,
+        }, "waker");
+      }
+      const beforeRestore = spawns.length;
+      db.close();
+
+      // All writers have closed. Restore the checkpoint over the existing inode,
+      // leaving the waker's per-persona file in place.
+      copyFileSync(checkpoint, join(dir, "squad.db"));
+      const restored = openDb();
+      try {
+        const sender = new Squad(restored, "alice", { sessionId: "alice-s" });
+        assert.equal(sender.send("@bob after restore").id, oldMention.id);
+        assert.equal(sender.reviewOpen("bob", "after restore").id, oldReview.id);
+        // The local launch cooldown still applies after the room rolls back.
+        clock.t += 60_000;
+        assert.equal((await wakeOnce(restored, deps)).outcomes[0]?.reason, "cooldown");
+        clock.t += 4 * HOUR;
+        assert.equal((await wakeOnce(restored, deps)).outcomes[0]?.result, "woke");
+        assert.match(spawns.at(-1).argv[4], /you have 2 directed messages/);
+        clock.t += 40 * HOUR;
+        assert.deepEqual((await wakeOnce(restored, deps)).outcomes, []);
+        assert.equal(spawns.length, beforeRestore + 1);
+      } finally {
+        restored.close();
+      }
+    }));
+}
 
 /** Run `fn` with the default PID probe seeing `code` (or success) from signal zero. */
 async function withSignalZero(code, fn) {
@@ -213,7 +272,7 @@ async function withSignalZero(code, fn) {
   }
 }
 
-for (const [code, spawned] of [["EPERM", 2], ["ESRCH", 2], [null, 1]]) {
+for (const [code, spawned] of [["EPERM", 2], ["ESRCH", 2], ["ERR_ACCESS_DENIED", 1], [null, 1]]) {
   test(`default PID probe: signal zero ${code ?? "succeeding"} leaves ${spawned} spawn(s)`, () =>
     setup(async ({ db, deps, clock, alice, spawns }) => {
       delete deps.probeProcess;
@@ -238,6 +297,30 @@ function fakeProcess(deps, spawns, pid) {
   deps.spawn = async (argv) => { spawns.push(argv); return { pid }; };
   deps.probeProcess = () => proc.running ? { start: proc.start } : null;
   return proc;
+}
+
+for (const when of ["at launch", "during cooldown"]) {
+  test(`a confirmed exit ${when} stays retired after PID reuse`, () =>
+    setup(async ({ db, dir, deps, clock, alice, spawns }) => {
+      const proc = fakeProcess(deps, spawns, 4242);
+      proc.running = when === "during cooldown";
+      proc.start = null; // Even a running process can have an unreadable start time.
+      alice.send("@bob one");
+      await wakeOnce(db, deps);
+      alice.send("@bob two");
+      if (when === "during cooldown") {
+        assert.equal(wakerState(dir).wakePid, 4242);
+        clock.t += 60_000;
+        proc.running = false;
+        assert.equal((await wakeOnce(db, deps)).outcomes[0].reason, "cooldown");
+      }
+      assert.equal(wakerState(dir).wakePid, null);
+      proc.running = true;
+      proc.start = "unrelated process";
+      clock.t = T0 + 11 * 60_000;
+      assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
+      assert.equal(spawns.length, 2);
+    }));
 }
 
 test("a completed wake's reused PID does not block new work", () =>
@@ -318,6 +401,12 @@ for (const [label, saved, current] of [
       alice.send("@bob two");
       await wakeOnce(db, deps);
       assert.equal(spawns.length, 1);
+      if (current) {
+        // The first readable start time still distinguishes a later PID holder.
+        proc.start = "a later process";
+        assert.equal((await wakeOnce(db, deps)).outcomes[0].result, "woke");
+        assert.equal(spawns.length, 2);
+      }
     }));
 }
 

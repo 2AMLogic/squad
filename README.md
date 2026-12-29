@@ -683,9 +683,13 @@ running. The waker checks the process ID and uses its start time when available
 to detect PID reuse. A quiet gap as long as the TTL renews the attempt budget
 while preserving the running-wake check, cooldown, and record of handled work.
 Clearing or importing a room starts a new record of handled work, so imported
-messages and reviews can wake personas even when they reuse earlier IDs. The
-waker posts a system line for each wake and whenever its skip reason changes.
-State lives in `.squad/waker/`.
+messages and reviews can wake personas even when they reuse earlier IDs. A
+database checkpoint includes the handled IDs as of that checkpoint. Restoring
+it lets new work wake personas even if the room assigns the same IDs again.
+The waker keeps launch and cooldown state in `.squad/waker/` and posts a
+system line for each wake and whenever its skip reason changes. On upgrade
+from file-only tracking, it uses the last wake's system line to verify the
+saved IDs. If that line has been pruned, outstanding work can wake once again.
 
 To run it unattended, opt in with `./install.sh --waker` (a launchd agent on
 macOS, a systemd user unit on Linux, running `squad waker --follow` from this

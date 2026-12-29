@@ -8,9 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `squad waker` no longer wakes a persona again for the same unread mention or open review after a quiet gap of
   `SQUAD_REENTRY_TTL_MINUTES`. The gap still renews the attempt budget. Clearing or importing a room resets
-  the record of handled message and review IDs so imported work can wake personas (#508).
+  the record of handled message and review IDs so imported work can wake personas. Restoring a database
+  checkpoint also restores wake progress to that point, so new work with reused IDs can wake a persona (#508).
 - `squad waker` records the launched process's start time when available to detect a reused PID. It also
-  recognizes an exited process awaiting reaping and a PID it cannot signal (#508).
+  retires the PID when it observes an exit, including at launch or while the cooldown is active.
+  The probe recognizes an exited process awaiting reaping and a PID it cannot signal (#508).
 - A quiet-gap reset no longer lets `squad waker` launch a second process while the last wake is still running, or
   before its cooldown ends when the TTL is shorter than the cooldown. The in-flight check also spans the reset
   when the process's start time is unavailable (#508).

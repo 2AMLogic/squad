@@ -5,7 +5,7 @@ import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { presenceState, type Message } from "./core.js";
-import { envNumber, squadDir } from "./db.js";
+import { envNumber, immediate, squadDir } from "./db.js";
 import { messageProse } from "./handoff.js";
 import {
   DEFAULT_REENTRY_MAX_ATTEMPTS,
@@ -134,8 +134,9 @@ export function probeProcess(pid: number): RunningProcess | null {
   try {
     // EPERM also rules out our child, which runs under the waker's uid.
     process.kill(pid, 0);
-  } catch {
-    return null;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ESRCH" || code === "EPERM" ? null : { start: null };
   }
 
   try {
@@ -162,15 +163,14 @@ export function probeProcess(pid: number): RunningProcess | null {
   }
 }
 
-/** Per-persona waker state: a re-entry arm cycle plus what was last woken for. */
+/** Local launch state for a persona, independent of room checkpoint recovery. */
 export interface WakerState extends ReentryState {
   /** A spawn failed; the next wake waits out `decide()`'s failure backoff. */
   failing?: boolean;
-  /** Highest directed message id already woken for. */
+  /** Legacy file watermarks, moved into the room database on the next observation. */
   wokenThrough?: number;
-  /** Highest directed review request id already woken for. */
   wokenReview?: number;
-  /** Local room content generation for the two watermarks. Older states belong to generation zero. */
+  /** Generation of the last room observation. Older states belong to generation zero. */
   roomGeneration?: number;
   /** Pid of the last launched wake process, for the in-flight check. */
   wakePid?: number | null;
@@ -248,16 +248,64 @@ export function observeDirectedWork(db: DatabaseSync, persona: string, nowMs: nu
   return { messageIds, reviewIds };
 }
 
-/** Bind the presence and directed-work reads to the same generation, even during a concurrent import. */
-function observeWakeCandidate(db: DatabaseSync, persona: string, nowMs: number): (DirectedWork & { generation: number }) | null {
+interface WakeCursor {
+  generation: number;
+  wokenThrough: number;
+  wokenReview: number;
+}
+
+/** Migrate file-only progress under the persona lock. A restored checkpoint
+ * may predate the file's last wake, so check its announcement before adopting
+ * either ID. A cursor already in this database takes precedence. */
+function loadWakeState(db: DatabaseSync, dir: string, persona: string, nowIso: string): WakerState {
+  const state = loadState<WakerState>(dir, persona, nowIso, "waker");
+  if (state.wokenThrough === undefined && state.wokenReview === undefined) return state;
+  db.prepare(`
+    INSERT OR REPLACE INTO waker_watermarks (persona, generation, message_id, review_id)
+    SELECT $persona, g.generation, $message, $review FROM room_content_generation g
+    WHERE g.generation = $generation
+      AND NOT EXISTS (SELECT 1 FROM waker_watermarks WHERE persona = $persona AND generation = g.generation)
+      AND EXISTS (
+        SELECT 1 FROM messages
+        WHERE sender = $sender AND kind = 'system' AND ts = $ts AND instr(body, $prefix) = 1
+      )
+  `).run({
+    persona,
+    message: state.wokenThrough ?? 0,
+    review: state.wokenReview ?? 0,
+    generation: state.roomGeneration ?? 0,
+    sender: WAKER_SENDER,
+    ts: state.lastLaunchAt ?? state.lastFiredAt,
+    prefix: `woke ${persona} for `,
+  });
+  delete state.wokenThrough;
+  delete state.wokenReview;
+  saveState(dir, persona, state, "waker");
+  return state;
+}
+
+/** Read presence, work and its watermarks from the same snapshot, even during an import. */
+function observeWakeCandidate(db: DatabaseSync, persona: string, nowMs: number): (DirectedWork & WakeCursor) | null {
   db.exec("SAVEPOINT waker_observation");
   try {
     if (hasLiveSession(db, persona, nowMs)) return null;
-    const { generation } = db.prepare("SELECT generation FROM room_content_generation").get() as { generation: number };
-    return { generation, ...observeDirectedWork(db, persona, nowMs) };
+    const cursor = db.prepare(`
+      SELECT g.generation, coalesce(w.message_id, 0) AS wokenThrough, coalesce(w.review_id, 0) AS wokenReview
+      FROM room_content_generation g
+      LEFT JOIN waker_watermarks w ON w.generation = g.generation AND w.persona = ?
+    `).get(persona) as unknown as WakeCursor;
+    return { ...cursor, ...observeDirectedWork(db, persona, nowMs) };
   } finally {
     db.exec("RELEASE waker_observation");
   }
+}
+
+/** A clear or import during spawn invalidates the observation before it can be recorded. */
+function saveWatermarks(db: DatabaseSync, persona: string, generation: number, messageId: number, reviewId: number): boolean {
+  return db.prepare(`
+    INSERT OR REPLACE INTO waker_watermarks (persona, generation, message_id, review_id)
+    SELECT ?, generation, ?, ? FROM room_content_generation WHERE generation = ?
+  `).run(persona, messageId, reviewId, generation).changes === 1;
 }
 
 function postSystemLine(db: DatabaseSync, body: string, nowMs: number): void {
@@ -306,26 +354,22 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
     const outcome = await withPersonaLock(deps.squadDir, persona, startMs, async (): Promise<WakeOutcome | null> => {
       const nowMs = deps.now();
       const nowIso = new Date(nowMs).toISOString();
+      let state = loadWakeState(db, deps.squadDir, persona, nowIso);
       // Re-observe under the lock: another waker may have just handled it.
       const work = observeWakeCandidate(db, persona, nowMs);
       if (!work) return null;
 
-      let state = loadState<WakerState>(deps.squadDir, persona, nowIso, "waker");
       if ((state.roomGeneration ?? 0) !== work.generation) {
-        state = { ...state, roomGeneration: work.generation, wokenThrough: 0, wokenReview: 0, lastSkip: null };
+        state = { ...state, roomGeneration: work.generation, lastSkip: null };
       }
-      // A quiet gap as long as the TTL renews the wake budget. It does not make
-      // handled work new again, end a running wake or cut its cooldown short, so
-      // what records those carries over.
+      // Renew only the arm cycle. The previous launch still governs liveness and cooldown.
       const cycle = resetOnQuietGap(state, nowMs, deps.ttlMinutes);
       if (cycle !== state) {
-        const { lastSkip, roomGeneration, wokenThrough, wokenReview, wakePid, wakeStart } = state;
+        const { lastSkip, roomGeneration, wakePid, wakeStart } = state;
         state = {
           ...cycle,
           lastSkip,
           roomGeneration,
-          wokenThrough,
-          wokenReview,
           wakePid,
           wakeStart,
           // Not as lastFiredAt: that would reset the new cycle again on every pass.
@@ -333,8 +377,8 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         };
       }
 
-      const messageIds = work.messageIds.filter((id) => id > (state.wokenThrough ?? 0));
-      const reviewIds = work.reviewIds.filter((id) => id > (state.wokenReview ?? 0));
+      const messageIds = work.messageIds.filter((id) => id > work.wokenThrough);
+      const reviewIds = work.reviewIds.filter((id) => id > work.wokenReview);
       if (!messageIds.length && !reviewIds.length) return null;
 
       const skip = (reason: string, next: WakerState = state): WakeOutcome => {
@@ -360,8 +404,13 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         // process. An unreadable one proves nothing, so the guard holds.
         const current = probe(state.wakePid);
         if (current && (!current.start || !state.wakeStart || current.start === state.wakeStart)) {
+          // The first readable identity can still rule out a later holder.
+          state.wakeStart ??= current.start;
           return skip("a wake is already in flight");
         }
+        state.wakePid = null;
+        state.wakeStart = null;
+        saveState(deps.squadDir, persona, state, "waker");
       }
       const launchedAt = state.lastLaunchAt ?? state.lastFiredAt;
       if (launchedAt && nowMs - Date.parse(launchedAt) < deps.cooldownMs) return skip("cooldown");
@@ -380,26 +429,12 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
       if (decision.sleepMs > 0) return skip("backing off after a failed wake", decision.nextState as WakerState);
 
       const what = messageIds.length ? `@mention #${messageIds[0]}` : `review request #${reviewIds[0]}`;
+      let proc: WakeProcess;
       try {
-        const proc = await deps.spawn(argv, {
+        proc = await deps.spawn(argv, {
           cwd: handle.cwd,
           env: { SQUAD_PERSONA: persona, SQUAD_DIR: deps.squadDir },
         });
-        saveState(deps.squadDir, persona, {
-          ...(decision.nextState as WakerState),
-          attempt: 0,
-          failing: false,
-          roomGeneration: work.generation,
-          wokenThrough: Math.max(state.wokenThrough ?? 0, ...messageIds),
-          wokenReview: Math.max(state.wokenReview ?? 0, ...reviewIds),
-          wakePid: proc.pid,
-          wakeStart: proc.pid ? probe(proc.pid)?.start ?? null : null,
-          lastLaunchAt: nowIso,
-          lastSkip: null,
-          lastError: null,
-        }, "waker");
-        postSystemLine(db, `woke ${persona} for ${what}`, nowMs);
-        return { persona, result: "woke", reason: what };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // A failed launch is not a wake: keep lastFiredAt so no cooldown applies,
@@ -417,6 +452,28 @@ export async function wakeOnce(db: DatabaseSync, deps: WakerDeps): Promise<WakeR
         }
         return { persona, result: "failed", reason: message };
       }
+
+      const running = proc.pid ? probe(proc.pid) : null;
+      saveState(deps.squadDir, persona, {
+        ...(decision.nextState as WakerState),
+        attempt: 0,
+        failing: false,
+        roomGeneration: work.generation,
+        wakePid: running ? proc.pid : null,
+        wakeStart: running?.start ?? null,
+        lastLaunchAt: nowIso,
+        lastSkip: null,
+        lastError: null,
+      }, "waker");
+      immediate(db, () => {
+        // Directed IDs are observed in ascending order.
+        const messageId = messageIds.at(-1) ?? work.wokenThrough;
+        const reviewId = reviewIds.at(-1) ?? work.wokenReview;
+        if (saveWatermarks(db, persona, work.generation, messageId, reviewId)) {
+          postSystemLine(db, `woke ${persona} for ${what}`, nowMs);
+        }
+      });
+      return { persona, result: "woke", reason: what };
     });
     if (outcome) outcomes.push(outcome);
   }
