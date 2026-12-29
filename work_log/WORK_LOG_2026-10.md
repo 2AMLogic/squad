@@ -2,6 +2,12 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-29
+
+- **PR #201**: feat: add opt-in waker service unit and doctor waker reporting
+- **Issue #175** (closed): waker 3/3: squad install --waker service unit and squad doctor reporting
+- **Issue #172** (closed): Wake stopped/departed agents when directed room messages arrive (opt-in squad waker, bounded by the reentry policy)
+
 ### 2026-10-28
 
 - **PR #206**: feat: warn and report when a room's repo lacks Claude Code setup
