@@ -9,8 +9,20 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #506**: fix(agent): see agy's stderr help in the antigravity resume probe
+- **PR #505**: fix(waker): honor SQUAD_<RUNTIME>_BIN and complete four-runtime Antigravity parity
+- **PR #503**: Extract session identity and presence from Squad
+- **Issue #504** (closed): squad agent antigravity never resumes: agy writes --help to stderr, probeHelpFlag reads only stdout
+- **Issue #502** (closed): Honor SQUAD_<RUNTIME>_BIN overrides in resolveWakeCommand and complete four-runtime Antigravity parity
+- **Issue #501** (closed): Extract identity, session lease and holder management from src/core.ts into src/sessions.ts
+
 ### 2026-12-28
 
+- **PR #500**: Reuse the prune filter when counting exempt handoffs
+- **PR #498**: Bump @types/node from 26.6.11 to 26.6.12 in the npm-minor-patch group
+- **Issue #499** (closed): Reuse the prune filter when counting exempt handoffs
 - **PR #496**: docs: record the Claude live run in supervisor.md and ROADMAP
 - **Issue #494** (closed): Replace the "not yet recorded" note in supervisor.md with the recorded Claude run
 
@@ -337,10 +349,4 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 ### 2026-11-01
 
 - **PR #213**: Bump Repo Skills 0.24.7 -> 0.25.1
-
-### 2026-10-29
-
-- **PR #201**: feat: add opt-in waker service unit and doctor waker reporting
-- **Issue #175** (closed): waker 3/3: squad install --waker service unit and squad doctor reporting
-- **Issue #172** (closed): Wake stopped/departed agents when directed room messages arrive (opt-in squad waker, bounded by the reentry policy)
 
