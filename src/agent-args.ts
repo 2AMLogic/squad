@@ -175,17 +175,27 @@ export function parseJsonRecord(stdout: string): unknown | undefined {
 /**
  * Probe `<bin> --help` for a resume flag rather than assuming the installed
  * CLI has it: true only when the probe exits 0 and the help text lists
- * `flag` as a whole word. A spawn failure reads as unsupported.
+ * `flag` as a whole word. Only stdout is read unless `stderr` is set, for a
+ * CLI that prints its help there (`agy`, #504). A spawn failure reads as
+ * unsupported.
  */
-export function probeHelpFlag(bin: string, flag: string): Promise<boolean> {
+export function probeHelpFlag(bin: string, flag: string, { stderr = false } = {}): Promise<boolean> {
   return new Promise((resolve) => {
+    // One buffer per stream, so interleaved chunks cannot split or join a word.
     let out = "";
-    const child = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", "ignore"] });
-    child.stdout.on("data", (chunk: Buffer) => {
+    let err = "";
+    const child = spawn(bin, ["--help"], { stdio: ["ignore", "pipe", stderr ? "pipe" : "ignore"] });
+    child.stdout?.on("data", (chunk: Buffer) => {
       out += chunk.toString("utf8");
     });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      err += chunk.toString("utf8");
+    });
     child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0 && new RegExp(`${flag}\\b`).test(out)));
+    child.on("close", (code) => {
+      const listed = new RegExp(`${flag}\\b`);
+      resolve(code === 0 && (listed.test(out) || listed.test(err)));
+    });
   });
 }
 

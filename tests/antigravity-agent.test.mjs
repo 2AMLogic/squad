@@ -172,19 +172,24 @@ test("adapter: run captures conversation_id, records wake handle, and resumes wi
   process.env.SQUAD_DIR = dir;
   const shim = join(dir, "agy");
   const noResumeShim = join(dir, "agy-old");
+  const stdoutHelpShim = join(dir, "agy-stdout-help");
   const out = join(dir, "out.json");
+  // Like agy 1.5.18, the shim writes its --help text to stderr (#504).
   writeFileSync(
     shim,
-    `#!/bin/sh\nif [ "$1" = "--help" ]; then echo "  --conversation <id>  Resume conversation"; exit 0; fi\ncat "${out}"\n`,
+    `#!/bin/sh\nif [ "$1" = "--help" ]; then echo "  --conversation <id>  Resume conversation" >&2; exit 0; fi\ncat "${out}"\n`,
   );
   chmodSync(shim, 0o755);
   writeFileSync(noResumeShim, '#!/bin/sh\necho "usage: agy -p <prompt>"\nexit 0\n');
   chmodSync(noResumeShim, 0o755);
+  writeFileSync(stdoutHelpShim, '#!/bin/sh\necho "  --conversation <id>  Resume conversation"\n');
+  chmodSync(stdoutHelpShim, 0o755);
 
   const adapter = getAdapter("antigravity");
   const silence = process.stdout.write.bind(process.stdout);
   try {
     assert.equal(await adapter.supportsResume(shim), true);
+    assert.equal(await adapter.supportsResume(stdoutHelpShim), true);
     assert.equal(await adapter.supportsResume(noResumeShim), false);
     assert.equal(await adapter.supportsResume(join(dir, "missing")), false);
 

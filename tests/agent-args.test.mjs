@@ -404,6 +404,25 @@ test("probeHelpFlag: true only when `<bin> --help` exits 0 and lists the flag as
     assert.equal(await probeHelpFlag(writeShim(dir, 'echo "  --resumefoo"'), "--resume"), false);
     assert.equal(await probeHelpFlag(writeShim(dir, 'echo "  --resume [value]"\nexit 1'), "--resume"), false);
     assert.equal(await probeHelpFlag(join(dir, "missing"), "--resume"), false);
+    assert.equal(await probeHelpFlag(join(dir, "missing"), "--resume", { stderr: true }), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("probeHelpFlag: reads help written to stderr only when asked to", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-probe-help-stderr-"));
+  const probe = (body, opts) => probeHelpFlag(writeShim(dir, body), "--conversation", opts);
+  try {
+    const onStderr = 'echo "  --conversation <id>" >&2';
+    assert.equal(await probe(onStderr), false);
+    assert.equal(await probe(onStderr, { stderr: true }), true);
+    assert.equal(await probe('echo "  --conversation <id>"', { stderr: true }), true);
+    assert.equal(await probe('echo "usage"\necho "usage" >&2', { stderr: true }), false);
+    assert.equal(await probe('echo "  --conversationfoo" >&2', { stderr: true }), false);
+    assert.equal(await probe(`${onStderr}\nexit 1`, { stderr: true }), false);
+    // The streams are matched separately, never spliced into one text.
+    assert.equal(await probe("printf -- --conver\nprintf sation >&2", { stderr: true }), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

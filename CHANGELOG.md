@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.81
+
+- `squad agent antigravity` now resumes its conversation with `agy` versions that print `--help` to stderr, such
+  as 1.5.18. It started a fresh conversation on every supervised re-entry before (#504).
+
 ## 0.19.80
 
 - `squad waker` now honors `SQUAD_CODEX_BIN`, `SQUAD_CLAUDE_BIN`, `SQUAD_OPENCODE_BIN` and
