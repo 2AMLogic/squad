@@ -40,6 +40,10 @@ const TITLE_PREFIX = "Title: ";
 const ARTIFACT_PREFIX = "Artifact: ";
 const ATTACHMENT_PREFIX = "Attachment: ";
 const ATTACHMENT_KEYS = ["name", "media_type", "size", "sha256", "text"];
+// Attachment headers start with a control character (ASCII record separator):
+// handoffs written before attachments existed can quote an `Attachment: {…}`
+// paragraph literally, and must keep reading as prose after an upgrade or import.
+const ATTACHMENT_HEADER = `\u001e${ATTACHMENT_PREFIX}`;
 const HEADER_SEPARATOR = "\n\n";
 
 export function hasHandoffFields(fields?: HandoffFields): boolean {
@@ -99,8 +103,8 @@ function parseHeaderBlock(raw: string): ParsedHandoff | null {
       artifacts.push(value);
       continue;
     }
-    if (line.startsWith(ATTACHMENT_PREFIX)) {
-      const attachment = parseAttachment(line);
+    if (line.startsWith(ATTACHMENT_HEADER)) {
+      const attachment = parseAttachment(line.slice(1));
       if (!attachment) return null;
       attachments.push(attachment);
       continue;
@@ -135,7 +139,7 @@ export function formatHandoff(body: string, fields: HandoffFields = {}): string 
     if (fields.attachments.length > MAX_HANDOFF_ARTIFACTS) {
       throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
     }
-    headers.push(...fields.attachments.map(formatAttachment));
+    headers.push(...fields.attachments.map((a) => `\u001e${formatAttachment(a)}`));
   }
   if (headers.length > 0) return `${headers.join("\n")}${HEADER_SEPARATOR}${body}`;
   if (body.startsWith(HEADER_SEPARATOR) || parseHeaderBlock(body) !== null) {

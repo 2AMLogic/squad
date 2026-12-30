@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A room can opt in to offload with `.squad/offload.json` or `SQUAD_OFFLOAD=1`: large evidence files
   (`squad card evidence --file`), handoff attachments (`squad send --handoff --attach`) and research-node
   revision snapshots go to the encrypted Matrix room. `squad node compact` moves stored oversized revisions too.
+- In a room with a safehouse target, handoff attachment text stays inline only while the handoff is at most 16 KiB,
+  so the relay can carry it; larger attachments are uploaded, or refused where offload is off.
 - Exports are schema v14 and older builds refuse them. This build still imports v11, v12 and v13 (#455).
 
 ## 0.19.82

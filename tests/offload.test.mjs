@@ -22,6 +22,7 @@ import {
   withOffload,
 } from "../dist/blobs.js";
 import { parseHandoff } from "../dist/handoff.js";
+import { relayOnce, safehouseConfigFromEnv } from "../dist/relay.js";
 
 // Offload of evidence files, handoff attachments and node revision snapshots
 // (#455), against a mock safehoused speaking the pinned RPC shapes of
@@ -92,6 +93,7 @@ async function mockSafehoused(t) {
           : { ...common, content_type: file.content_type };
       return reply(state.fetch ? state.fetch(answer) : answer);
     }
+    if (req.op === "send") return reply({ ok: true, event_id: `$m${requests.length}`, room_id: req.room });
     return reply({ ok: false, error: `unknown op ${req.op}` });
   };
   await new Promise((done) => server.listen(socketPath, done));
@@ -921,4 +923,82 @@ test("the MCP tools offload evidence, attachments and snapshots, and read them b
     arguments: { body: "x", attachments: [source] },
   });
   assert.equal(chat.isError, true);
+});
+
+test("a default-ceiling attachment is relayed within a Matrix event and does not hold back later chat", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, inline: 64 * 1024 });
+  const small = "s".repeat(1024);
+  const large = "a".repeat(64 * 1024);
+  const message = await sendWith(db, squad, "done", [file(t, "small.txt", small), file(t, "large.txt", large)]);
+  squad.send("small chat");
+  assert.deepEqual(
+    parseHandoff(message.body).attachments.map((a) => [a.name, a.text !== undefined]),
+    [["small.txt", true], ["large.txt", false]],
+  );
+  assert.ok(readStaged(t, await get(db, sha256(large))).equals(Buffer.from(large)));
+  const result = await relayOnce(db, safehouseConfigFromEnv(process.env, {}, dir));
+  assert.equal(result.shipped, 2, result.error);
+  const bodies = daemon.requests.filter((r) => r.op === "send").map((r) => r.body);
+  assert.match(bodies[0], new RegExp(sha256(large)));
+  assert.match(bodies[1], /small chat/);
+  for (const body of bodies) assert.ok(Buffer.byteLength(JSON.stringify(body)) < 20_000);
+});
+
+test("with offload off, a room with a safehouse target refuses a handoff the relay could not carry", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon, offload: false });
+  const path = file(t, "large.txt", "a".repeat(20_000));
+  await assert.rejects(sendWith(db, squad, "done", [path]), /the safehouse relay carries/);
+  assert.equal(count(db, "messages"), 0);
+});
+
+test("the MCP relay ships a handoff to the Matrix room of the database that committed it", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const first = room(t, { daemon });
+  const second = room(t, { daemon });
+  const other = "#other:example.org";
+  writeFileSync(join(second.dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: other }));
+  const link = join(scratch(t), "room");
+  symlinkSync(first.dir, link, "dir");
+  symlinkSync(second.dir, link + ".next", "dir");
+  daemon.state.ack = (ack) => {
+    renameSync(link + ".next", link);
+    return ack;
+  };
+  const env = envFor(link, { SQUAD_OFFLOAD: "", SQUAD_OFFLOAD_INLINE_BYTES: "" });
+  const client = new Client({ name: "offload-test", version: "0.0.0" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env }));
+  t.after(() => client.close());
+  const result = await client.callTool({
+    name: "squad_send",
+    arguments: { body: "finished", kind: "handoff", attachments: [file(t, "run.bin", randomBytes(64))] },
+  });
+  assert.ok(!result.isError, JSON.stringify(result));
+  const sends = () => daemon.requests.filter((r) => r.op === "send");
+  for (let i = 0; i < 500 && !sends().length; i++) await new Promise((done) => setTimeout(done, 20));
+  assert.match(sends()[0]?.body ?? "", /finished/);
+  assert.ok(!daemon.requests.some((r) => r.room === other), "nothing reaches the newly selected room");
+});
+
+test("a handoff that quoted an attachment record before v14 keeps reading as prose", async (t) => {
+  const source = room(t, { offload: false });
+  const record = { name: "x", media_type: "text/plain", size: 1, sha256: "0".repeat(64) };
+  // Stored verbatim by v13, which had no attachment headers to escape.
+  for (const literal of [`Attachment: ${JSON.stringify(record)}\n\nwas cited`,
+    `Title: t\nAttachment: ${JSON.stringify(record)}\n\nwas cited`]) {
+    source.squad.send("placeholder", "handoff");
+    source.db.prepare("UPDATE messages SET body = ? WHERE id = (SELECT MAX(id) FROM messages)").run(literal);
+  }
+  source.db.exec("PRAGMA user_version = 13");
+  const backup = join(scratch(t), "backup.db");
+  await source.squad.exportRoom(backup);
+  const dest = room(t, { offload: false });
+  dest.squad.importRoom(backup);
+  for (const { squad } of [source, dest]) {
+    for (const handoff of squad.recentHandoffs()) {
+      assert.equal(handoff.attachments, undefined);
+      assert.match(handoff.body, /Attachment: .*\n\nwas cited$/);
+    }
+  }
 });

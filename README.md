@@ -1329,6 +1329,8 @@ Files are only ever read when you name them: `squad card evidence <id> <type> <p
 | Research-node revision snapshot | Stored in SQLite | Card fields, dependencies and artifacts uploaded; evidence and transition cutoffs stay local |
 | Evidence body or handoff text typed inline | Stored inline | Refused: put it in a file and attach that |
 
+A Matrix event cannot exceed 65,536 bytes, so a room with a safehouse target keeps attachment text inline only while the whole handoff is at most 16 KiB (as JSON). Past that, the largest inline attachments are uploaded and recorded by `sha256` until it fits, whatever the inline ceiling. With offload off, such a handoff is refused and nothing is written.
+
 - **Where offload is off,** `--file` and `--attach` accept UTF-8 text up to the ceiling and refuse anything else.
 - **Reading back:** `squad blob get <sha256>` for a file; `squad node revision` / `squad_node_revision` fetches an archived snapshot and returns the same content and cutoffs. Card, node, revision-list and handoff summaries download nothing.
 - **Writes are all or nothing.** A write binds its uploads to one Matrix room ID. The daemon must acknowledge each upload, and all required references must still exist when the evidence, handoff or revision is committed. If the target changes or someone clears or imports the local room during an upload, check the room state and retry. A retry reuses any references already recorded. An upload can remain in Matrix without a local reference if its acknowledgement is lost or the local commit fails.

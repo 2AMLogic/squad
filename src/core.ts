@@ -19,7 +19,7 @@ import { resolveIntegration, validateIntegration, type IntegrationInput, type In
 import type { AgentIdentity } from "./identity.js";
 import * as sessions from "./sessions.js";
 import type { IdentityCollision, LeaveResult, Member, PersonaRequestResult, Session } from "./sessions.js";
-import { assertInline, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
+import { assertInline, fitHandoff, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
@@ -715,10 +715,10 @@ export class Squad {
       if (files?.length) {
         if (files.length > MAX_HANDOFF_ARTIFACTS)
           throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
-        storedBody = formatHandoff(body, {
-          ...fields,
-          attachments: files.map((file) => storeArtifact(this.db, file, policy)),
-        });
+        const records = files.map((file) => storeArtifact(this.db, file, policy));
+        storedBody = fitHandoff(this.db, files, records, policy, (attachments) =>
+          formatHandoff(body, { ...fields, attachments }),
+        );
       }
     }
     this.touch();

@@ -152,6 +152,53 @@ export function storeArtifact(
   return { name, media_type, ...requireOffloaded(db, data, name, media_type) };
 }
 
+/**
+ * The largest handoff, as JSON, that still carries attachment text inline in a
+ * room with a safehouse target. A Matrix event is at most 65,536 bytes after
+ * the daemon adds formatting and encryption, and a message it refuses holds
+ * back every later one in the relay outbox.
+ */
+export const RELAYED_HANDOFF_BYTES = 16 * 1024;
+
+function hasSafehouseTarget(db: DatabaseSync): boolean {
+  try {
+    return safehouseConfigFromEnv(process.env, {}, roomConfigDir(db)) !== null;
+  } catch {
+    return false; // an unusable target relays nothing
+  }
+}
+
+/**
+ * Format a handoff so the relay can carry it: while it is too large, the
+ * largest inline attachment is uploaded and recorded by digest instead.
+ */
+export function fitHandoff(
+  db: DatabaseSync,
+  files: readonly Artifact[],
+  records: readonly HandoffAttachment[],
+  policy: OffloadPolicy,
+  format: (attachments: HandoffAttachment[]) => string,
+): string {
+  const attachments = [...records];
+  let body = format(attachments);
+  if (!policy.active && !hasSafehouseTarget(db)) return body;
+  while (Buffer.byteLength(JSON.stringify(body), "utf8") > RELAYED_HANDOFF_BYTES) {
+    let largest = -1;
+    for (const [i, { text, size }] of attachments.entries())
+      if (text !== undefined && (largest < 0 || size > attachments[largest]!.size)) largest = i;
+    if (largest < 0) break;
+    if (!policy.active)
+      throw new Error(
+        `offload: with its attachments inline this handoff is over the ${RELAYED_HANDOFF_BYTES} bytes the safehouse ` +
+          `relay carries: set "enabled" in .squad/${OFFLOAD_CONFIG_FILE} (or SQUAD_OFFLOAD=1) to upload them`,
+      );
+    const { name, media_type, data } = files[largest]!;
+    attachments[largest] = { name, media_type, ...requireOffloaded(db, data, name, media_type) };
+    body = format(attachments);
+  }
+  return body;
+}
+
 /** Refuse inline prose over the ceiling in a room that offloads: it is not a file anyone asked to upload. */
 export function assertInline(policy: OffloadPolicy, label: string, text: string): void {
   const size = Buffer.byteLength(text, "utf8");
