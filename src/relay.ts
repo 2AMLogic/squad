@@ -376,8 +376,8 @@ const SAFEHOUSE_TARGET_PREFIX = "safehouse:";
 export function safehouseConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<SafehouseRelayConfig> = {},
+  dir: string = squadDir(),
 ): SafehouseRelayConfig | null {
-  const dir = squadDir();
   const file = readSafehouseFile(dir);
   const socket = env.SQUAD_RELAY_SAFEHOUSE_SOCKET?.trim() || file.socket;
   const room = env.SQUAD_RELAY_SAFEHOUSE_ROOM?.trim() || file.room;

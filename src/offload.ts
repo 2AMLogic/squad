@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { squadDir } from "./db.js";
+import type { DatabaseSync } from "node:sqlite";
+import { roomConfigDir } from "./db.js";
 import type { HandoffAttachment } from "./handoff.js";
 import { safehouseConfigFromEnv } from "./relay.js";
 
@@ -34,8 +35,9 @@ export interface OffloadPolicy {
  * target itself is only read once the room has opted in, so a room that has not
  * is unaffected by it. A present but unusable setting throws.
  */
-export function offloadPolicy(env: NodeJS.ProcessEnv = process.env): OffloadPolicy {
-  const file = join(squadDir(), OFFLOAD_CONFIG_FILE);
+export function offloadPolicy(db: DatabaseSync, env: NodeJS.ProcessEnv = process.env): OffloadPolicy {
+  const dir = roomConfigDir(db);
+  const file = join(dir, OFFLOAD_CONFIG_FILE);
   let config: { enabled?: unknown; inline_bytes?: unknown } = {};
   const invalid = (why: string): never => {
     throw new Error(
@@ -63,7 +65,7 @@ export function offloadPolicy(env: NodeJS.ProcessEnv = process.env): OffloadPoli
   const inlineBytes = raw ? Number(raw) : (config.inline_bytes ?? DEFAULT_INLINE_BYTES);
   if (typeof inlineBytes !== "number" || !Number.isSafeInteger(inlineBytes) || inlineBytes < 1 || inlineBytes > MAX_INLINE_BYTES)
     invalid(`the inline ceiling is ${JSON.stringify(raw || config.inline_bytes)}`);
-  return { active: enabled && safehouseConfigFromEnv(env) !== null, inlineBytes: inlineBytes as number };
+  return { active: enabled && safehouseConfigFromEnv(env, {}, dir) !== null, inlineBytes: inlineBytes as number };
 }
 
 /** A write stopped before committing: `payload` has to reach the encrypted room first. */
@@ -83,11 +85,11 @@ export class OffloadRequired extends Error {
 
 /** Digests whose destination-scoped references were checked for the current synchronous write. */
 type UploadedDigests = Pick<ReadonlySet<string>, "has">;
-let uploaded: UploadedDigests | null = null;
+let uploaded: { db: DatabaseSync; digests: UploadedDigests } | null = null;
 
-export function withUploaded<T>(digests: UploadedDigests, write: () => T): T {
+export function withUploaded<T>(db: DatabaseSync, digests: UploadedDigests, write: () => T): T {
   const previous = uploaded;
-  uploaded = digests;
+  uploaded = { db, digests };
   try {
     return write();
   } finally {
@@ -96,9 +98,16 @@ export function withUploaded<T>(digests: UploadedDigests, write: () => T): T {
 }
 
 /** The content address of `payload`, once it is uploaded; otherwise throws {@link OffloadRequired}. */
-export function requireOffloaded(payload: Buffer, filename: string, mediaType: string): { sha256: string; size: number } {
+export function requireOffloaded(
+  db: DatabaseSync,
+  payload: Buffer,
+  filename: string,
+  mediaType: string,
+): { sha256: string; size: number } {
+  if (uploaded && uploaded.db !== db)
+    throw new Error("offload: withOffload and the consuming write must use the same database connection");
   const sha256 = createHash("sha256").update(payload).digest("hex");
-  if (!uploaded?.has(sha256)) throw new OffloadRequired(payload, sha256, filename, mediaType);
+  if (!uploaded?.digests.has(sha256)) throw new OffloadRequired(payload, sha256, filename, mediaType);
   return { sha256, size: payload.length };
 }
 
@@ -124,8 +133,11 @@ function asText(data: Buffer): string | null {
  * anything else by digest once uploaded. A file with no inline form is refused
  * where offload is off.
  */
-export function storeArtifact({ name, media_type, data }: Artifact): HandoffAttachment {
-  const policy = offloadPolicy();
+export function storeArtifact(
+  db: DatabaseSync,
+  { name, media_type, data }: Artifact,
+  policy = offloadPolicy(db),
+): HandoffAttachment {
   const text = asText(data);
   if (text !== null && data.length <= policy.inlineBytes) {
     const sha256 = createHash("sha256").update(data).digest("hex");
@@ -137,12 +149,11 @@ export function storeArtifact({ name, media_type, data }: Artifact): HandoffAtta
         `so it can only be attached by offload, which is off here: set "enabled" in .squad/${OFFLOAD_CONFIG_FILE} ` +
         "(or SQUAD_OFFLOAD=1) and configure the room's safehouse target",
     );
-  return { name, media_type, ...requireOffloaded(data, name, media_type) };
+  return { name, media_type, ...requireOffloaded(db, data, name, media_type) };
 }
 
 /** Refuse inline prose over the ceiling in a room that offloads: it is not a file anyone asked to upload. */
-export function assertInline(label: string, text: string): void {
-  const policy = offloadPolicy();
+export function assertInline(policy: OffloadPolicy, label: string, text: string): void {
   const size = Buffer.byteLength(text, "utf8");
   if (policy.active && size > policy.inlineBytes)
     throw new Error(

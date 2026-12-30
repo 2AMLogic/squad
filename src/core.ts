@@ -19,7 +19,7 @@ import { resolveIntegration, validateIntegration, type IntegrationInput, type In
 import type { AgentIdentity } from "./identity.js";
 import * as sessions from "./sessions.js";
 import type { IdentityCollision, LeaveResult, Member, PersonaRequestResult, Session } from "./sessions.js";
-import { assertInline, storeArtifact, type Artifact } from "./offload.js";
+import { assertInline, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
@@ -695,8 +695,14 @@ export class Squad {
    * table's last message overall, so two different personas posting the same
    * body never collapse into each other's row.
    */
-  send(body: string, kind: MessageKind = "chat", handoff?: HandoffFields & { files?: readonly Artifact[] }): Message {
-    const { files, ...fields } = handoff ?? {};
+  send(
+    body: string,
+    kind: MessageKind = "chat",
+    handoff?: Omit<HandoffFields, "attachments"> & { files?: readonly Artifact[]; attachments?: never },
+  ): Message {
+    const { files, attachments, ...fields } = handoff ?? {};
+    if (attachments != null)
+      throw new Error("squad send: supply attachment files through 'files' so their contents can be checked for this room");
     if (kind !== "handoff" && (hasHandoffFields(fields) || files !== undefined)) {
       throw new Error("squad send: title, artifacts and attachments are only allowed when kind is 'handoff'");
     }
@@ -704,11 +710,15 @@ export class Squad {
     if (kind === "handoff") {
       // Offload limits apply before anything is written (#455): a file that
       // still has to be uploaded stops the send here.
-      assertInline("handoff body", body);
+      const policy = offloadPolicy(this.db);
+      assertInline(policy, "handoff body", body);
       if (files?.length) {
         if (files.length > MAX_HANDOFF_ARTIFACTS)
           throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
-        storedBody = formatHandoff(body, { ...fields, attachments: files.map(storeArtifact) });
+        storedBody = formatHandoff(body, {
+          ...fields,
+          attachments: files.map((file) => storeArtifact(this.db, file, policy)),
+        });
       }
     }
     this.touch();

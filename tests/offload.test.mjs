@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -334,6 +334,50 @@ test("handoffs: attachments stay inline at the ceiling and are referenced above 
   assert.deepEqual(parseHandoff(escaped.body), { title: null, artifacts: [], body: lookalike });
 });
 
+test("Squad.send accepts attachment files and rejects replayed attachment descriptors", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const path = file(t, "log.bin", Buffer.from([0, 1]));
+  const original = await sendWith(db, squad, "done", [path]);
+  const fields = parseHandoff(original.body);
+  squad.clear();
+
+  await assert.rejects(withOffload(db, () => squad.send(fields.body, "handoff", fields)), /files/);
+  assert.equal(count(db, "messages"), 0);
+  assert.equal(count(db, "blob_refs"), 0);
+  const retry = await sendWith(db, squad, fields.body, [path]);
+  assert.deepEqual(parseHandoff(retry.body), fields);
+  assert.equal(count(db, "blob_refs"), 1);
+});
+
+test("withOffload cannot use a different database's receipts for a handoff", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const first = room(t, { daemon });
+  const second = room(t, { daemon });
+  await assert.rejects(
+    sendWith(first.db, second.squad, "done", [file(t, "log.bin", Buffer.from([0, 1]))]),
+    /same database connection/,
+  );
+  assert.equal(daemon.uploads().length, 0);
+  assert.equal(count(second.db, "messages"), 0);
+});
+
+test("a library connection reads its own inline policy and uploads to its own destination", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { dir } = room(t, { daemon });
+  const other = await mockSafehoused(t);
+  room(t, { daemon: other, inline: 12_000 });
+  const db = new DatabaseSync(join(dir, "squad.db"));
+  t.after(() => db.close());
+  const data = "a".repeat(CEILING + 1);
+  const msg = await sendWith(db, new Squad(db, "claude"), "done", [file(t, "log.txt", data)]);
+  const [attachment] = parseHandoff(msg.body).attachments;
+  assert.equal(attachment.text, undefined);
+  assert.equal(attachment.sha256, sha256(data));
+  assert.equal(daemon.uploads().length, 1);
+  assert.equal(other.uploads().length, 0);
+});
+
 test("snapshots: inline at the ceiling, archived above it, and read back identically", async (t) => {
   const daemon = await mockSafehoused(t);
   const { db, squad } = room(t, { daemon, inline: 10 * MIB });
@@ -582,6 +626,74 @@ const envFor = (dir, extra = {}) => ({
   SQUAD_OFFLOAD: "1",
   SQUAD_OFFLOAD_INLINE_BYTES: String(CEILING),
   ...extra,
+});
+
+test("the CLI renders a many-line attachment on send and history read", async (t) => {
+  const { dir, db } = room(t);
+  const env = envFor(dir, { SQUAD_OFFLOAD_INLINE_BYTES: String(MIB) });
+  const lineCount = 140_000;
+  const path = file(t, "readings.txt", "42\n".repeat(lineCount));
+  const sent = await cli(["send", "--handoff", "--attach", path, "done"], env);
+  assert.equal(sent.status, 0, sent.stderr);
+  assert.equal(count(db, "messages"), 1);
+  const read = await cli(["read"], env);
+  assert.equal(read.status, 0, read.stderr);
+  const rendered = "    42\n".repeat(lineCount) + "    \n";
+  assert.ok(sent.stdout.endsWith(rendered), "send indents every line including the trailing empty line");
+  assert.equal(read.stdout, sent.stdout);
+});
+
+test("an upload retry uses the inline ceiling of the open database after its room symlink switches", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const first = room(t, { daemon });
+  const second = room(t, { daemon, inline: 12_000 });
+  const link = join(scratch(t), "room");
+  symlinkSync(first.dir, link, "dir");
+  symlinkSync(second.dir, link + ".next", "dir");
+  daemon.state.ack = (ack) => {
+    renameSync(link + ".next", link);
+    return ack;
+  };
+  const title = "x".repeat(2600);
+  const result = await cli(["node", "create", title], envFor(link, { SQUAD_OFFLOAD_INLINE_BYTES: "" }));
+  assert.equal(result.status, 0, result.stderr);
+  const revision = JSON.parse(first.db.prepare("SELECT content_json FROM node_revisions").get().content_json);
+  assert.equal(revision.archived?.sha256, first.db.prepare("SELECT sha256 FROM blob_refs").get().sha256);
+  const announcement = first.db.prepare("SELECT body FROM messages").get().body;
+  assert.ok(Buffer.byteLength(announcement) <= CEILING);
+  assert.equal(count(second.db, "science_cards"), 0);
+});
+
+test("an upload stops if a new room replaces the open database at its original path", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const first = room(t, { daemon });
+  const second = room(t, { daemon, inline: 12_000 });
+  daemon.state.ack = (ack) => {
+    renameSync(first.dir, first.dir + ".old");
+    renameSync(second.dir, first.dir);
+    return ack;
+  };
+  const result = await cli(["node", "create", "x".repeat(2600)], envFor(first.dir, { SQUAD_OFFLOAD_INLINE_BYTES: "" }));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /room .*changed|room .*moved/);
+  for (const { db } of [first, second]) {
+    assert.equal(count(db, "science_cards"), 0);
+    assert.equal(count(db, "blob_refs"), 0);
+  }
+});
+
+test("a symlinked squad.db still uses the settings beside the link", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const storage = room(t, { offload: false });
+  const dir = scratch(t);
+  symlinkSync(join(storage.dir, "squad.db"), join(dir, "squad.db"));
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ room: ROOM, socket: daemon.socketPath }));
+  const env = envFor(dir, { SQUAD_OFFLOAD: "", SQUAD_OFFLOAD_INLINE_BYTES: "" });
+  const result = await cli(["node", "create", "x".repeat(2600)], env);
+  assert.equal(result.status, 0, result.stderr);
+  const revision = JSON.parse(storage.db.prepare("SELECT content_json FROM node_revisions").get().content_json);
+  assert.equal(revision.archived?.sha256, storage.db.prepare("SELECT sha256 FROM blob_refs").get().sha256);
 });
 
 test("a handoff checks all references in the consuming transaction after concurrent writes", async (t) => {

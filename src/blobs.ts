@@ -10,7 +10,7 @@ import {
   type SafehouseRelayConfig,
   type SafehouseReply,
 } from "./relay.js";
-import { immediate } from "./db.js";
+import { immediate, roomConfigDir } from "./db.js";
 import { archiveCandidate, archiveRevision, revisionsOver, SnapshotArchived } from "./nodes.js";
 import { offloadPolicy, OffloadRequired, withUploaded, type Artifact } from "./offload.js";
 
@@ -129,8 +129,13 @@ type BlobAction = "put" | "get";
 export function blobConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<SafehouseRelayConfig> = {},
+  dir?: string,
 ): SafehouseRelayConfig | null {
-  return safehouseConfigFromEnv(env, { timeoutMs: BLOB_TIMEOUT_MS, ...overrides });
+  return safehouseConfigFromEnv(env, { timeoutMs: BLOB_TIMEOUT_MS, ...overrides }, dir);
+}
+
+function roomBlobConfig(db: DatabaseSync): SafehouseRelayConfig | null {
+  return blobConfigFromEnv(process.env, {}, roomConfigDir(db));
 }
 
 /** The media type `data`'s leading bytes identify, or null when they match no supported image. */
@@ -418,11 +423,12 @@ export async function getBlob(
 
 /** Bind retries to the local room contents and the first authenticated Matrix destination. */
 class OffloadOperation {
-  private readonly target = requireBlobTarget(blobConfigFromEnv(), "put");
+  private readonly target: SafehouseRelayConfig;
   private roomId?: string;
   private readonly generation: number;
 
   constructor(private readonly db: DatabaseSync) {
+    this.target = requireBlobTarget(roomBlobConfig(db), "put");
     this.generation = this.readGeneration();
   }
 
@@ -431,7 +437,7 @@ class OffloadOperation {
   }
 
   checkDestination(roomId?: string): void {
-    const current = blobConfigFromEnv();
+    const current = roomBlobConfig(this.db);
     if (
       current?.socket !== this.target.socket ||
       current.room !== this.target.room ||
@@ -479,7 +485,7 @@ const MAX_UPLOADS_PER_WRITE = 32;
 export async function withOffload<T>(db: DatabaseSync, write: () => T, options: BlobOptions = {}): Promise<T> {
   const uploaded = new Map<string, BlobRef>();
   let operation: OffloadOperation | undefined;
-  const attempt = () => withUploaded(uploaded, write);
+  const attempt = () => withUploaded(db, uploaded, write);
   for (;;) {
     try {
       return operation ? operation.write(attempt, uploaded.values()) : attempt();
@@ -513,7 +519,7 @@ export async function withArchived<T>(
     return read();
   } catch (err) {
     if (!(err instanceof SnapshotArchived)) throw err;
-    const { data } = await readBlob(db, requireBlobTarget(blobConfigFromEnv(), "get"), err.sha256, options);
+    const { data } = await readBlob(db, requireBlobTarget(roomBlobConfig(db), "get"), err.sha256, options);
     return read(data);
   }
 }
@@ -525,7 +531,7 @@ export async function withArchived<T>(
  * failure keeps the revisions already moved, and a rerun does the rest.
  */
 export async function archiveNodeRevisions(db: DatabaseSync, options: BlobOptions = {}): Promise<number | null> {
-  const policy = offloadPolicy();
+  const policy = offloadPolicy(db);
   if (!policy.active) return null;
   const operation = new OffloadOperation(db);
   let archived = 0;

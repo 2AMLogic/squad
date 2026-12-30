@@ -280,9 +280,9 @@ export function rowToCard(row: CardRow): Card {
 }
 
 /** Keep an offloaded title's full text on the live card, with a UTF-8 preview in chat. */
-function openingAnnouncement(persona: string, id: number, title: string): string {
+function openingAnnouncement({ db, persona }: CardContext, id: number, title: string): string {
   const label = `${persona} opened science card #${id}`;
-  const policy = offloadPolicy();
+  const policy = offloadPolicy(db);
   const available = policy.inlineBytes - Buffer.byteLength(label + ": ");
   if (!policy.active || Buffer.byteLength(title) <= available) return `${label}: ${title}`;
 
@@ -372,7 +372,7 @@ export function cardCreate(ctx: CardContext, fields: CardCreateFields): Card {
       row.updated_ts,
     );
   row.id = Number(lastInsertRowid);
-  ctx.send(openingAnnouncement(ctx.persona, row.id, row.title), "system");
+  ctx.send(openingAnnouncement(ctx, row.id, row.title), "system");
   return rowToCard(row);
 }
 
@@ -609,10 +609,10 @@ export function cardEvidenceAdd(
   if (!card) throw new Error(`no science card with id ${cardId}`);
   if (file) {
     if (body != null) throw new Error("evidence takes either a body or a file, not both");
-    const stored = storeArtifact(file);
+    const stored = storeArtifact(ctx.db, file);
     body = stored.text ?? formatAttachment(stored);
   } else if (body != null) {
-    assertInline("evidence body", body);
+    assertInline(offloadPolicy(ctx.db), "evidence body", body);
   }
   const ts = now();
   const { lastInsertRowid } = ctx.db

@@ -328,10 +328,10 @@ export function recordNodeRevision(
   let kept = serialized;
   // Adoption runs inside every open of the room, so it never needs the network.
   if (origin !== "adopted") {
-    const policy = offloadPolicy();
+    const policy = offloadPolicy(db);
     if (policy.active && Buffer.byteLength(serialized) > policy.inlineBytes) {
       const form = archiveForm(snapshot);
-      requireOffloaded(form.payload, snapshotName(id), "application/json");
+      requireOffloaded(db, form.payload, snapshotName(id), "application/json");
       kept = form.content_json;
     }
   }

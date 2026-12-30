@@ -891,7 +891,7 @@ function fmtHandoff(time: string, sender: string, parsed: ParsedHandoff, suffix 
   for (const a of parsed.attachments ?? []) {
     const head = `  attachment: ${a.name} (${a.media_type}, ${a.size} bytes)`;
     if (a.text === undefined) lines.push(`${head}: squad blob get ${a.sha256}`);
-    else lines.push(head, ...a.text.split("\n").map((line) => `    ${line}`));
+    else lines.push(head, `    ${a.text.replaceAll("\n", "\n    ")}`);
   }
   return lines.join("\n");
 }

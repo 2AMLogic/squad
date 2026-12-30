@@ -745,6 +745,29 @@ export function dbPath(): string {
   return join(squadDir(), "squad.db");
 }
 
+interface RoomConfigLocation {
+  dir: string;
+  database?: { path: string; file: BigIntStats };
+}
+const roomConfigLocations = new WeakMap<DatabaseSync, RoomConfigLocation>();
+
+/** Read room settings next to the database this connection will write, including after an await. */
+export function roomConfigDir(db: DatabaseSync): string {
+  let room = roomConfigLocations.get(db);
+  if (!room) {
+    // Pin library-supplied connections on first use. An in-memory database
+    // takes its settings from the room selected then.
+    const path = db.prepare("PRAGMA database_list").get()?.file;
+    room = typeof path === "string" && path
+      ? { dir: dirname(path), database: { path, file: statSync(path, { bigint: true }) } }
+      : { dir: canonicalRoomDir(squadDir()) };
+    roomConfigLocations.set(db, room);
+  }
+  if (room.database && !sameFile(room.database.file, databaseFileStat(room.database.path)))
+    throw new Error("the room database moved or was replaced; reopen the room and retry");
+  return room.dir;
+}
+
 // Match SQLite's default file mode when creating squad.db ahead of SQLite.
 const DB_CREATE_MODE = 0o644;
 
@@ -1335,7 +1358,11 @@ function openRoomDatabase(
   // SQLite uses the resolved filename for its sidecars. Use the same paths
   // for the snapshot, cleanup and lock, including when CLI uses the target
   // directly and MCP reaches it through a symlink.
-  const resolvedPath = realpathSync(path);
+  // Pin the directory that supplied the room settings. If only squad.db is
+  // a symlink, those settings are still beside the link.
+  const dir = realpathSync(dirname(path));
+  const roomPath = join(dir, basename(path));
+  const resolvedPath = realpathSync(roomPath);
   const statePath = `${resolvedPath}-state`;
   const sidecarPaths = walPaths(resolvedPath);
   const assertCurrent = () => {
@@ -1419,6 +1446,7 @@ function openRoomDatabase(
     assertCurrent();
     db = new DatabaseSync(resolvedPath);
     assertCurrent();
+    roomConfigLocations.set(db, { dir, database: { path: roomPath, file } });
     initialize(db);
     const sidecars = sidecarPaths.map((path) => ({ path, file: databaseFileStat(path) }));
     assertCurrent();
