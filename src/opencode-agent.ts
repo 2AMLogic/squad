@@ -3,12 +3,11 @@
  *
  * Plugs `opencode run` into the shared `supervise()` loop through the
  * `AgentAdapter` seam. Turn end is process exit of `opencode run`: there is no
- * session log to classify, so `detectTurnEnd` reports `unknown` and the exit
+ * session log to classify, so `classifyRun` reports `unknown` and the exit
  * code alone decides clean park vs. failure (`isCleanPark`).
  *
- * No `recordWakeHandle`: opencode's session id source is not verified (see
- * `docs/supervisor.md`), and a handle must never be a guess. Until a stable
- * source is confirmed on a live host, this adapter records none.
+ * The adapter skips wake-handle recording until opencode's session id source
+ * is verified on a live host (see `docs/supervisor.md`).
  */
 import { parseAgentArgs, spawnSupervised } from "./agent-args.js";
 import type { AgentAdapter, AgentOptions } from "./agent.js";
@@ -64,5 +63,5 @@ export const opencodeAdapter: AgentAdapter = {
   },
   supportsResume: async () => false,
   run: (bin, args, onSpawnError) => spawnSupervised("squad agent opencode", bin, args, onSpawnError),
-  detectTurnEnd: async (): Promise<RolloutOutcome> => "unknown",
+  classifyRun: async (): Promise<RolloutOutcome> => "unknown",
 };

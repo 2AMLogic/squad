@@ -115,7 +115,7 @@ with credentials has since completed; see "Recorded live run" under Claude Code.
   session store was not inspected, for the reason above). Consequently the
   adapter records no wake handle (never a guess) and reports `supportsResume`
   false, so each supervised re-entry is a fresh `opencode run`. Once a source is
-  verified (#265), add `recordWakeHandle` and enable resume
+  verified (#265), record the session id in `classifyRun` and enable resume
   (`buildOpencodeArgs({mode:"resume", sessionId})` already builds the argv).
 - Wake-handle shape: same row, `runtime:"opencode"`, `session_ref` the opencode
   session id. `resolveWakeCommand` returns
@@ -175,9 +175,11 @@ a name on `PATH`.
 
 ### 1. One entry point, runtime adapters behind it
 
-`squad agent <runtime>` is the single supervisor entry point (#234, 0.19.30). A runtime
-adapter is three small functions: `launch(persona, prompt)`,
-`resume(handle, prompt)` and `detectTurnEnd(run)`. The loop (wait for turn end,
+`squad agent <runtime>` is the single supervisor entry point (#234, 0.19.30). Each
+runtime adapter builds launch and resume argv. After the child exits, the supervisor
+calls `classifyRun(persona, startedAtMs)` once. The adapter returns the run's outcome
+and records a wake handle when that same run supplies a usable session id.
+The loop (wait for turn end,
 consult policy, relaunch, announce stop) is runtime-independent and is
 `supervise()` in `src/codex-reentry.ts`, which takes all I/O through
 `SuperviseDeps`. As shipped, the adapter interface is `AgentAdapter` in

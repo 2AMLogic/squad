@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = join(root, "dist", "index.js");
-const { classifyAdapterRun, getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
+const { getAdapter, registeredRuntimes, agentUsage } = await import("../dist/agent.js");
 const { openDb } = await import("../dist/db.js");
+const { getWakeHandle } = await import("../dist/wake-handles.js");
 const { Squad } = await import("../dist/core.js");
 
 const run = (args) =>
@@ -40,13 +41,31 @@ test("opencode adapter builds run argv; resume is unsupported without a session 
     ["run", "--session", "ses_1", "--x", "hi"],
   );
   assert.equal(await a.supportsResume("opencode"), false);
-  assert.equal(await a.detectTurnEnd(0), "unknown");
-  assert.equal(a.recordWakeHandle, undefined);
   const o = parseOpencodeAgentArgs(["--persona", "p", "--opencode", "/x/oc", "--", "-m", "foo"]);
   assert.equal(o.persona, "p");
   assert.equal(o.bin, "/x/oc");
   assert.deepEqual(o.extraArgs, ["-m", "foo"]);
   assert.throws(() => parseOpencodeAgentArgs(["--bogus"]), /unrecognized flag/);
+});
+
+test("opencode classifies a completed run as unknown and stores no wake handle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "squad-opencode-"));
+  const prev = process.env.SQUAD_DIR;
+  process.env.SQUAD_DIR = dir;
+  try {
+    const outcome = await getAdapter("opencode").classifyRun("persona-o", Date.now());
+    assert.equal(outcome, "unknown");
+    const db = openDb();
+    try {
+      assert.equal(getWakeHandle(db, "persona-o"), null);
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (prev === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("every adapter's run resolves the exit code under SQUAD_REENTRY_SUPERVISOR=1, and null for a missing binary", async () => {
@@ -241,50 +260,4 @@ test("squad doctor lists agent adapters without failing", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("classifyAdapterRun prefers single-pass classifyRun on codex and falls back otherwise", async () => {
-  const codex = getAdapter("codex");
-  assert.equal(typeof codex?.classifyRun, "function");
-
-  const calls = [];
-  const outcome = await classifyAdapterRun(
-    {
-      classifyRun: async (persona, startedAtMs) => {
-        calls.push(["classifyRun", persona, startedAtMs]);
-        return "task_complete";
-      },
-      recordWakeHandle: () => {
-        calls.push(["recordWakeHandle"]);
-      },
-      detectTurnEnd: async () => {
-        calls.push(["detectTurnEnd"]);
-        return "error";
-      },
-    },
-    "p1",
-    1234,
-  );
-  assert.equal(outcome, "task_complete");
-  assert.deepEqual(calls, [["classifyRun", "p1", 1234]]);
-
-  const fallbackCalls = [];
-  const fallbackOutcome = await classifyAdapterRun(
-    {
-      recordWakeHandle: (persona, startedAtMs) => {
-        fallbackCalls.push(["recordWakeHandle", persona, startedAtMs]);
-      },
-      detectTurnEnd: async (startedAtMs) => {
-        fallbackCalls.push(["detectTurnEnd", startedAtMs]);
-        return "unknown";
-      },
-    },
-    "p2",
-    5678,
-  );
-  assert.equal(fallbackOutcome, "unknown");
-  assert.deepEqual(fallbackCalls, [
-    ["recordWakeHandle", "p2", 5678],
-    ["detectTurnEnd", 5678],
-  ]);
 });

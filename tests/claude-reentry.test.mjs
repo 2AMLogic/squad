@@ -66,44 +66,42 @@ test("adapter: run captures the session, records the wake handle, resume uses th
   chmodSync(shim, 0o755);
   const adapter = getAdapter("claude");
   const silence = process.stdout.write.bind(process.stdout);
+  const runAndClassify = async (output) => {
+    writeFileSync(out, output);
+    process.stdout.write = () => true;
+    const code = await adapter.run(shim, adapter.launch("p", []));
+    process.stdout.write = silence;
+    assert.equal(code, 0);
+    return adapter.classifyRun("persona-c", Date.now());
+  };
+  const db = openDb();
   try {
     assert.equal(await adapter.supportsResume(shim), true);
     assert.equal(await adapter.supportsResume(join(dir, "missing")), false);
 
     // Unreadable output: nothing recorded, resume degrades to fresh.
     driver.resetClaudeAdapterState();
-    writeFileSync(out, "garbage");
-    process.stdout.write = () => true;
-    assert.equal(await adapter.run(shim, adapter.launch("p", [])), 0);
-    process.stdout.write = silence;
-    adapter.recordWakeHandle("persona-c", Date.now());
-    assert.equal(await adapter.detectTurnEnd(0), "missing");
+    assert.equal(await runAndClassify("garbage"), "missing");
     assert.equal(adapter.resume("again", [])[0], "-p");
-    let db = openDb();
     assert.equal(getWakeHandle(db, "persona-c"), null);
-    db.close();
 
-    // Real result: handle recorded with runtime claude and the real id.
-    writeFileSync(out, ok);
-    process.stdout.write = () => true;
-    assert.equal(await adapter.run(shim, adapter.launch("p", [])), 0);
-    process.stdout.write = silence;
-    assert.equal(await adapter.detectTurnEnd(0), "task_complete");
-    adapter.recordWakeHandle("persona-c", Date.now());
-    db = openDb();
+    assert.equal(await runAndClassify(ok), "task_complete");
     const h = getWakeHandle(db, "persona-c");
-    db.close();
     assert.equal(h?.runtime, "claude");
     assert.equal(h?.session_ref, SID);
     assert.deepEqual(adapter.resume("again", []).slice(0, 4), ["--resume", SID, "-p", "again"]);
 
-    // api_error result classifies as a failure.
-    writeFileSync(out, apiError);
-    process.stdout.write = () => true;
-    await adapter.run(shim, adapter.launch("p", []));
-    process.stdout.write = silence;
-    assert.equal(await adapter.detectTurnEnd(0), "error");
+    const nextId = "99999999-2222-3333-4444-555555555555";
+    const failure = { ...JSON.parse(apiError), session_id: nextId };
+    assert.equal(await runAndClassify(JSON.stringify(failure)), "error");
+    assert.equal(getWakeHandle(db, "persona-c")?.session_ref, nextId);
+
+    // A subsequent run without an ID leaves the last usable resume target in place.
+    assert.equal(await runAndClassify("garbage"), "missing");
+    assert.equal(getWakeHandle(db, "persona-c")?.session_ref, nextId);
+    assert.deepEqual(adapter.resume("again", []).slice(0, 2), ["--resume", nextId]);
   } finally {
+    db.close();
     process.stdout.write = silence;
     if (prevDir === undefined) delete process.env.SQUAD_DIR;
     else process.env.SQUAD_DIR = prevDir;

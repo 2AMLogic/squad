@@ -125,31 +125,6 @@ export function classifyCodexRun(
 }
 
 /**
- * Record the Codex session of the run that started at `startedAtMs` as the
- * persona's wake handle (#173), when its rollout file names a session id.
- * Best-effort: a missing log, unparseable name or unreachable room records
- * nothing -- never a guessed handle, never a supervisor failure.
- */
-export function recordCodexWakeHandle(persona: string, startedAtMs: number): void {
-  const path = selectCodexRollout(startedAtMs);
-  if (!path) return;
-  recordWakeHandleFromRollout(persona, path);
-}
-
-/**
- * Read back how the run that started at `startedAtMs` ended, from its
- * rollout log. This is the issue's "ground truth": the presence table only
- * reports `stale`, which is indistinguishable from a crash, whereas the
- * session log's final record says `task_complete` for a clean park and
- * something else for a real failure.
- */
-export function classifyRunFromLogs(startedAtMs: number): RolloutOutcome {
-  const path = selectCodexRollout(startedAtMs);
-  if (!path) return "missing";
-  return classifyRolloutFile(path);
-}
-
-/**
  * The fresh-session prompt. `codex exec` takes a prompt string and does not
  * expand slash commands, so resolution order is:
  *  1. non-empty global `prompts/squad-join.md` text (installed or customized),
@@ -216,7 +191,5 @@ export const codexAdapter: AgentAdapter = {
   resume: (prompt, extraArgs) => buildCodexArgs({ mode: "resume", prompt, extraArgs }),
   supportsResume: probeResumeSupport,
   run: (bin, args, onSpawnError) => spawnSupervised("squad codex-reentry", bin, args, onSpawnError),
-  detectTurnEnd: async (startedAtMs) => classifyRunFromLogs(startedAtMs),
-  recordWakeHandle: recordCodexWakeHandle,
   classifyRun: async (persona, startedAtMs) => classifyCodexRun(persona, startedAtMs),
 };

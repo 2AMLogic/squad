@@ -33,7 +33,7 @@ const {
 const { initialState, decide, preLaunchStop } = await import("../dist/reentry.js");
 const {
   classifyCodexRun,
-  classifyRunFromLogs,
+  codexAdapter,
   joinPromptText,
   selectCodexRollout,
 } = await import("../dist/codex-reentry-driver.js");
@@ -366,6 +366,7 @@ test("supervise re-invokes a real stub process that ends in a task_complete reco
   const home = mkdtempSync(join(tmpdir(), "squad-codex-home-"));
   const sessionsDir = join(home, "sessions", "2026", "01", "01");
   mkdirSync(sessionsDir, { recursive: true });
+  const sessionId = "aaaaaaaa-1111-2222-3333-444444444444";
   const argvLog = join(home, "argv.log");
 
   // A stand-in for `codex exec`: it writes a rollout record that looks
@@ -379,7 +380,7 @@ test("supervise re-invokes a real stub process that ends in a task_complete reco
       'import { appendFileSync, writeFileSync } from "node:fs";',
       `appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");`,
       "const n = Date.now();",
-      `writeFileSync(${JSON.stringify(sessionsDir)} + "/rollout-" + n + "-" + Math.random() + ".jsonl",`,
+      `writeFileSync(${JSON.stringify(sessionsDir)} + "/rollout-" + n + "-${sessionId}.jsonl",`,
       '  \'{"type":"event_msg","payload":{"type":"agent_message"}}\\n\' +',
       '  \'{"type":"event_msg","payload":{"type":"task_complete"}}\\n\');',
       "process.exit(0);",
@@ -388,7 +389,9 @@ test("supervise re-invokes a real stub process that ends in a task_complete reco
   chmodSync(stub, 0o755);
 
   const previousHome = process.env.CODEX_HOME;
+  const previousRoom = process.env.SQUAD_DIR;
   process.env.CODEX_HOME = home;
+  process.env.SQUAD_DIR = join(home, "room");
 
   let state = initialState(new Date().toISOString());
   const outcomesSeen = [];
@@ -417,7 +420,7 @@ test("supervise re-invokes a real stub process that ends in a task_complete reco
           }),
         // The real log reader, against the real temp CODEX_HOME the stub wrote.
         classifyRun: async (startedAtMs) => {
-          const outcome = classifyRunFromLogs(startedAtMs);
+          const outcome = await codexAdapter.classifyRun("codex", startedAtMs);
           outcomesSeen.push(outcome);
           return outcome;
         },
@@ -440,21 +443,31 @@ test("supervise re-invokes a real stub process that ends in a task_complete reco
     assert.equal(summary.runs, 3);
     assert.deepEqual(summary.outcomes, ["task_complete", "task_complete", "task_complete"]);
     assert.deepEqual(outcomesSeen, ["task_complete", "task_complete", "task_complete"]);
+    const db = openDb();
+    try {
+      const handle = getWakeHandle(db, "codex");
+      assert.equal(handle?.runtime, "codex");
+      assert.equal(handle?.session_ref, sessionId);
+    } finally {
+      db.close();
+    }
     assert.match(summary.stopReason, /attempt cap of 2/);
     assert.ok(announcements.every((a) => !/ended abnormally/.test(a)));
     assert.match(announcements.at(-1), /will NOT return without an operator/);
   } finally {
     if (previousHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = previousHome;
+    if (previousRoom === undefined) delete process.env.SQUAD_DIR;
+    else process.env.SQUAD_DIR = previousRoom;
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("classifyRunFromLogs reports `missing` when there is no readable session log", () => {
+test("Codex adapter reports `missing` when there is no readable session log", async () => {
   const previousHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(tmpdir(), "squad-codex-home-does-not-exist-" + Date.now());
   try {
-    assert.equal(classifyRunFromLogs(Date.now()), "missing");
+    assert.equal(await codexAdapter.classifyRun("codex", Date.now()), "missing");
   } finally {
     if (previousHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = previousHome;

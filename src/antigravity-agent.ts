@@ -125,6 +125,8 @@ export const antigravityAdapter: AgentAdapter = {
     buildAntigravityArgs({ mode: "resume", prompt, conversationId: resumeConversationId, extraArgs }),
   supportsResume: (bin) => probeHelpFlag(bin, "--conversation", { stderr: true }),
   run: runAntigravityProcess,
-  detectTurnEnd: async () => lastResult.outcome,
-  recordWakeHandle: (persona) => recordWakeHandleBestEffort(persona, "antigravity", lastResult.conversationId),
+  classifyRun: async (persona) => {
+    recordWakeHandleBestEffort(persona, "antigravity", lastResult.conversationId);
+    return lastResult.outcome;
+  },
 };

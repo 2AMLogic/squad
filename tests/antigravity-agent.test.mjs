@@ -187,6 +187,15 @@ test("adapter: run captures conversation_id, records wake handle, and resumes wi
 
   const adapter = getAdapter("antigravity");
   const silence = process.stdout.write.bind(process.stdout);
+  const runAndClassify = async (output) => {
+    writeFileSync(out, output);
+    process.stdout.write = () => true;
+    const code = await adapter.run(shim, adapter.launch("p", []));
+    process.stdout.write = silence;
+    assert.equal(code, 0);
+    return adapter.classifyRun("persona-g", Date.now());
+  };
+  const db = openDb();
   try {
     assert.equal(await adapter.supportsResume(shim), true);
     assert.equal(await adapter.supportsResume(stdoutHelpShim), true);
@@ -195,38 +204,27 @@ test("adapter: run captures conversation_id, records wake handle, and resumes wi
 
     // Unreadable output: nothing recorded, resume degrades to fresh.
     agy.resetAntigravityAdapterState();
-    writeFileSync(out, "garbage");
-    process.stdout.write = () => true;
-    assert.equal(await adapter.run(shim, adapter.launch("p", [])), 0);
-    process.stdout.write = silence;
-    adapter.recordWakeHandle("persona-g", Date.now());
-    assert.equal(await adapter.detectTurnEnd(0), "missing");
+    assert.equal(await runAndClassify("garbage"), "missing");
     assert.equal(adapter.resume("again", [])[0], "-p");
-    let db = openDb();
     assert.equal(getWakeHandle(db, "persona-g"), null);
-    db.close();
 
-    // Real SUCCESS result: wake handle recorded with runtime antigravity and conversation_id.
-    writeFileSync(out, ok);
-    process.stdout.write = () => true;
-    assert.equal(await adapter.run(shim, adapter.launch("p", [])), 0);
-    process.stdout.write = silence;
-    assert.equal(await adapter.detectTurnEnd(0), "task_complete");
-    adapter.recordWakeHandle("persona-g", Date.now());
-    db = openDb();
+    assert.equal(await runAndClassify(ok), "task_complete");
     const h = getWakeHandle(db, "persona-g");
-    db.close();
     assert.equal(h?.runtime, "antigravity");
     assert.equal(h?.session_ref, CID);
     assert.deepEqual(adapter.resume("again", []).slice(0, 4), ["--conversation", CID, "-p", "again"]);
 
-    // ERROR result classifies as a failure.
-    writeFileSync(out, errStatus);
-    process.stdout.write = () => true;
-    await adapter.run(shim, adapter.launch("p", []));
-    process.stdout.write = silence;
-    assert.equal(await adapter.detectTurnEnd(0), "error");
+    const nextId = "99999999-2222-3333-4444-555555555555";
+    const failure = { ...JSON.parse(errStatus), conversation_id: nextId };
+    assert.equal(await runAndClassify(JSON.stringify(failure)), "error");
+    assert.equal(getWakeHandle(db, "persona-g")?.session_ref, nextId);
+
+    // A subsequent run without an ID leaves the last usable resume target in place.
+    assert.equal(await runAndClassify("garbage"), "missing");
+    assert.equal(getWakeHandle(db, "persona-g")?.session_ref, nextId);
+    assert.deepEqual(adapter.resume("again", []).slice(0, 2), ["--conversation", nextId]);
   } finally {
+    db.close();
     process.stdout.write = silence;
     if (prevDir === undefined) delete process.env.SQUAD_DIR;
     else process.env.SQUAD_DIR = prevDir;
