@@ -1331,9 +1331,9 @@ Files are only ever read when you name them: `squad card evidence <id> <type> <p
 
 - **Where offload is off,** `--file` and `--attach` accept UTF-8 text up to the ceiling and refuse anything else.
 - **Reading back:** `squad blob get <sha256>` for a file; `squad node revision` / `squad_node_revision` fetches an archived snapshot and returns the same content and cutoffs. Card, node, revision-list and handoff summaries download nothing.
-- **Writes are all or nothing.** The destination, the daemon's capabilities and the acknowledgement are checked, and the file uploaded, before the evidence, handoff or revision is committed. A failure writes none of it and leaves your files alone. An upload that succeeded before a later failure keeps its reference, and a retry reuses it; an upload whose acknowledgement was lost can stay in the room unreferenced.
+- **Writes are all or nothing.** A write binds its uploads to one Matrix room ID. The daemon must acknowledge each upload, and all required references must still exist when the evidence, handoff or revision is committed. If the target changes or someone clears or imports the local room during an upload, check the room state and retry. A retry reuses any references already recorded. An upload can remain in Matrix without a local reference if its acknowledgement is lost or the local commit fails.
 - **Snapshots already stored.** `squad node compact` also moves compact revisions over the ceiling to the room (`archived_revisions` in its report). Revisions adopted when an old room is opened, and legacy ones compaction retains, stay local.
-- **Current card fields** are live room state and always stay in `squad.db`; only their historical copies are offloaded.
+- **Current card fields** stay in `squad.db`. When offload is active, the opening announcement keeps the card ID and shortens the title to fit the inline byte ceiling. The live title and question keep their full text.
 
 ## Science Cards: an end-to-end example
 

@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 
 import { openDb, ROOM_TABLES } from "../dist/db.js";
 import {
@@ -84,16 +85,10 @@ async function mockSafehoused(t, opts = {}) {
   const connections = [];
   const server = createServer((sock) => {
     connections.push(sock);
-    let buffer = "";
-    sock.setEncoding("utf8");
-    sock.on("data", (chunk) => {
-      buffer += chunk;
-      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        handle(sock, line);
-      }
-    });
+    // Assemble each RPC line once, including the multi-MiB base64 requests.
+    const lines = createInterface({ input: sock });
+    lines.on("error", () => {});
+    lines.on("line", (line) => handle(sock, line));
     sock.on("error", () => {});
   });
   const handle = (sock, line) => {

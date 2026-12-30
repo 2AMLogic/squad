@@ -10,6 +10,7 @@ import {
   type SafehouseRelayConfig,
   type SafehouseReply,
 } from "./relay.js";
+import { immediate } from "./db.js";
 import { archiveCandidate, archiveRevision, revisionsOver, SnapshotArchived } from "./nodes.js";
 import { offloadPolicy, OffloadRequired, withUploaded, type Artifact } from "./offload.js";
 
@@ -269,19 +270,20 @@ async function storeBlob(
   target: SafehouseRelayConfig,
   { name, media_type, data }: Artifact,
   options: BlobOptions,
+  operation?: OffloadOperation,
 ): Promise<BlobPutResult> {
   const sha256 = blobSha256(data);
   const transport: BlobTransport = sniffImageType(data) === media_type ? "image" : "file";
   const filename = safeBlobFilename(name, media_type);
   const session = await openDestination(target, "put", options.signal);
   try {
+    operation?.checkDestination(session.roomId);
     const existing = findBlobRef(db, session.roomId, sha256);
-    if (existing) return { ...existing, deduplicated: true };
-    if (transport === "file") {
-      const limit = fileLimit(session.connection, "put");
-      if (data.length > limit)
-        throw new Error(`blob put: ${filename} is ${data.length} bytes, over safehoused's limit of ${limit} bytes`);
+    if (existing) {
+      validateReference(existing, session.connection, "put", data.length);
+      return { ...existing, deduplicated: true };
     }
+    checkTransferSize(transport, filename, data.length, session.connection, "put");
     const request =
       transport === "image"
         ? { op: "send_image", image_base64: data.toString("base64"), content_type: media_type }
@@ -297,7 +299,7 @@ async function storeBlob(
       throw new Error(
         "blob put: safehoused acknowledged a different SHA-256 or length than the file sent; no reference was recorded",
       );
-    const committed = commitBlobRef(db, {
+    const ref: BlobRef = {
       sha256,
       size: data.length,
       content_type: media_type,
@@ -306,9 +308,14 @@ async function storeBlob(
       event_id: eventId,
       created_ts: new Date().toISOString(),
       transport,
-    });
+    };
     // Another put of the same bytes may have committed while this one uploaded: the first reference stands.
-    return { ...committed, deduplicated: committed.event_id !== eventId };
+    const record = () => {
+      const committed = commitBlobRef(db, ref);
+      if (committed !== ref) validateReference(committed, session.connection, "put", data.length);
+      return { ...committed, deduplicated: committed.event_id !== eventId };
+    };
+    return operation ? operation.write(record) : record();
   } finally {
     session.connection.close();
   }
@@ -349,13 +356,7 @@ async function readBlob(
   try {
     const ref = findBlobRef(db, session.roomId, hash);
     if (!ref) throw unreferenced(db, hash, session.roomId);
-    if (!isUsable(ref))
-      throw new Error(`blob get: the stored reference for ${hash} in ${session.roomId} is not a usable ${ref.transport} reference`);
-    if (ref.transport === "file") {
-      const limit = fileLimit(session.connection, "get");
-      if (ref.size > limit)
-        throw new Error(`blob get: ${hash} is ${ref.size} bytes, over safehoused's limit of ${limit} bytes`);
-    }
+    validateReference(ref, session.connection, "get");
     const request =
       ref.transport === "image" ? { op: "fetch_media" } : { op: "fetch_file", sha256: ref.sha256 };
     const reply = await transfer(
@@ -367,6 +368,30 @@ async function readBlob(
   } finally {
     session.connection.close();
   }
+}
+
+function checkTransferSize(
+  transport: BlobTransport,
+  label: string,
+  size: number,
+  connection: SafehouseConnection,
+  action: BlobAction,
+): void {
+  if (transport !== "file") return;
+  const limit = fileLimit(connection, action);
+  if (size > limit)
+    throw new Error(`blob ${action}: ${label} is ${size} bytes, over safehoused's limit of ${limit} bytes`);
+}
+
+function validateReference(
+  ref: BlobRef,
+  connection: SafehouseConnection,
+  action: BlobAction,
+  expectedSize = ref.size,
+): void {
+  if (!isUsable(ref) || ref.size !== expectedSize)
+    throw new Error(`blob ${action}: the stored reference for ${ref.sha256} in ${ref.room_id} is not a usable ${ref.transport} reference`);
+  checkTransferSize(ref.transport, ref.sha256, ref.size, connection, action);
 }
 
 function isUsable(ref: BlobRef): boolean {
@@ -391,6 +416,57 @@ export async function getBlob(
   return { ...ref, path: stageBlob(data, ref) };
 }
 
+/** Bind retries to the local room contents and the first authenticated Matrix destination. */
+class OffloadOperation {
+  private readonly target = requireBlobTarget(blobConfigFromEnv(), "put");
+  private roomId?: string;
+  private readonly generation: number;
+
+  constructor(private readonly db: DatabaseSync) {
+    this.generation = this.readGeneration();
+  }
+
+  private readGeneration(): number {
+    return Number(this.db.prepare("SELECT generation FROM room_content_generation").get()!.generation);
+  }
+
+  checkDestination(roomId?: string): void {
+    const current = blobConfigFromEnv();
+    if (
+      current?.socket !== this.target.socket ||
+      current.room !== this.target.room ||
+      current.persona !== this.target.persona ||
+      (roomId !== undefined && this.roomId !== undefined && roomId !== this.roomId)
+    )
+      throw new Error("offload: the Safehouse destination changed during the upload; check the room target and retry");
+    this.roomId ??= roomId;
+  }
+
+  upload(artifact: Artifact, options: BlobOptions): Promise<BlobPutResult> {
+    return storeBlob(this.db, this.target, artifact, options, this);
+  }
+
+  /** The reference checks and the row consuming them share this write lock. */
+  write<T>(fn: () => T, refs: Iterable<BlobRef> = []): T {
+    this.checkDestination();
+    return immediate(this.db, () => {
+      if (this.readGeneration() !== this.generation)
+        throw new Error("offload: the room was cleared or imported during the upload; check its contents and retry");
+      for (const ref of refs) assertCurrentRef(this.db, ref);
+      return fn();
+    });
+  }
+}
+
+/** A clear, import or reference replacement between uploads must not leave a dangling digest. */
+function assertCurrentRef(db: DatabaseSync, ref: BlobRef): void {
+  const present = db.prepare(
+    `SELECT 1 FROM blob_refs WHERE room_id = ? AND sha256 = ? AND event_id = ?
+       AND size = ? AND transport = ? AND content_type = ?`,
+  ).get(ref.room_id, ref.sha256, ref.event_id, ref.size, ref.transport, ref.content_type);
+  if (!present) throw new Error(`offload: the reference for ${ref.sha256} changed during the upload; retry the write`);
+}
+
 /** A write needs at most one upload per attachment plus one per snapshot. */
 const MAX_UPLOADS_PER_WRITE = 32;
 
@@ -401,27 +477,28 @@ const MAX_UPLOADS_PER_WRITE = 32;
  * for a write that then fails stays, and a retry reuses it.
  */
 export async function withOffload<T>(db: DatabaseSync, write: () => T, options: BlobOptions = {}): Promise<T> {
-  const uploaded = new Set<string>();
+  const uploaded = new Map<string, BlobRef>();
+  let operation: OffloadOperation | undefined;
+  const attempt = () => withUploaded(uploaded, write);
   for (;;) {
     try {
-      return withUploaded(uploaded, write);
+      return operation ? operation.write(attempt, uploaded.values()) : attempt();
     } catch (err) {
       if (!(err instanceof OffloadRequired) || uploaded.has(err.sha256) || uploaded.size >= MAX_UPLOADS_PER_WRITE)
         throw err;
       try {
-        await storeBlob(
-          db,
-          requireBlobTarget(blobConfigFromEnv(), "put"),
+        operation ??= new OffloadOperation(db);
+        const ref = await operation.upload(
           { name: err.filename, media_type: err.mediaType, data: err.payload },
           options,
         );
+        uploaded.set(ref.sha256, ref);
       } catch (cause) {
         throw new Error(
           `offload: ${err.filename} could not be uploaded, so nothing was written: ` +
             `${cause instanceof Error ? cause.message : String(cause)}`,
         );
       }
-      uploaded.add(err.sha256);
     }
   }
 }
@@ -444,24 +521,22 @@ export async function withArchived<T>(
 /**
  * The offload half of `squad node compact`: in a room that offloads, move
  * stored revisions over the inline ceiling to the encrypted room, one at a
- * time, and return the freed space. Null when the room does not offload. A
+ * time, and return the count archived. Null when the room does not offload. A
  * failure keeps the revisions already moved, and a rerun does the rest.
  */
 export async function archiveNodeRevisions(db: DatabaseSync, options: BlobOptions = {}): Promise<number | null> {
   const policy = offloadPolicy();
   if (!policy.active) return null;
-  const target = requireBlobTarget(blobConfigFromEnv(), "put");
+  const operation = new OffloadOperation(db);
   let archived = 0;
   for (const { card_id, revision } of revisionsOver(db, policy.inlineBytes)) {
-    const candidate = archiveCandidate(db, card_id, revision);
+    const candidate = archiveCandidate(db, card_id, revision, policy.inlineBytes);
     if (!candidate) continue;
-    await storeBlob(
-      db,
-      target,
+    const ref = await operation.upload(
       { name: candidate.filename, media_type: "application/json", data: candidate.payload },
       options,
     );
-    if (archiveRevision(db, candidate)) archived++;
+    if (operation.write(() => archiveRevision(db, candidate), [ref])) archived++;
   }
   if (archived) {
     // Both only return space; a busy room keeps it until a later run.

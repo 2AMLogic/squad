@@ -81,11 +81,11 @@ export class OffloadRequired extends Error {
   }
 }
 
-/** The digests uploaded for the write now running. Writes are synchronous, so one slot suffices. */
-let uploaded: ReadonlySet<string> | null = null;
+/** Digests whose destination-scoped references were checked for the current synchronous write. */
+type UploadedDigests = Pick<ReadonlySet<string>, "has">;
+let uploaded: UploadedDigests | null = null;
 
-/** Run a synchronous write that may rely on the uploads in `digests`. */
-export function withUploaded<T>(digests: ReadonlySet<string>, write: () => T): T {
+export function withUploaded<T>(digests: UploadedDigests, write: () => T): T {
   const previous = uploaded;
   uploaded = digests;
   try {

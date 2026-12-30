@@ -218,19 +218,22 @@ export interface ArchiveCandidate {
   original: string;
   replacement: string;
 }
-/** Stored compact revisions larger than `ceiling` bytes, oldest first; legacy ones are left as written. */
+// Adopted baselines are local history, even when they already use the compact format.
+const ARCHIVABLE_ORIGIN = "origin IN ('created', 'edited')";
+const OVER_CEILING = "LENGTH(CAST(content_json AS BLOB)) > ?";
+/** Candidates larger than `ceiling` bytes, oldest first. */
 export function revisionsOver(db: DatabaseSync, ceiling: number): { card_id: number; revision: number }[] {
   return db
     .prepare(
-      "SELECT card_id, revision FROM node_revisions WHERE LENGTH(CAST(content_json AS BLOB)) > ? ORDER BY card_id, revision",
+      `SELECT card_id, revision FROM node_revisions WHERE ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING} ORDER BY card_id, revision`,
     )
     .all(ceiling)
     .map((row) => ({ card_id: Number(row.card_id), revision: Number(row.revision) }));
 }
-export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number): ArchiveCandidate | null {
+export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number, ceiling: number): ArchiveCandidate | null {
   const row = db
-    .prepare("SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ?")
-    .get(card_id, revision) as { content_json: string } | undefined;
+    .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .get(card_id, revision, ceiling) as { content_json: string } | undefined;
   if (!row) return null;
   let stored: unknown;
   try {
@@ -254,7 +257,7 @@ export function archiveCandidate(db: DatabaseSync, card_id: number, revision: nu
 /** Swap an uploaded revision for its stub, unless it changed meanwhile. */
 export function archiveRevision(db: DatabaseSync, candidate: ArchiveCandidate): boolean {
   const { changes } = db
-    .prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ? AND content_json = ?")
+    .prepare(`UPDATE node_revisions SET content_json = ? WHERE card_id = ? AND revision = ? AND content_json = ? AND ${ARCHIVABLE_ORIGIN}`)
     .run(candidate.replacement, candidate.card_id, candidate.revision, candidate.original);
   return Number(changes) === 1;
 }

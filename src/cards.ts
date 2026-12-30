@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { formatAttachment } from "./handoff.js";
-import { assertInline, storeArtifact, type Artifact } from "./offload.js";
+import { assertInline, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
 
 /**
  * Science Card domain: card types, the phase-transition graph, the SUPPORTED
@@ -279,6 +279,25 @@ export function rowToCard(row: CardRow): Card {
   };
 }
 
+/** Keep an offloaded title's full text on the live card, with a UTF-8 preview in chat. */
+function openingAnnouncement(persona: string, id: number, title: string): string {
+  const label = `${persona} opened science card #${id}`;
+  const policy = offloadPolicy();
+  const available = policy.inlineBytes - Buffer.byteLength(label + ": ");
+  if (!policy.active || Buffer.byteLength(title) <= available) return `${label}: ${title}`;
+
+  const ellipsis = "…";
+  let remaining = available - Buffer.byteLength(ellipsis);
+  if (remaining <= 0) return Buffer.byteLength(label) <= policy.inlineBytes ? label : `#${id}`;
+  let preview = "";
+  for (const character of title) {
+    remaining -= Buffer.byteLength(character);
+    if (remaining < 0) break;
+    preview += character;
+  }
+  return `${label}: ${preview}${ellipsis}`;
+}
+
 /**
  * Create a Science Card in the QUESTION phase and announce it in chat as a
  * system message.
@@ -353,7 +372,7 @@ export function cardCreate(ctx: CardContext, fields: CardCreateFields): Card {
       row.updated_ts,
     );
   row.id = Number(lastInsertRowid);
-  ctx.send(`${ctx.persona} opened science card #${row.id}: ${row.title}`, "system");
+  ctx.send(openingAnnouncement(ctx.persona, row.id, row.title), "system");
   return rowToCard(row);
 }
 

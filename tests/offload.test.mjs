@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -55,16 +56,11 @@ async function mockSafehoused(t) {
   const sockets = [];
   const server = createServer((sock) => {
     sockets.push(sock);
-    let buffer = "";
-    sock.setEncoding("utf8");
+    // Assemble each RPC line once, including the multi-MiB base64 requests.
+    const lines = createInterface({ input: sock });
+    lines.on("error", () => {});
+    lines.on("line", (line) => handle(sock, JSON.parse(line)));
     sock.on("error", () => {});
-    sock.on("data", (chunk) => {
-      buffer += chunk;
-      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-        handle(sock, JSON.parse(buffer.slice(0, nl)));
-        buffer = buffer.slice(nl + 1);
-      }
-    });
   });
   const handle = (sock, req) => {
     requests.push(req);
@@ -213,6 +209,43 @@ test("one reference per content and destination, across concurrent and retried p
   const other = await putBlob(db, blobConfigFromEnv(), path);
   assert.equal(other.deduplicated, false);
   assert.equal(count(db, "blob_refs"), 2);
+});
+
+test("a cached file must be transferable under this daemon's current hello", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const path = file(t, "cached.bin", Buffer.alloc(32));
+  const ref = await putBlob(db, blobConfigFromEnv(), path);
+  const ops = daemon.state.ops;
+  for (const [advertised, limit, expected] of [
+    [ops.filter((op) => op !== "send_file"), 32, /does not advertise/],
+    [ops.filter((op) => op !== "fetch_file"), 32, /does not advertise/],
+    [ops, 31, /over safehoused's limit of 31 bytes/],
+  ]) {
+    daemon.state.ops = advertised;
+    daemon.state.maxFileBytes = limit;
+    await assert.rejects(putBlob(db, blobConfigFromEnv(), path), expected);
+    await assert.rejects(sendWith(db, squad, "cached attachment", [path]), expected);
+  }
+  assert.equal(count(db, "messages"), 0);
+  daemon.state.maxFileBytes = 32;
+  const accepted = await sendWith(db, squad, "cached attachment", [path]);
+  assert.equal(parseHandoff(accepted.body).attachments[0].sha256, ref.sha256);
+  assert.equal(daemon.uploads().length, 1);
+});
+
+test("a cache hit checks the transport recorded for the event", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const path = file(t, "opaque.bin", png("opaque"));
+  const opaque = { ...loadArtifact(path), media_type: "application/octet-stream" };
+  await withOffload(db, () => squad.send("opaque image bytes", "handoff", { files: [opaque] }));
+  assert.equal(db.prepare("SELECT transport FROM blob_refs").get().transport, "file");
+
+  // A fresh path-based put recognizes PNG, but this event still needs fetch_file.
+  daemon.state.ops = ["hello", "send_image", "fetch_media"];
+  await assert.rejects(putBlob(db, blobConfigFromEnv(), path), /does not advertise/);
+  assert.equal(daemon.uploads().length, 1);
 });
 
 test("evidence: text at the ceiling stays inline, one byte above it and binary files are referenced", async (t) => {
@@ -549,6 +582,136 @@ const envFor = (dir, extra = {}) => ({
   SQUAD_OFFLOAD: "1",
   SQUAD_OFFLOAD_INLINE_BYTES: String(CEILING),
   ...extra,
+});
+
+test("a handoff checks all references in the consuming transaction after concurrent writes", async (t) => {
+  for (const change of ["clear", "remove first reference"]) {
+    await t.test(change, async (t) => {
+      const daemon = await mockSafehoused(t);
+      const { db, dir, squad } = room(t, { daemon });
+      const first = Buffer.from([0, 1]);
+      const second = Buffer.from([0, 2]);
+      const args = ["send", "--handoff", "--attach", file(t, "first.bin", first),
+        "--attach", file(t, "second.bin", second), "done"];
+      // The CLI has its own database connection. Modify the room while its
+      // second upload is awaiting the reply, after its first reference exists.
+      daemon.state.ack = (ack) => {
+        if (daemon.uploads().length === 2) {
+          assert.equal(count(db, "blob_refs"), 1);
+          if (change === "clear") squad.clear();
+          else db.prepare("DELETE FROM blob_refs WHERE sha256 = ?").run(sha256(first));
+        }
+        return ack;
+      };
+      const failed = await cli(args, envFor(dir));
+      assert.notEqual(failed.status, 0);
+      assert.match(failed.stderr, change === "clear" ? /room was cleared/ : /reference .* changed/);
+      assert.equal(count(db, "messages"), 0);
+      if (change === "clear") assert.equal(count(db, "blob_refs"), 0);
+
+      const retry = await cli(args, envFor(dir));
+      assert.equal(retry.status, 0, retry.stderr);
+      assert.equal(count(db, "messages"), 1);
+      const { attachments } = parseHandoff(db.prepare("SELECT body FROM messages").get().body);
+      assert.deepEqual(attachments.map((a) => a.sha256), [sha256(first), sha256(second)]);
+      for (const bytes of [first, second]) assert.deepEqual(readStaged(t, await get(db, sha256(bytes))), bytes);
+    });
+  }
+});
+
+test("a handoff stops before sending further bytes when its Matrix destination changes", async (t) => {
+  for (const change of ["configuration", "alias resolution"]) {
+    await t.test(change, async (t) => {
+      const daemon = await mockSafehoused(t);
+      const other = await mockSafehoused(t);
+      other.state.roomId = "!other:example.org";
+      const { db, dir, squad } = room(t, { daemon });
+      daemon.state.ack = (ack) => {
+        if (change === "configuration") {
+          writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: other.socketPath, room: other.state.roomId }));
+        } else {
+          daemon.state.roomId = other.state.roomId;
+        }
+        return ack;
+      };
+      await assert.rejects(sendWith(db, squad, "done", [
+        file(t, "first.bin", Buffer.from([0, 1])), file(t, "second.bin", Buffer.from([0, 2])),
+      ]), /destination changed/);
+      assert.deepEqual(daemon.uploads().map((r) => r.room), [ROOM_ID]);
+      assert.equal(other.uploads().length, 0);
+      assert.equal(count(db, "messages"), 0);
+    });
+  }
+});
+
+test("node compact leaves the adopted revision of an upgraded room local", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, offload: false });
+  const question = "old baseline".repeat(CEILING);
+  const card = squad.cardCreate({ title: "old", question });
+  db.exec("DROP TABLE node_integrations; DROP TABLE node_metadata; DROP TABLE node_revisions; PRAGMA user_version=5");
+  db.close();
+  const migrated = openDb();
+  t.after(() => migrated.close());
+  const baseline = () => migrated.prepare("SELECT origin, content_json FROM node_revisions WHERE card_id = ?").get(card.id);
+  const before = baseline();
+  assert.equal(before.origin, "adopted");
+  assert.equal(JSON.parse(before.content_json).card.question, question);
+  const compact = await cli(["node", "compact"], envFor(dir));
+  assert.equal(compact.status, 0, compact.stderr);
+  assert.equal(JSON.parse(compact.stdout).archived_revisions, 0);
+  assert.deepEqual(baseline(), before);
+  assert.equal(daemon.requests.length, 0);
+});
+
+test("node compact rechecks revision origin before each upload and before replacing its content", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, offload: false });
+  for (const name of ["first", "next", "last"]) squad.cardCreate({ title: name, question: name.repeat(CEILING) });
+  const rows = () => db.prepare("SELECT content_json FROM node_revisions ORDER BY card_id").all();
+  const before = rows();
+  daemon.state.ack = (ack) => {
+    // Both were candidates at selection. One has an upload in flight, and
+    // the next has yet to send any bytes.
+    if (daemon.uploads().length === 1)
+      db.exec("UPDATE node_revisions SET origin = 'adopted' WHERE card_id IN (1, 2)");
+    return ack;
+  };
+  const compact = await cli(["node", "compact"], envFor(dir));
+  assert.equal(compact.status, 0, compact.stderr);
+  assert.equal(JSON.parse(compact.stdout).archived_revisions, 1);
+  assert.deepEqual(daemon.uploads().map((req) => req.filename), ["node-1-snapshot.json", "node-3-snapshot.json"]);
+  const after = rows();
+  assert.deepEqual(after.slice(0, 2), before.slice(0, 2));
+  assert.ok(JSON.parse(after[2].content_json).archived.sha256);
+});
+
+test("positional node create keeps the full question but bounds its announcement in UTF-8 bytes", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon });
+  const title = "問🚀".repeat(150);
+  const create = await cli(["node", "create", title], envFor(dir));
+  assert.equal(create.status, 0, create.stderr);
+  const card = squad.cardGet(1);
+  assert.equal(card.title, title);
+  assert.equal(card.question, title);
+  const revision = await withArchived(db, (bytes) => squad.nodeRevision(1, 1, bytes));
+  assert.equal(revision.content.card.question, title);
+  const messages = db.prepare("SELECT body FROM messages WHERE kind = 'system'").all();
+  assert.equal(messages.length, 1);
+  const prefix = "claude opened science card #1: ";
+  const body = messages[0].body;
+  assert.ok(body.startsWith(prefix));
+  assert.ok(body.endsWith("…"));
+  assert.ok(Buffer.byteLength(body) <= CEILING);
+  const preview = body.slice(prefix.length, -1);
+  assert.ok(preview.length > 0 && title.startsWith(preview));
+
+  const fits = "a".repeat(CEILING - Buffer.byteLength(prefix));
+  const second = await cli(["node", "create", fits], envFor(dir));
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(db.prepare("SELECT body FROM messages ORDER BY id DESC LIMIT 1").get().body,
+    `claude opened science card #2: ${fits}`);
 });
 
 test("the CLI offloads evidence, attachments and snapshots, and reads them back", async (t) => {
