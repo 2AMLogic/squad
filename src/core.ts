@@ -1280,6 +1280,7 @@ export class Squad {
         "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts; " +
           ROOM_TABLES.map((t) => `DELETE FROM ${t};`).join(" "),
       );
+      this.db.exec("UPDATE room_content_generation SET generation = generation + 1");
     });
   }
 
@@ -1431,6 +1432,7 @@ export class Squad {
           this.restoreSafehouseProvenance();
           counts.messages = Number(this.db.prepare("SELECT COUNT(*) AS n FROM main.messages").get()!.n);
         }
+        this.db.exec("UPDATE main.room_content_generation SET generation = generation + 1");
         this.db.exec("COMMIT");
       } catch (err) {
         this.db.exec("ROLLBACK");
