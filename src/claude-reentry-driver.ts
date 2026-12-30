@@ -84,8 +84,7 @@ export function parseClaudeArgs(rest: string[]): AgentOptions {
 }
 
 // One supervisor drives one run at a time per process, so the adapter keeps
-// the latest run's captured result here (the AgentAdapter hooks only get a
-// start time, not the child's output).
+// the latest run's captured result here for classifyRun.
 let lastResult: ClaudeResult = { outcome: "missing", sessionId: null };
 /** Session id of the most recent run that reported one; what `resume` targets. */
 let resumeSessionId: string | null = null;
@@ -120,6 +119,8 @@ export const claudeAdapter: AgentAdapter = {
     buildClaudeArgs({ mode: "resume", prompt, sessionId: resumeSessionId, extraArgs }),
   supportsResume: (bin) => probeHelpFlag(bin, "--resume"),
   run: runClaudeProcess,
-  detectTurnEnd: async () => lastResult.outcome,
-  recordWakeHandle: (persona) => recordWakeHandleBestEffort(persona, "claude", lastResult.sessionId),
+  classifyRun: async (persona) => {
+    recordWakeHandleBestEffort(persona, "claude", lastResult.sessionId);
+    return lastResult.outcome;
+  },
 };

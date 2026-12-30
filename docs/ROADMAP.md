@@ -118,8 +118,8 @@ below). The claude live run is recorded in `docs/supervisor.md`.
 
 ## Next
 
-- **Enable resume for the opencode adapter.** Done when the adapter calls
-  `recordWakeHandle` with `runtime:"opencode"`, `supportsResume` is true, a
+- **Enable resume for the opencode adapter.** Done when `classifyRun` records
+  the verified session id with `runtime:"opencode"`, `supportsResume` is true, a
   shim test covers a `--session <id>` re-entry, and the `supervisor.md`
   "### opencode" section names the version and date of a completed live turn.
   Waits on: #265. The session id source is known; the Builder issue is filed
