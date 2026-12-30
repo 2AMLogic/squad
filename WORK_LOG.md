@@ -9,6 +9,11 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #509**: fix(waker): keep watermarks across quiet-gap resets and retire finished wake pids
+- **Issue #508** (closed): Preserve wokenThrough and wokenReview watermarks across quiet-gap TTL resets and fix EPERM in-flight check in squad waker
+
 ### 2026-12-29
 
 - **PR #506**: fix(agent): see agy's stderr help in the antigravity resume probe
