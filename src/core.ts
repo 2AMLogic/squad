@@ -1411,13 +1411,16 @@ export class Squad {
         for (const t of sourceRoomTables) {
           // A table that has gained columns since is copied by name, leaving
           // the new ones at their defaults (v13 blob_refs has no transport).
+          // The backup is untrusted, so only this build's own column names
+          // reach the SQL text.
           let columns = "*";
           let into: string = t;
           if (t === "blob_refs") {
-            columns = this.db
-              .prepare(`PRAGMA import_src.table_info(${t})`)
-              .all()
-              .map((column) => `"${column.name}"`)
+            const names = (schema: string) =>
+              this.db.prepare(`PRAGMA ${schema}.table_info(blob_refs)`).all().map((column) => String(column.name));
+            const source = new Set(names("import_src"));
+            columns = names("main")
+              .filter((name) => source.has(name))
               .join(", ");
             into = `${t} (${columns})`;
           }

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -500,6 +500,28 @@ test("mixed references and archived revisions survive export, import and clear; 
   assert.ok(readStaged(t, await get(reopened, sha256(image))).equals(image));
   const put = await putBlob(reopened, blobConfigFromEnv(), file(t, "after.bin", "after upgrade"));
   assert.equal(put.transport, "file");
+});
+
+test("import never puts a backup's column names into SQL", async (t) => {
+  const source = room(t, { offload: false });
+  const backup = join(scratch(t), "backup.db");
+  await source.squad.exportRoom(backup);
+  const planted = join(scratch(t), "planted.db");
+  // Unescaped, this name closes the column list, completes the INSERT (nine
+  // values: the eight columns plus the repeated `sha256`) and runs the ATTACH.
+  const hostile =
+    `sha256") SELECT 1, 1, 1, 1, 1, 1, 1, 1, 1 WHERE 0; ` + `ATTACH DATABASE '${planted}' AS planted; --`;
+  const crafted = new DatabaseSync(backup);
+  crafted.exec(`ALTER TABLE blob_refs ADD COLUMN "${hostile.replaceAll('"', '""')}" TEXT`);
+  crafted
+    .prepare("INSERT INTO blob_refs (sha256, room_id, event_id, size, content_type, filename, created_ts) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run("a".repeat(64), ROOM_ID, "$e1", 1, "image/png", "i.png", "2026-01-01T00:00:00.000Z");
+  crafted.close();
+
+  const dest = room(t, { offload: false });
+  const counts = dest.squad.importRoom(backup);
+  assert.equal(existsSync(planted), false);
+  assert.equal(counts.blob_refs, 1);
 });
 
 /** Run the CLI without blocking the event loop the mock daemon answers on. */
