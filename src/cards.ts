@@ -1,4 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
+import { formatAttachment } from "./handoff.js";
+import { assertInline, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
 
 /**
  * Science Card domain: card types, the phase-transition graph, the SUPPORTED
@@ -277,6 +279,25 @@ export function rowToCard(row: CardRow): Card {
   };
 }
 
+/** Keep an offloaded title's full text on the live card, with a UTF-8 preview in chat. */
+function openingAnnouncement({ db, persona }: CardContext, id: number, title: string): string {
+  const label = `${persona} opened science card #${id}`;
+  const policy = offloadPolicy(db);
+  const available = policy.inlineBytes - Buffer.byteLength(label + ": ");
+  if (!policy.active || Buffer.byteLength(title) <= available) return `${label}: ${title}`;
+
+  const ellipsis = "…";
+  let remaining = available - Buffer.byteLength(ellipsis);
+  if (remaining <= 0) return Buffer.byteLength(label) <= policy.inlineBytes ? label : `#${id}`;
+  let preview = "";
+  for (const character of title) {
+    remaining -= Buffer.byteLength(character);
+    if (remaining < 0) break;
+    preview += character;
+  }
+  return `${label}: ${preview}${ellipsis}`;
+}
+
 /**
  * Create a Science Card in the QUESTION phase and announce it in chat as a
  * system message.
@@ -351,7 +372,7 @@ export function cardCreate(ctx: CardContext, fields: CardCreateFields): Card {
       row.updated_ts,
     );
   row.id = Number(lastInsertRowid);
-  ctx.send(`${ctx.persona} opened science card #${row.id}: ${row.title}`, "system");
+  ctx.send(openingAnnouncement(ctx, row.id, row.title), "system");
   return rowToCard(row);
 }
 
@@ -566,7 +587,9 @@ export function cardTransition(ctx: CardContext, id: number, toPhase: CardPhase,
 /**
  * Adds an evidence item to a card and announces it in chat as a system
  * message. Requires a `type` from the fixed enum and non-empty
- * `provenance`; rejects otherwise.
+ * `provenance`; rejects otherwise. A supplied `file` takes the place of
+ * `body` (#455): its text when small enough to keep inline, else an
+ * `Attachment:` line naming the offloaded bytes by digest.
  */
 export function cardEvidenceAdd(
   ctx: CardContext,
@@ -574,6 +597,7 @@ export function cardEvidenceAdd(
   type: EvidenceType,
   provenance: string,
   body?: string | null,
+  file?: Artifact,
 ): CardEvidence {
   if (!EVIDENCE_TYPES.includes(type)) {
     throw new Error(`invalid evidence type "${type}" (must be one of ${EVIDENCE_TYPES.join(", ")})`);
@@ -583,6 +607,13 @@ export function cardEvidenceAdd(
   }
   const card = ctx.db.prepare("SELECT id FROM science_cards WHERE id = ?").get(cardId);
   if (!card) throw new Error(`no science card with id ${cardId}`);
+  if (file) {
+    if (body != null) throw new Error("evidence takes either a body or a file, not both");
+    const stored = storeArtifact(ctx.db, file);
+    body = stored.text ?? formatAttachment(stored);
+  } else if (body != null) {
+    assertInline(offloadPolicy(ctx.db), "evidence body", body);
+  }
   const ts = now();
   const { lastInsertRowid } = ctx.db
     .prepare(

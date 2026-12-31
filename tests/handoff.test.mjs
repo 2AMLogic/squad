@@ -695,7 +695,7 @@ test("squad send --handoff stores a handoff and prints it; --help and a bad flag
 
   assert.match(
     run(repo, ["send", "--help"], alice).stdout,
-    /squad send --handoff \[--title <text>\] \[--artifact <path>\]\.\.\. <text\.\.\.>/,
+    /squad send --handoff \[--title <text>\] \[--artifact <path>\]\.\.\. \[--attach <path>\]\.\.\. <text\.\.\.>/,
   );
   assert.match(run(repo, ["help"], alice).stdout, /squad send --handoff /);
 
@@ -873,7 +873,7 @@ test("MCP: squad_send with kind 'handoff' stores a handoff and squad_join return
     const tool = (await reader.listTools()).tools.find((t) => t.name === "squad_send");
     assert.deepEqual(
       Object.keys(tool.inputSchema.properties).sort(),
-      ["artifacts", "body", "kind", "reply_to", "title"],
+      ["artifacts", "attachments", "body", "kind", "reply_to", "title"],
     );
     assert.deepEqual(tool.inputSchema.required, ["body"]);
 

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 
-import { openDb, openDbReadOnly, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
+import { openDb, openDbReadOnly, ROOM_TABLES, DEFAULT_SCHEMA_VERSION } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import { pruneRoom } from "../dist/retention.js";
 import { formatWait, runWait, WAIT_EXIT } from "../dist/wait.js";
@@ -2083,7 +2083,7 @@ test("restoring a room export preserves inbound provenance for relay and later d
   await squad.exportRoom(legacyPath);
   const legacySnapshot = new DatabaseSync(legacyPath);
   try {
-    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, 13,
+    assert.equal(legacySnapshot.prepare("PRAGMA user_version").get().user_version, DEFAULT_SCHEMA_VERSION,
       "a v11 importer must reject a backup carrying Matrix provenance");
     legacySnapshot.exec("PRAGMA user_version = 11");
     legacySnapshot.exec("ALTER TABLE safehouse_events DROP COLUMN redacted");
@@ -2206,7 +2206,7 @@ test("opening an existing room database that predates safehouse_events adds the 
   inspected.close();
   const reopened = openDb();
   t.after(() => reopened.close());
-  assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+  assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, DEFAULT_SCHEMA_VERSION);
   assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "existing local history");
   const cols = reopened.prepare("PRAGMA table_info(safehouse_events)").all().map((c) => c.name);
   assert.ok(cols.includes("remote_event_id"));

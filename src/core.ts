@@ -19,16 +19,21 @@ import { resolveIntegration, validateIntegration, type IntegrationInput, type In
 import type { AgentIdentity } from "./identity.js";
 import * as sessions from "./sessions.js";
 import type { IdentityCollision, LeaveResult, Member, PersonaRequestResult, Session } from "./sessions.js";
+import { assertInline, fitHandoff, offloadPolicy, storeArtifact, type Artifact } from "./offload.js";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  BLOB_REF_COLUMNS,
   canonicalRoomDir,
+  DEFAULT_SCHEMA_VERSION,
   immediate,
   READABLE_SCHEMA_VERSIONS,
   ROOM_TABLES,
   ROOM_TABLES_BEFORE_BLOB_REFS,
+  SCHEMA_VERSION,
+  syncBlobSchema,
 } from "./db.js";
 import * as board from "./board.js";
 import * as deliveries from "./deliveries.js";
@@ -72,6 +77,7 @@ import {
   DEFAULT_JOIN_HANDOFFS,
   MAX_JOIN_HANDOFFS,
   formatHandoff,
+  MAX_HANDOFF_ARTIFACTS,
   hasHandoffFields,
   parseHandoff,
   type HandoffFields,
@@ -379,8 +385,8 @@ export class Squad {
   }
 
   /** One revision's original content, including the evidence and transitions the card had reached; a pure read like `nodeGet`. */
-  nodeRevision(id: number, revision: number) {
-    return nodes.nodeRevision(this.nodeContext(), id, revision);
+  nodeRevision(id: number, revision: number, archived?: Buffer) {
+    return nodes.nodeRevision(this.nodeContext(), id, revision, archived);
   }
 
   /** Rewrites the full snapshots older builds stored into the compact form and returns the freed space to the filesystem (#378). */
@@ -693,11 +699,32 @@ export class Squad {
    * table's last message overall, so two different personas posting the same
    * body never collapse into each other's row.
    */
-  send(body: string, kind: MessageKind = "chat", handoff?: HandoffFields): Message {
-    if (kind !== "handoff" && hasHandoffFields(handoff)) {
-      throw new Error("squad send: title and artifacts are only allowed when kind is 'handoff'");
+  send(
+    body: string,
+    kind: MessageKind = "chat",
+    handoff?: Omit<HandoffFields, "attachments"> & { files?: readonly Artifact[]; attachments?: never },
+  ): Message {
+    const { files, attachments, ...fields } = handoff ?? {};
+    if (attachments != null)
+      throw new Error("squad send: supply attachment files through 'files' so their contents can be checked for this room");
+    if (kind !== "handoff" && (hasHandoffFields(fields) || files !== undefined)) {
+      throw new Error("squad send: title, artifacts and attachments are only allowed when kind is 'handoff'");
     }
-    const storedBody = kind === "handoff" ? formatHandoff(body, handoff) : body;
+    let storedBody = kind === "handoff" ? formatHandoff(body, fields) : body;
+    if (kind === "handoff") {
+      // Offload limits apply before anything is written (#455): a file that
+      // still has to be uploaded stops the send here.
+      const policy = offloadPolicy(this.db);
+      assertInline(policy, "handoff body", body);
+      if (files?.length) {
+        if (files.length > MAX_HANDOFF_ARTIFACTS)
+          throw new Error(`handoff accepts at most ${MAX_HANDOFF_ARTIFACTS} attachments`);
+        const records = files.map((file) => storeArtifact(this.db, file, policy));
+        storedBody = fitHandoff(this.db, files, records, policy, (attachments) =>
+          formatHandoff(body, { ...fields, attachments }),
+        );
+      }
+    }
     this.touch();
     const ts = now();
     if (kind === "system") {
@@ -1230,10 +1257,16 @@ export class Squad {
   }
 
   /** Adds an evidence item to a card; see `cards.cardEvidenceAdd`. */
-  cardEvidenceAdd(cardId: number, type: EvidenceType, provenance: string, body?: string | null): CardEvidence {
+  cardEvidenceAdd(
+    cardId: number,
+    type: EvidenceType,
+    provenance: string,
+    body?: string | null,
+    file?: Artifact,
+  ): CardEvidence {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body);
+      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body, file);
       recordNodeRevision(this.db, cardId, this.persona, this.sessionId, "edited");
       return result;
     });
@@ -1320,8 +1353,9 @@ export class Squad {
    *    import is not a merge; run `squad clear` first
    *
    * On success, rows from the source version's room tables are copied with their ids.
-   * Image references (blob_refs) travel with the room like any other table;
-   * a v11 or v12 export predates them and imports with no references.
+   * Blob references (blob_refs) travel with the room like any other table;
+   * a v11 or v12 export predates them and imports with no references, and a
+   * v13 export's references are all images.
    * Safehouse provenance in the export is restored and known Matrix
    * redactions are reapplied. SQLite's AUTOINCREMENT bookkeeping picks up from the
    * imported max id per table, so a post-import `squad send` etc. can never
@@ -1363,7 +1397,7 @@ export class Squad {
       );
       // SQLite backs up the whole database. An older build can leave newer
       // tables on disk even after clearing all the room state it recognizes.
-      const sourceRoomTables = srcVersion < 13 ? ROOM_TABLES_BEFORE_BLOB_REFS : ROOM_TABLES;
+      const sourceRoomTables = srcVersion < DEFAULT_SCHEMA_VERSION ? ROOM_TABLES_BEFORE_BLOB_REFS : ROOM_TABLES;
       const requiredTables = [
         ...sourceRoomTables,
         ...(srcVersion >= 12 ? ["safehouse_events"] : []),
@@ -1372,25 +1406,37 @@ export class Squad {
       if (missing.length > 0) {
         throw new Error(`squad import: ${srcPath} is not a squad export (missing table(s): ${missing.join(", ")})`);
       }
-      const existing = ROOM_TABLES.map((t) => ({
-        table: t,
-        n: (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n,
-      })).filter((c) => c.n > 0);
-      if (existing.length > 0) {
-        throw new Error(
-          "squad import: refusing to import into a non-empty room " +
-            `(${existing.map((c) => `${c.table}: ${c.n}`).join(", ")}) -- run 'squad clear' first`,
-        );
-      }
-      const counts: Record<string, number> = Object.fromEntries(ROOM_TABLES.map((t) => [t, 0]));
-      this.db.exec("BEGIN");
-      try {
+      return immediate(this.db, () => {
+        const existing = ROOM_TABLES.map((t) => ({
+          table: t,
+          n: (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n,
+        })).filter((c) => c.n > 0);
+        if (existing.length > 0) {
+          throw new Error(
+            "squad import: refusing to import into a non-empty room " +
+              `(${existing.map((c) => `${c.table}: ${c.n}`).join(", ")}) -- run 'squad clear' first`,
+          );
+        }
+        const counts: Record<string, number> = Object.fromEntries(ROOM_TABLES.map((t) => [t, 0]));
+        if (srcVersion === SCHEMA_VERSION) syncBlobSchema(this.db, true);
         // Start the derived FTS5 indexes clean so the AFTER INSERT triggers
         // populate them cleanly even if stale index entries survived an empty
         // room.
         this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of sourceRoomTables) {
-          this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
+          // Use only trusted names. A v13 image gets the v14 transport default.
+          if (t === "blob_refs") {
+            // An older writable open can stamp a v14 table v13. Never silently
+            // discard the transport from such a backup.
+            const hasTransport = this.db.prepare("PRAGMA import_src.table_info(blob_refs)").all()
+              .some((column) => column.name === "transport");
+            if (hasTransport !== (srcVersion === SCHEMA_VERSION))
+              throw new Error(`squad import: blob_refs does not match the backup's schema v${srcVersion}`);
+            const columns = srcVersion === SCHEMA_VERSION ? `${BLOB_REF_COLUMNS}, transport` : BLOB_REF_COLUMNS;
+            this.db.exec(`INSERT INTO main.blob_refs (${columns}) SELECT ${columns} FROM import_src.blob_refs`);
+          } else {
+            this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
+          }
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }
         if (srcTables.has("safehouse_events")) {
@@ -1398,12 +1444,8 @@ export class Squad {
           counts.messages = Number(this.db.prepare("SELECT COUNT(*) AS n FROM main.messages").get()!.n);
         }
         this.db.exec("UPDATE main.room_content_generation SET generation = generation + 1");
-        this.db.exec("COMMIT");
-      } catch (err) {
-        this.db.exec("ROLLBACK");
-        throw err;
-      }
-      return counts;
+        return counts;
+      });
     } finally {
       this.db.exec("DETACH DATABASE import_src");
     }

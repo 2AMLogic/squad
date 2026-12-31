@@ -13,7 +13,7 @@ import { join } from "node:path";
 // the CLI's `export`/`import` subcommands call) rather than the CLI, so
 // assertions can inspect row counts/content precisely.
 
-const { openDb, openDbReadOnly, ROOM_TABLES, SCHEMA_VERSION } = await import("../dist/db.js");
+const { openDb, openDbReadOnly, ROOM_TABLES, DEFAULT_SCHEMA_VERSION, SCHEMA_VERSION } = await import("../dist/db.js");
 const { Squad, receiveCrossRoomRequest } = await import("../dist/core.js");
 
 const tmpDirs = [];
@@ -311,7 +311,7 @@ test("import rejects a schema-9 export (pre-session_id messages) with the clear 
   const dest = freshRoom("claude");
   assert.throws(
     () => dest.squad.importRoom(exportPath),
-    /schema version mismatch \(export is v9, this squad build expects v11 or v12 or v13\)/,
+    /schema version mismatch \(export is v9, this squad build expects v11 or v12 or v13 or v14\)/,
   );
   for (const t of ROOM_TABLES) {
     assert.equal(dest.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n, 0, `${t} untouched after rejected import`);
@@ -438,7 +438,7 @@ test("image references are room state: clear empties them, they travel alone, an
   assert.deepEqual(dest.squad.importRoom(path), counts);
 });
 
-test("opening a v12 room adds blob_refs and stamps v13 without touching its rows; only v11 to v13 are readable", () => {
+test("opening a v12 room adds blob_refs and stamps v13 without touching its rows; only v11 to v14 are readable", () => {
   const { db } = freshRoom("claude");
   db.prepare("INSERT INTO messages (sender, kind, body, ts) VALUES ('claude', 'chat', 'older room', '2026-01-01T00:00:00.000Z')").run();
   db.exec("DROP TABLE blob_refs; PRAGMA user_version = 12");
@@ -449,7 +449,7 @@ test("opening a v12 room adds blob_refs and stamps v13 without touching its rows
   v12.close();
   const reopened = openDb();
   try {
-    assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+    assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, DEFAULT_SCHEMA_VERSION);
     assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "older room");
     assert.equal(reopened.prepare("SELECT COUNT(*) AS n FROM blob_refs").get().n, 0);
     for (const version of [10, SCHEMA_VERSION + 1]) {

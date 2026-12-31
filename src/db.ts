@@ -1,4 +1,5 @@
 import { adoptNodes } from "./nodes.js";
+import { offloadPolicy } from "./offload.js";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import {
@@ -16,8 +17,8 @@ import { pathToFileURL } from "node:url";
  * new column via an `ensure*Column()` migration in openDb()) -- either kind
  * of change can make `Squad.importRoom()`'s `INSERT INTO t SELECT * FROM t2`
  * fail (a positional insert requires matching column counts) or silently
- * misalign columns. Stamped into every db via `PRAGMA user_version` in
- * openDb(), and checked by `Squad.importRoom()` (src/core.ts) to refuse
+ * misalign columns. The room's actual schema is stamped via `PRAGMA user_version`
+ * and checked by `Squad.importRoom()` (src/core.ts) to refuse
  * importing an export produced by an incompatible squad build with a clear
  * error rather than a raw SQLite error or silently corrupting state. The
  * migration strategy for *this* build's own schema stays the existing
@@ -25,6 +26,13 @@ import { pathToFileURL } from "node:url";
  * `ALTER TABLE ADD COLUMN` migrations (new columns on an existing table)
  * below -- this version number exists purely as an export/import
  * compatibility check, not a migration-ordering mechanism.
+ *
+ * 13 -> 14 (#455): `blob_refs` gained `transport`, so a reference says whether
+ * the image or the file RPCs read it, its media type is no longer limited to
+ * images, and a node revision may name an archived snapshot in place of its
+ * card fields. A v13 importer would misread both. A v13 backup or room holds
+ * image references alone and is still read here. Only a room with active
+ * offload upgrades to v14. Disabling offload leaves its existing data readable.
  *
  * 12 -> 13 (#454): backups carry `blob_refs`, the content-addressed
  * references to images put in the room's Safehouse room. A v12 importer would
@@ -40,8 +48,9 @@ import { pathToFileURL } from "node:url";
  * route_deliveries joined ROOM_TABLES. Room state, so they travel with an
  * export; a v10 export is refused by import like any other version mismatch.
  */
-export const SCHEMA_VERSION = 13;
-export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, SCHEMA_VERSION];
+export const DEFAULT_SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
+export const READABLE_SCHEMA_VERSIONS: readonly number[] = [11, 12, DEFAULT_SCHEMA_VERSION, SCHEMA_VERSION];
 
 /**
  * Parses an env var as a non-negative finite number, falling back to
@@ -106,6 +115,23 @@ export const ROOM_TABLES = [
 export const ROOM_TABLES_BEFORE_BLOB_REFS: readonly string[] = ROOM_TABLES.filter(
   (table) => table !== "blob_refs",
 );
+
+/** Trusted column lists for the rebuild and for copying untrusted backups. */
+export const BLOB_REF_COLUMNS = "sha256, room_id, event_id, size, content_type, filename, created_ts";
+function blobRefsSchema(version: number): string {
+  const imageOnly = version === DEFAULT_SCHEMA_VERSION;
+  return `(
+  sha256 TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  content_type TEXT NOT NULL${imageOnly ? " CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif'))" : ""},
+  filename TEXT NOT NULL,
+  created_ts TEXT NOT NULL,
+  ${imageOnly ? "" : "transport TEXT NOT NULL DEFAULT 'image' CHECK (transport IN ('image', 'file')),"}
+  PRIMARY KEY (room_id, sha256)
+)`;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS steward_reminders (
@@ -508,23 +534,14 @@ CREATE TRIGGER IF NOT EXISTS relay_message_identity_deleted AFTER DELETE ON mess
 BEGIN
   DELETE FROM relay_message_identities WHERE message_id = OLD.id;
 END;
--- References to images put in the room's Safehouse room (#454), one per
--- content hash per destination: what squad blob get reads to fetch the bytes.
--- Only the digest, the length, the media type, the name sent and the durable
--- Matrix locator are stored; the bytes live in the encrypted room and are
--- never inlined here. (room_id, sha256) is the primary key, so a repeated or
--- racing put keeps the first committed reference. Room state, so it travels
--- with an export and is emptied by clear.
-CREATE TABLE IF NOT EXISTS blob_refs (
-  sha256 TEXT NOT NULL,
-  room_id TEXT NOT NULL,
-  event_id TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
-  filename TEXT NOT NULL,
-  created_ts TEXT NOT NULL,
-  PRIMARY KEY (room_id, sha256)
-);
+-- References to bytes put in the room's Safehouse room (#454, #455), one per
+-- content hash per destination: what squad blob get reads to fetch them.
+-- Only the digest, the length, the media type, the name sent, the durable
+-- Matrix locator and the RPC pair that reads it are stored; the bytes live in
+-- the encrypted room and are never inlined here. (room_id, sha256) is the
+-- primary key, so a repeated or racing put keeps the first committed
+-- reference. Room state, so it travels with an export and is emptied by clear.
+CREATE TABLE IF NOT EXISTS blob_refs ${blobRefsSchema(DEFAULT_SCHEMA_VERSION)};
 -- Local to this database. Copies inherit the same origin even when their
 -- inode changes. Keep it outside ROOM_TABLES so clear/import preserve it.
 CREATE TABLE IF NOT EXISTS database_origin AS SELECT hex(randomblob(16)) AS id;
@@ -733,6 +750,29 @@ export function squadDir(): string {
 
 export function dbPath(): string {
   return join(squadDir(), "squad.db");
+}
+
+interface RoomConfigLocation {
+  dir: string;
+  database?: { path: string; file: BigIntStats };
+}
+const roomConfigLocations = new WeakMap<DatabaseSync, RoomConfigLocation>();
+
+/** Read room settings next to the database this connection will write, including after an await. */
+export function roomConfigDir(db: DatabaseSync): string {
+  let room = roomConfigLocations.get(db);
+  if (!room) {
+    // Pin library-supplied connections on first use. An in-memory database
+    // takes its settings from the room selected then.
+    const path = db.prepare("PRAGMA database_list").get()?.file;
+    room = typeof path === "string" && path
+      ? { dir: dirname(path), database: { path, file: statSync(path, { bigint: true }) } }
+      : { dir: canonicalRoomDir(squadDir()) };
+    roomConfigLocations.set(db, room);
+  }
+  if (room.database && !sameFile(room.database.file, databaseFileStat(room.database.path)))
+    throw new Error("the room database moved or was replaced; reopen the room and retry");
+  return room.dir;
 }
 
 // Match SQLite's default file mode when creating squad.db ahead of SQLite.
@@ -1222,6 +1262,56 @@ function ensureWakeHandlesRuntimeCheck(db: DatabaseSync): void {
   }
 }
 
+function blobRefsVersion(db: DatabaseSync): number {
+  const columns = db.prepare("PRAGMA main.table_info(blob_refs)").all();
+  if (!columns.length) throw new Error("missing blob_refs table");
+  return columns.some((column) => column.name === "transport") ? SCHEMA_VERSION : DEFAULT_SCHEMA_VERSION;
+}
+
+/** SQLite cannot alter a CHECK. Swap the table and stamp it under the same write lock. */
+function rebuildBlobRefs(db: DatabaseSync, version: number): void {
+  db.exec(`
+    CREATE TABLE main.blob_refs_new ${blobRefsSchema(version)};
+    INSERT INTO main.blob_refs_new (${BLOB_REF_COLUMNS}) SELECT ${BLOB_REF_COLUMNS} FROM main.blob_refs;
+    DROP TABLE main.blob_refs;
+    ALTER TABLE main.blob_refs_new RENAME TO blob_refs;
+    PRAGMA main.user_version = ${version};
+  `);
+}
+
+/** Run under the write lock. A running MCP server can see a new opt-in after open. */
+export function syncBlobSchema(db: DatabaseSync, requireV14 = false): void {
+  const version = blobRefsVersion(db);
+  if (version === DEFAULT_SCHEMA_VERSION && offloadPolicy(db).active) {
+    rebuildBlobRefs(db, SCHEMA_VERSION);
+    return;
+  }
+  if (requireV14 && version === DEFAULT_SCHEMA_VERSION)
+    throw new Error(
+      "This room uses schema v13. Enable offload with SQUAD_OFFLOAD=1 or offload.json and " +
+        "configure a Safehouse target to use file references or import a v14 backup.",
+    );
+  if (db.prepare("PRAGMA user_version").get()!.user_version !== version)
+    db.exec(`PRAGMA user_version = ${version}`);
+}
+
+/** Restore the exact v13 image table only when the older build can read every record. */
+export function downgradeToV13(db: DatabaseSync): void {
+  immediate(db, () => {
+    if (offloadPolicy(db).active)
+      throw new Error("squad downgrade: disable offload first (SQUAD_OFFLOAD=0 or offload.json)");
+    const version = db.prepare("PRAGMA user_version").get()!.user_version;
+    if (version !== blobRefsVersion(db))
+      throw new Error("squad downgrade: expected a v13 or v14 room with a matching blob_refs table");
+    if (version === DEFAULT_SCHEMA_VERSION) return;
+    if (db.prepare("SELECT 1 FROM main.blob_refs WHERE transport <> 'image' LIMIT 1").get())
+      throw new Error("squad downgrade: v13 cannot preserve file references. Keep this room on v14.");
+    if (db.prepare("SELECT 1 FROM main.node_revisions WHERE json_extract(content_json, '$.archived') IS NOT NULL LIMIT 1").get())
+      throw new Error("squad downgrade: v13 cannot read archived node revisions. Keep this room on v14.");
+    rebuildBlobRefs(db, DEFAULT_SCHEMA_VERSION);
+  });
+}
+
 function prepareRoomPath(): string {
   if (!warnedRoomSplit) {
     warnedRoomSplit = true;
@@ -1297,7 +1387,11 @@ function openRoomDatabase(
   // SQLite uses the resolved filename for its sidecars. Use the same paths
   // for the snapshot, cleanup and lock, including when CLI uses the target
   // directly and MCP reaches it through a symlink.
-  const resolvedPath = realpathSync(path);
+  // Pin the directory that supplied the room settings. If only squad.db is
+  // a symlink, those settings are still beside the link.
+  const dir = realpathSync(dirname(path));
+  const roomPath = join(dir, basename(path));
+  const resolvedPath = realpathSync(roomPath);
   const statePath = `${resolvedPath}-state`;
   const sidecarPaths = walPaths(resolvedPath);
   const assertCurrent = () => {
@@ -1381,6 +1475,7 @@ function openRoomDatabase(
     assertCurrent();
     db = new DatabaseSync(resolvedPath);
     assertCurrent();
+    roomConfigLocations.set(db, { dir, database: { path: roomPath, file } });
     initialize(db);
     const sidecars = sidecarPaths.map((path) => ({ path, file: databaseFileStat(path) }));
     assertCurrent();
@@ -1409,14 +1504,8 @@ function openRoomDatabase(
 }
 
 /**
- * Bring an open room database up to this build's schema. Every open of a db by
- * the current build stamps it current: SCHEMA's migration strategy is
- * additive-only (CREATE TABLE IF NOT EXISTS, plus the narrow ALTER TABLE ADD
- * COLUMN migrations like ensureMessagesOccurrencesColumn() for columns added to
- * an existing table), so once this build has opened a db it *is*
- * SCHEMA_VERSION, regardless of what it was stamped as before. The pragma
- * exists for export/import compatibility checks (Squad.importRoom(),
- * src/core.ts), not to gate opening a db directly.
+ * Bring an open room up to the default schema, or v14 for active offload.
+ * An existing v14 room keeps its file references even after offload is disabled.
  *
  * The search index (SEARCH_SCHEMA) is created last, against the finished
  * schema: opening a room only makes its objects exist. Filling it is left to
@@ -1438,7 +1527,7 @@ function migrateDb(db: DatabaseSync): void {
   ensureWakeHandlesRuntimeCheck(db);
   adoptNodes(db);
   db.exec(SEARCH_SCHEMA);
-  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  immediate(db, () => syncBlobSchema(db));
 }
 
 /**
@@ -1505,6 +1594,15 @@ export function roomDirForPath(path: string): string | null {
  * one is migrated additively exactly as openDb() would on its own next open.
  */
 export function openExistingRoom(dir: string): DatabaseSync {
+  return openExistingRoomWith(dir, migrateDb);
+}
+
+/** Open the existing room with the usual file and WAL checks, without first migrating it. */
+export function downgradeRoomToV13(dir: string): void {
+  openExistingRoomWith(dir, downgradeToV13).close();
+}
+
+function openExistingRoomWith(dir: string, initialize: (db: DatabaseSync) => void): DatabaseSync {
   const path = join(dir, "squad.db");
   const file = databaseFileStat(path);
   if (file === null)
@@ -1518,7 +1616,7 @@ export function openExistingRoom(dir: string): DatabaseSync {
           `the squad room at ${dir} uses schema v${version}, newer than this build's v${SCHEMA_VERSION}; ` +
             "upgrade squad before routing into it",
         );
-      migrateDb(db);
+      initialize(db);
     }).db;
   } catch (err) {
     if (err instanceof Error && /schema v\d+, newer/.test(err.message)) throw err;

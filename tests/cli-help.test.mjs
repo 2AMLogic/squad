@@ -51,6 +51,7 @@ const DOCUMENTED = [
   "bank",
   "integration",
   "doctor",
+  "downgrade",
   "heal",
   "wake-handle",
   "path",

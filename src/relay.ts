@@ -5,7 +5,7 @@ import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
 import type { MessageKind } from "./core.js";
-import { immediate, squadDir } from "./db.js";
+import { immediate, roomConfigDir, squadDir } from "./db.js";
 import { formatHandoff } from "./handoff.js";
 import { queueDeferred, withSafehouseInbox, type DeferredEnvelope } from "./safehouse-inbox.js";
 
@@ -376,8 +376,8 @@ const SAFEHOUSE_TARGET_PREFIX = "safehouse:";
 export function safehouseConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<SafehouseRelayConfig> = {},
+  dir: string = squadDir(),
 ): SafehouseRelayConfig | null {
-  const dir = squadDir();
   const file = readSafehouseFile(dir);
   const socket = env.SQUAD_RELAY_SAFEHOUSE_SOCKET?.trim() || file.socket;
   const room = env.SQUAD_RELAY_SAFEHOUSE_ROOM?.trim() || file.room;
@@ -975,6 +975,8 @@ const overlongReplyLine = (): SafehouseRequestError =>
 export class SafehouseConnection {
   private readonly socket: Socket;
   private buffer = "";
+  /** The accepted `hello` reply, which advertises what this daemon can do. */
+  hello: SafehouseReply = {};
   /** The first thing that went wrong; every later request reports it. */
   private failure: Error | null = null;
   private pending: {
@@ -1035,6 +1037,7 @@ export class SafehouseConnection {
         `relay: safehoused rejected persona "${config.persona}": ${hello.error ?? "no reason given"}`,
       );
     }
+    connection.hello = hello;
     return connection;
   }
 
@@ -1941,10 +1944,11 @@ export async function opportunisticSafehouseSync(
 ): Promise<SafehouseSyncOutcome> {
   let config: SafehouseRelayConfig | null;
   try {
-    config = safehouseConfigFromEnv(options.env ?? process.env, {
-      timeoutMs: SAFEHOUSE_SYNC_TIMEOUT_MS,
-      ...options.overrides,
-    });
+    config = safehouseConfigFromEnv(
+      options.env ?? process.env,
+      { timeoutMs: SAFEHOUSE_SYNC_TIMEOUT_MS, ...options.overrides },
+      roomConfigDir(db),
+    );
   } catch (err) {
     return syncFailure(emptySync(), null, err);
   }
@@ -1990,10 +1994,16 @@ export function opportunisticRelay(
     },
     {
       name: "safehouse" as const,
-      read: () => safehouseConfigFromEnv(env, options.overrides?.safehouse),
+      // The database's own room: the selector may have moved since it was opened.
+      read: () => safehouseConfigFromEnv(env, options.overrides?.safehouse, roomConfigDir(db)),
       disabled: "safehouse relay disabled",
     },
   ];
+  try {
+    roomConfigDir(db); // pin it now, while the selector still names this database
+  } catch {
+    // reported by the first pass
+  }
   const warned = { otlp: false, safehouse: false };
   let scheduled = false,
     running = false,
