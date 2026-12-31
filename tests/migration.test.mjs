@@ -415,7 +415,7 @@ test("opening a pre-relay squad.db adds relay_cursors without disturbing the roo
 
 test("opening a schema-10 squad.db adds the routing tables; legacy messages stay local and unrouted", async () => {
   const { Squad } = await import("../dist/core.js");
-  const { SCHEMA_VERSION } = await import("../dist/db.js");
+  const { DEFAULT_SCHEMA_VERSION } = await import("../dist/db.js");
   const dir = mkdtempSync(join(tmpdir(), "squad-migration-routing-"));
   const dbFile = join(dir, "squad.db");
   try {
@@ -442,7 +442,7 @@ test("opening a schema-10 squad.db adds the routing tables; legacy messages stay
     const db = openDb();
     assert.ok(tableNames(db).includes("message_routes"));
     assert.ok(tableNames(db).includes("route_deliveries"));
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, DEFAULT_SCHEMA_VERSION);
     assert.deepEqual(messageColumnNames(db), ["id", "sender", "kind", "body", "ts", "occurrences", "session_id"]);
     const squad = new Squad(db, "codex");
     const [legacy] = squad.read(10);

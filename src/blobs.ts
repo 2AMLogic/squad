@@ -10,7 +10,7 @@ import {
   type SafehouseRelayConfig,
   type SafehouseReply,
 } from "./relay.js";
-import { immediate, roomConfigDir } from "./db.js";
+import { BLOB_REF_COLUMNS, immediate, roomConfigDir, syncBlobSchema } from "./db.js";
 import { archiveCandidate, archiveRevision, revisionsOver, SnapshotArchived } from "./nodes.js";
 import { offloadPolicy, OffloadRequired, withUploaded, type Artifact } from "./offload.js";
 
@@ -279,6 +279,9 @@ async function storeBlob(
 ): Promise<BlobPutResult> {
   const sha256 = blobSha256(data);
   const transport: BlobTransport = sniffImageType(data) === media_type ? "image" : "file";
+  // A long-lived connection can see a new opt-in without reopening. Check
+  // before sending bytes, including for an image used by an offloaded write.
+  if (operation || transport === "file") immediate(db, () => syncBlobSchema(db, true));
   const filename = safeBlobFilename(name, media_type);
   const session = await openDestination(target, "put", options.signal);
   try {
@@ -596,10 +599,7 @@ function failure(action: BlobAction, err: unknown, unknownOutcome: string): Erro
 
 function findBlobRef(db: DatabaseSync, roomId: string, sha256: string): BlobRef | null {
   const row = db
-    .prepare(
-      "SELECT sha256, size, content_type, filename, room_id, event_id, created_ts, transport " +
-        "FROM blob_refs WHERE room_id = ? AND sha256 = ?",
-    )
+    .prepare("SELECT * FROM blob_refs WHERE room_id = ? AND sha256 = ?")
     .get(roomId, sha256);
   if (row === undefined) return null;
   return {
@@ -610,7 +610,7 @@ function findBlobRef(db: DatabaseSync, roomId: string, sha256: string): BlobRef 
     room_id: String(row.room_id),
     event_id: String(row.event_id),
     created_ts: String(row.created_ts),
-    transport: row.transport as BlobTransport,
+    transport: (row.transport ?? "image") as BlobTransport, // v13 holds only images
   };
 }
 
@@ -644,12 +644,15 @@ function acknowledgedEvent(reply: SafehouseReply, roomId: string, transport: Blo
 function commitBlobRef(db: DatabaseSync, ref: BlobRef): BlobRef {
   // The primary key arbitrates concurrent and retried puts: whichever
   // reference committed first is the one every put of this hash returns.
-  const inserted = db
-    .prepare(
-      "INSERT INTO blob_refs (sha256, room_id, event_id, size, content_type, filename, created_ts, transport) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (room_id, sha256) DO NOTHING RETURNING event_id",
-    )
-    .get(ref.sha256, ref.room_id, ref.event_id, ref.size, ref.content_type, ref.filename, ref.created_ts, ref.transport);
+  // Images use the seven shared columns, with the image default on v14.
+  const values = [ref.sha256, ref.room_id, ref.event_id, ref.size, ref.content_type, ref.filename, ref.created_ts];
+  const file = ref.transport === "file";
+  if (file) values.push(ref.transport);
+  const inserted = db.prepare(
+    `INSERT INTO blob_refs (${BLOB_REF_COLUMNS}${file ? ", transport" : ""})
+     VALUES (?, ?, ?, ?, ?, ?, ?${file ? ", ?" : ""})
+     ON CONFLICT (room_id, sha256) DO NOTHING RETURNING event_id`,
+  ).get(...values);
   if (inserted !== undefined) return ref;
   const committed = findBlobRef(db, ref.room_id, ref.sha256);
   if (!committed)

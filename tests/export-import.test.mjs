@@ -13,7 +13,7 @@ import { join } from "node:path";
 // the CLI's `export`/`import` subcommands call) rather than the CLI, so
 // assertions can inspect row counts/content precisely.
 
-const { openDb, openDbReadOnly, ROOM_TABLES, SCHEMA_VERSION } = await import("../dist/db.js");
+const { openDb, openDbReadOnly, ROOM_TABLES, DEFAULT_SCHEMA_VERSION, SCHEMA_VERSION } = await import("../dist/db.js");
 const { Squad, receiveCrossRoomRequest } = await import("../dist/core.js");
 
 const tmpDirs = [];
@@ -449,7 +449,7 @@ test("opening a v12 room adds blob_refs and stamps v13 without touching its rows
   v12.close();
   const reopened = openDb();
   try {
-    assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+    assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, DEFAULT_SCHEMA_VERSION);
     assert.equal(reopened.prepare("SELECT body FROM messages").get().body, "older room");
     assert.equal(reopened.prepare("SELECT COUNT(*) AS n FROM blob_refs").get().n, 0);
     for (const version of [10, SCHEMA_VERSION + 1]) {

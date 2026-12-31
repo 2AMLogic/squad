@@ -1348,7 +1348,8 @@ export async function runMcpServer(): Promise<void> {
         "Share a file in this room's configured encrypted Matrix room through Safehouse. Each new " +
         "upload posts an attachment visible to room members. Call only when the user asks to share " +
         "the file there. Accepts any file up to 10 MiB; one other than a PNG, JPEG, WebP or GIF needs a " +
-        "safehoused that advertises send_file and fetch_file, and may be held to a lower limit. A put that finds a local reference for this hash and room returns it with deduplicated " +
+        "v14 room (enable offload to upgrade) and a safehoused that advertises send_file and fetch_file, " +
+        "and may be held to a lower limit. A put that finds a local reference for this hash and room returns it with deduplicated " +
         "true without uploading again. Concurrent first puts can post multiple attachments. " +
         "The put adds no local Squad message. It returns a reference (sha256, size, content_type, " +
         "filename, room_id, event_id, transport) and stores no file bytes in squad.db. Cite the sha256 in " +

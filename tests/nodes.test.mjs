@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { openDb, ROOM_TABLES, SCHEMA_VERSION } from "../dist/db.js";
+import { openDb, ROOM_TABLES, DEFAULT_SCHEMA_VERSION } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import { IntegrationLedger } from "../dist/integration-ledger.js";
 
@@ -136,7 +136,7 @@ test("schema-5 cards adopt one explicit baseline, retain evidence and unresolved
   assert.equal(node.revisions[0].session_id, null);
   assert.equal(
     migrated.prepare("PRAGMA user_version").get().user_version,
-    SCHEMA_VERSION,
+    DEFAULT_SCHEMA_VERSION,
   );
   next.cardUpdate(card.id, { question: "what is the next question?" });
   assert.equal(next.nodeGet(card.id).revision, 2);

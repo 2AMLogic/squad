@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { openDb, SCHEMA_VERSION } from "../dist/db.js";
+import { openDb, DEFAULT_SCHEMA_VERSION } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import { IntegrationLedger } from "../dist/integration-ledger.js";
 
@@ -306,7 +306,7 @@ test("schema-4 migration keeps room state and adds empty ledger; malformed publi
   const peer = new Squad(migrated, "bob");
   assert.equal(
     migrated.prepare("PRAGMA user_version").get().user_version,
-    SCHEMA_VERSION,
+    DEFAULT_SCHEMA_VERSION,
   );
   assert.equal(peer.goals()[0].body, "keep this goal");
   assert.deepEqual(peer.integrationAttempts(), []);

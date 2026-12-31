@@ -25,11 +25,15 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  BLOB_REF_COLUMNS,
   canonicalRoomDir,
+  DEFAULT_SCHEMA_VERSION,
   immediate,
   READABLE_SCHEMA_VERSIONS,
   ROOM_TABLES,
   ROOM_TABLES_BEFORE_BLOB_REFS,
+  SCHEMA_VERSION,
+  syncBlobSchema,
 } from "./db.js";
 import * as board from "./board.js";
 import * as deliveries from "./deliveries.js";
@@ -1393,7 +1397,7 @@ export class Squad {
       );
       // SQLite backs up the whole database. An older build can leave newer
       // tables on disk even after clearing all the room state it recognizes.
-      const sourceRoomTables = srcVersion < 13 ? ROOM_TABLES_BEFORE_BLOB_REFS : ROOM_TABLES;
+      const sourceRoomTables = srcVersion < DEFAULT_SCHEMA_VERSION ? ROOM_TABLES_BEFORE_BLOB_REFS : ROOM_TABLES;
       const requiredTables = [
         ...sourceRoomTables,
         ...(srcVersion >= 12 ? ["safehouse_events"] : []),
@@ -1402,40 +1406,37 @@ export class Squad {
       if (missing.length > 0) {
         throw new Error(`squad import: ${srcPath} is not a squad export (missing table(s): ${missing.join(", ")})`);
       }
-      const existing = ROOM_TABLES.map((t) => ({
-        table: t,
-        n: (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n,
-      })).filter((c) => c.n > 0);
-      if (existing.length > 0) {
-        throw new Error(
-          "squad import: refusing to import into a non-empty room " +
-            `(${existing.map((c) => `${c.table}: ${c.n}`).join(", ")}) -- run 'squad clear' first`,
-        );
-      }
-      const counts: Record<string, number> = Object.fromEntries(ROOM_TABLES.map((t) => [t, 0]));
-      this.db.exec("BEGIN");
-      try {
+      return immediate(this.db, () => {
+        const existing = ROOM_TABLES.map((t) => ({
+          table: t,
+          n: (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n,
+        })).filter((c) => c.n > 0);
+        if (existing.length > 0) {
+          throw new Error(
+            "squad import: refusing to import into a non-empty room " +
+              `(${existing.map((c) => `${c.table}: ${c.n}`).join(", ")}) -- run 'squad clear' first`,
+          );
+        }
+        const counts: Record<string, number> = Object.fromEntries(ROOM_TABLES.map((t) => [t, 0]));
+        if (srcVersion === SCHEMA_VERSION) syncBlobSchema(this.db, true);
         // Start the derived FTS5 indexes clean so the AFTER INSERT triggers
         // populate them cleanly even if stale index entries survived an empty
         // room.
         this.db.exec("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all'); DELETE FROM science_cards_fts;");
         for (const t of sourceRoomTables) {
-          // A table that has gained columns since is copied by name, leaving
-          // the new ones at their defaults (v13 blob_refs has no transport).
-          // The backup is untrusted, so only this build's own column names
-          // reach the SQL text.
-          let columns = "*";
-          let into: string = t;
+          // Use only trusted names. A v13 image gets the v14 transport default.
           if (t === "blob_refs") {
-            const names = (schema: string) =>
-              this.db.prepare(`PRAGMA ${schema}.table_info(blob_refs)`).all().map((column) => String(column.name));
-            const source = new Set(names("import_src"));
-            columns = names("main")
-              .filter((name) => source.has(name))
-              .join(", ");
-            into = `${t} (${columns})`;
+            // An older writable open can stamp a v14 table v13. Never silently
+            // discard the transport from such a backup.
+            const hasTransport = this.db.prepare("PRAGMA import_src.table_info(blob_refs)").all()
+              .some((column) => column.name === "transport");
+            if (hasTransport !== (srcVersion === SCHEMA_VERSION))
+              throw new Error(`squad import: blob_refs does not match the backup's schema v${srcVersion}`);
+            const columns = srcVersion === SCHEMA_VERSION ? `${BLOB_REF_COLUMNS}, transport` : BLOB_REF_COLUMNS;
+            this.db.exec(`INSERT INTO main.blob_refs (${columns}) SELECT ${columns} FROM import_src.blob_refs`);
+          } else {
+            this.db.exec(`INSERT INTO main.${t} SELECT * FROM import_src.${t}`);
           }
-          this.db.exec(`INSERT INTO main.${into} SELECT ${columns} FROM import_src.${t}`);
           counts[t] = (this.db.prepare(`SELECT COUNT(*) AS n FROM main.${t}`).get() as { n: number }).n;
         }
         if (srcTables.has("safehouse_events")) {
@@ -1443,12 +1444,8 @@ export class Squad {
           counts.messages = Number(this.db.prepare("SELECT COUNT(*) AS n FROM main.messages").get()!.n);
         }
         this.db.exec("UPDATE main.room_content_generation SET generation = generation + 1");
-        this.db.exec("COMMIT");
-      } catch (err) {
-        this.db.exec("ROLLBACK");
-        throw err;
-      }
-      return counts;
+        return counts;
+      });
     } finally {
       this.db.exec("DETACH DATABASE import_src");
     }

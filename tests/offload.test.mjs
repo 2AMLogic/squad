@@ -2,16 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { openDb } from "../dist/db.js";
+import { openDb, openDbReadOnly, openExistingRoom, downgradeToV13 } from "../dist/db.js";
 import { Squad } from "../dist/core.js";
 import {
   blobConfigFromEnv,
@@ -140,13 +141,14 @@ function room(t, { daemon, offload = true, inline = CEILING } = {}) {
       else process.env[name] = value;
     }
   });
+  mkdirSync(dir);
+  if (daemon)
+    writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
+  if (offload) writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: inline }));
   const db = openDb();
   t.after(() => {
     if (db.isOpen) db.close();
   });
-  if (daemon)
-    writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
-  if (offload) writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: inline }));
   return { dir, db, squad: new Squad(db, "claude") };
 }
 
@@ -173,7 +175,7 @@ const readStaged = (t, got) => {
 
 test("a multi-MiB opaque file and an empty one round-trip through send_file and fetch_file", async (t) => {
   const daemon = await mockSafehoused(t);
-  const { db } = room(t, { daemon, offload: false });
+  const { db } = room(t, { daemon });
   const data = randomBytes(5 * MIB);
   const put = await putBlob(db, blobConfigFromEnv(), file(t, "dump.tar", data));
   assert.equal(put.sha256, sha256(data));
@@ -512,6 +514,8 @@ test("with offload off or no target, writes stay local and open no socket", asyn
       // A file with no inline form has nowhere to go.
       await assert.rejects(addFile(db, squad, card.id, file(t, "b.bin", Buffer.from([0]))), /offload, which is off here/);
       assert.equal(count(db, "blob_refs"), 0);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 13);
+      assert.ok(!db.prepare("PRAGMA table_info(blob_refs)").all().some((c) => c.name === "transport"));
       assert.equal(daemon.requests.length, 0);
     });
   }
@@ -525,7 +529,7 @@ test("an unusable offload setting is reported", async (t) => {
   }
 });
 
-test("mixed references and archived revisions survive export, import and clear; a v13 room is upgraded", async (t) => {
+test("mixed references and archived revisions survive export, import and clear", async (t) => {
   const daemon = await mockSafehoused(t);
   const source = room(t, { daemon });
   const card = source.squad.cardCreate({ title: "t", question: "q" });
@@ -547,38 +551,169 @@ test("mixed references and archived revisions survive export, import and clear; 
   dest.squad.clear();
   assert.equal(count(dest.db, "blob_refs"), 0);
 
-  // Reshape the backup's blob_refs as v13 wrote it: image references only, no transport.
-  const old = new DatabaseSync(backup);
-  old.exec(`
-    CREATE TABLE v13 (sha256 TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, size INTEGER NOT NULL,
-      content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
-      filename TEXT NOT NULL, created_ts TEXT NOT NULL, PRIMARY KEY (room_id, sha256));
-    INSERT INTO v13 SELECT sha256, room_id, event_id, size, content_type, filename, created_ts
-      FROM blob_refs WHERE transport = 'image';
-    DROP TABLE blob_refs; ALTER TABLE v13 RENAME TO blob_refs; PRAGMA user_version = 13;`);
-  old.close();
-  const imported = room(t, { daemon });
-  assert.equal(imported.squad.importRoom(backup).blob_refs, 1);
-  assert.ok(readStaged(t, await get(imported.db, sha256(image))).equals(image));
+  const local = room(t, { daemon, offload: false });
+  assert.throws(() => local.squad.importRoom(backup), /Enable offload/);
+  assert.equal(local.db.prepare("PRAGMA user_version").get().user_version, 13);
+  assert.equal(count(local.db, "blob_refs"), 0);
+  assert.equal(count(local.db, "node_revisions"), 0);
+  process.env.SQUAD_OFFLOAD = "1";
+  const mismatched = new DatabaseSync(backup);
+  mismatched.exec("PRAGMA user_version = 13");
+  assert.throws(() => local.squad.importRoom(backup), /blob_refs does not match/);
+  mismatched.exec("PRAGMA user_version = 14; ALTER TABLE blob_refs RENAME COLUMN transport TO old_transport");
+  assert.throws(() => local.squad.importRoom(backup), /blob_refs does not match/);
+  assert.equal(local.db.prepare("PRAGMA user_version").get().user_version, 13);
+  assert.equal(count(local.db, "node_revisions"), 0);
+  mismatched.exec("ALTER TABLE blob_refs RENAME COLUMN old_transport TO transport");
+  mismatched.close();
+  assert.equal(local.squad.importRoom(backup).blob_refs, 3);
+  assert.equal(local.db.prepare("PRAGMA user_version").get().user_version, 14);
+  assert.ok(readStaged(t, await get(local.db, sha256(data))).equals(data));
+});
 
-  // Opening that v13 database rebuilds the table in place.
-  imported.db.close();
-  const upgraded = join(scratch(t), ".squad");
-  process.env.SQUAD_DIR = upgraded;
-  openDb().close();
-  writeFileSync(join(upgraded, "squad.db"), readFileSync(backup));
-  for (const suffix of ["-wal", "-shm", "-state"]) rmSync(join(upgraded, `squad.db${suffix}`), { force: true });
-  writeFileSync(join(upgraded, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
+// Frozen v13 schema and positional import from 0d76cc1. Keep independent
+// of this build's table definition and named-column import.
+const V13_REFS = `
+  CREATE TABLE blob_refs (
+    sha256 TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
+    filename TEXT NOT NULL,
+    created_ts TEXT NOT NULL,
+    PRIMARY KEY (room_id, sha256)
+  );
+  PRAGMA user_version = 13;`;
+
+async function checkV13Room(dir, backup) {
+  // To exercise the full old build, set SQUAD_V13_DIST to its compiled dist
+  // directory. The frozen SQL below also runs in shallow CI checkouts.
+  if (process.env.SQUAD_V13_DIST) {
+    const dist = process.env.SQUAD_V13_DIST;
+    const legacy = await import(pathToFileURL(join(dist, "db.js")).href);
+    const { Squad: OldSquad } = await import(pathToFileURL(join(dist, "core.js")).href);
+    assert.equal(legacy.SCHEMA_VERSION, 13);
+    legacy.openDbReadOnly().close();
+    legacy.openExistingRoom(dir).close();
+    const db = legacy.openDb();
+    try {
+      const before = snapshotOf(db, "blob_refs");
+      const squad = new OldSquad(db, "claude");
+      squad.clear();
+      assert.equal(squad.importRoom(backup).blob_refs, 1);
+      assert.deepEqual(snapshotOf(db, "blob_refs"), before);
+    } finally {
+      db.close();
+    }
+  }
+  const old = new DatabaseSync(join(dir, "squad.db"));
+  try {
+    assert.equal(old.prepare("PRAGMA user_version").get().user_version, 13);
+    assert.deepEqual(old.prepare("PRAGMA table_info(blob_refs)").all().map((c) => c.name),
+      ["sha256", "room_id", "event_id", "size", "content_type", "filename", "created_ts"]);
+    old.prepare("ATTACH DATABASE ? AS import_src").run(backup);
+    old.exec("BEGIN");
+    try {
+      old.exec("DELETE FROM main.blob_refs; INSERT INTO main.blob_refs SELECT * FROM import_src.blob_refs");
+      assert.equal(count(old, "blob_refs"), 1);
+      assert.throws(() => old.exec("UPDATE blob_refs SET content_type = 'text/plain'"), /CHECK constraint failed/);
+    } finally {
+      old.exec("ROLLBACK");
+    }
+  } finally {
+    old.close();
+  }
+}
+
+test("offload off preserves a v13 room and its positional import, even with a target", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { dir, db } = room(t, { daemon });
+  db.exec("DROP TABLE blob_refs;" + V13_REFS);
+  db.close();
+  process.env.SQUAD_OFFLOAD = "0";
+  const refused = await cli(["downgrade", "--to", "13"], envFor(dir));
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /disable offload first/);
+  const unchanged = openDbReadOnly();
+  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 13);
+  unchanged.close();
+  const reopened = openDb();
+  const image = png("legacy");
+  const ref = await putBlob(reopened, blobConfigFromEnv(), file(t, "i.png", image));
+  assert.equal(ref.transport, "image");
+  assert.ok(readStaged(t, await get(reopened, ref.sha256)).equals(image));
+  const backup = join(scratch(t), "backup.db");
+  await new Squad(reopened, "claude").exportRoom(backup);
+  reopened.close();
+  await checkV13Room(dir, backup);
+  openExistingRoom(dir).close();
+  await checkV13Room(dir, backup);
+  assert.equal(daemon.uploads().length, 1);
+  const local = openDb();
+  t.after(() => local.close());
+  await assert.rejects(putBlob(local, blobConfigFromEnv(), file(t, "data.bin", "data")), /Enable offload/);
+  assert.equal(daemon.uploads().length, 1);
+  assert.equal(local.prepare("PRAGMA user_version").get().user_version, 13);
+});
+
+test("v13 images survive upgrade, import into a migrated room and explicit downgrade", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { dir, db, squad } = room(t, { daemon, offload: false });
+  const image = png("legacy");
+  const ref = await putBlob(db, blobConfigFromEnv(), file(t, "i.png", image));
+  const backup = join(scratch(t), "backup.db");
+  await squad.exportRoom(backup);
+  db.close();
+
+  process.env.SQUAD_OFFLOAD = "1";
+  const migrated = openDb();
+  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 14);
+  assert.equal(migrated.prepare("SELECT transport FROM blob_refs").get().transport, "image");
+  assert.ok(readStaged(t, await get(migrated, ref.sha256)).equals(image));
+  const dest = new Squad(migrated, "claude");
+  dest.clear();
+  assert.equal(dest.importRoom(backup).blob_refs, 1);
+  assert.ok(readStaged(t, await get(migrated, ref.sha256)).equals(image));
+  assert.throws(() => downgradeToV13(migrated), /disable offload first/);
+  migrated.close();
+
+  process.env.SQUAD_OFFLOAD = "0";
+  const disabled = openDb();
+  assert.equal(disabled.prepare("PRAGMA user_version").get().user_version, 14);
+  disabled.close();
+  const result = await cli(["downgrade", "--to", "13"], envFor(dir, { SQUAD_OFFLOAD: "0" }));
+  assert.equal(result.status, 0, result.stderr);
+  await checkV13Room(dir, backup);
+  const readOnly = openDbReadOnly();
+  assert.equal(readOnly.prepare("PRAGMA user_version").get().user_version, 13);
+  readOnly.close();
   const reopened = openDb();
   t.after(() => reopened.close());
-  assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 14);
-  assert.deepEqual(
-    reopened.prepare("SELECT transport FROM blob_refs").all().map((r) => r.transport),
-    ["image"],
-  );
-  assert.ok(readStaged(t, await get(reopened, sha256(image))).equals(image));
-  const put = await putBlob(reopened, blobConfigFromEnv(), file(t, "after.bin", "after upgrade"));
-  assert.equal(put.transport, "file");
+  assert.ok(readStaged(t, await get(reopened, ref.sha256)).equals(image));
+  downgradeToV13(reopened);
+  assert.equal(daemon.uploads().length, 1);
+});
+
+test("downgrade refuses incompatible records and rolls back a failed table copy", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, squad } = room(t, { daemon });
+  const card = await withOffload(db, () => squad.cardCreate({ title: "t", question: "q".repeat(CEILING) }));
+  process.env.SQUAD_OFFLOAD = "0";
+  const before = dump(db);
+  assert.throws(() => downgradeToV13(db), /cannot preserve file references/);
+  assert.equal(dump(db), before);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
+  assert.equal((await withArchived(db, (bytes) => squad.nodeRevision(card.id, 1, bytes))).content.card.question,
+    "q".repeat(CEILING));
+  db.exec("DELETE FROM blob_refs");
+  assert.throws(() => downgradeToV13(db), /archived node revisions/);
+  squad.clear();
+  db.exec("INSERT INTO blob_refs VALUES ('a', 'b', 'c', 1, 'text/plain', 'f', 'ts', 'image')");
+  assert.throws(() => downgradeToV13(db), /CHECK constraint failed/);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
+  assert.equal(db.prepare("SELECT content_type FROM blob_refs").get().content_type, "text/plain");
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name = 'blob_refs_new'").get(), undefined);
 });
 
 test("import never puts a backup's column names into SQL", async (t) => {

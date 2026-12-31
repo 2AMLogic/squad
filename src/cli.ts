@@ -8,7 +8,9 @@ import {
   type AgentIdentity,
 } from "./identity.js";
 import { DatabaseSync } from "node:sqlite";
-import { openDb, openDbReadOnly, openExistingRoom, dbPath, squadDir, findRepoRoot, canonicalRoomDir } from "./db.js";
+import {
+  canonicalRoomDir, dbPath, downgradeRoomToV13, findRepoRoot, openDb, openDbReadOnly, openExistingRoom, squadDir,
+} from "./db.js";
 import { assertInboundAllowed } from "./routing.js";
 import { EXTERNAL_ROOM_NOTE, readExternalRoom, resolveContextRoom, type ExternalRoom } from "./room-read.js";
 import { replyGapWarning, runtimeSetupLines } from "./runtime-setup.js";
@@ -483,6 +485,7 @@ const COMMAND_USAGE: Record<string, string> = {
     "sessions, divergence rounds/submissions, and review requests)",
   diverge: "usage: squad diverge [open|submit|status|close] ...",
   doctor: "usage: squad doctor [--room]",
+  downgrade: "usage: squad downgrade --to 13 (disable offload first, requires v13-compatible room data)",
   export: "usage: squad export <path>",
   heal: HEAL_USAGE,
   join: JOIN_USAGE,
@@ -701,6 +704,8 @@ Human CLI usage:
                                'squad export' into this room; refuses on a
                                schema-version mismatch or a non-empty
                                destination room (run 'squad clear' first)
+  squad downgrade --to 13     Restore the v13 image table with offload disabled.
+                               Refuses file references and archived revisions.
   squad agent <runtime> [flags] [-- <extra args>]
                                Run an agent runtime under the re-entry
                                supervisor ('squad agent --help' lists the
@@ -739,9 +744,9 @@ Human CLI usage:
                                reference: the SHA-256 to cite in evidence or a
                                handoff, with size, type, name and the Matrix
                                room and event ids. A file other than a PNG,
-                               JPEG, WebP or GIF needs a safehoused with
-                               send_file/fetch_file. A hash that room already
-                               holds is not sent again
+                               JPEG, WebP or GIF needs a v14 room and a
+                               safehoused with send_file/fetch_file. A hash
+                               that room already holds is not sent again
   squad blob get <sha256>     Fetch a stored blob back from that room into a
                                private temporary directory and print the path
   squad waker [--once]        Opt-in: wake personas with no live session that
@@ -1940,6 +1945,13 @@ export async function runCli(argv: string[]): Promise<void> {
     // Handled before the shared `Squad` below: relaying is delivery plumbing,
     // not a persona acting in the room, so it must not open a presence lease.
     await runRelay(parseRelayArgs(rest));
+    return;
+  }
+
+  if (cmd === "downgrade") {
+    if (rest.length !== 2 || rest[0] !== "--to" || rest[1] !== "13") throw new Error(COMMAND_USAGE.downgrade);
+    downgradeRoomToV13(squadDir());
+    console.log("Room schema v13");
     return;
   }
 

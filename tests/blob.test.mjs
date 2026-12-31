@@ -215,7 +215,7 @@ function room(t) {
 /** The room's references as plain objects, oldest destination first. */
 const refs = (db) =>
   db
-    .prepare("SELECT sha256, room_id, event_id, size, content_type, filename, created_ts, transport FROM blob_refs ORDER BY room_id")
+    .prepare("SELECT * FROM blob_refs ORDER BY room_id")
     .all()
     .map((row) => ({ ...row }));
 
@@ -400,11 +400,13 @@ test("put authenticates, confirms the encrypted room and records a content-addre
   };
   assert.deepEqual(put, { ...reference, deduplicated: false });
   assert.ok(!Number.isNaN(Date.parse(put.created_ts)));
-  assert.deepEqual(refs(db), [reference]);
+  const { transport, ...imageRef } = reference;
+  assert.equal(transport, "image");
+  assert.deepEqual(refs(db), [imageRef]);
   // The reference is all the database keeps: no column can hold image bytes.
   assert.deepEqual(
     db.prepare("PRAGMA table_info(blob_refs)").all().map((c) => c.name).sort(),
-    ["content_type", "created_ts", "event_id", "filename", "room_id", "sha256", "size", "transport"],
+    ["content_type", "created_ts", "event_id", "filename", "room_id", "sha256", "size"],
   );
   assert.ok(ROOM_TABLES.includes("blob_refs"), "the references are room state: clear, export and import include them");
 
