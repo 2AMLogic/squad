@@ -230,20 +230,45 @@ export function revisionsOver(db: DatabaseSync, ceiling: number): { card_id: num
     .all(ceiling)
     .map((row) => ({ card_id: Number(row.card_id), revision: Number(row.revision) }));
 }
-export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number, ceiling: number): ArchiveCandidate | null {
-  const row = db
-    .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
-    .get(card_id, revision, ceiling) as { content_json: string } | undefined;
-  if (!row) return null;
+/** The snapshot in a stored row, or null when it is not one the archive pass can move. */
+function archivableSnapshot(content_json: string): Snapshot | null {
   let stored: unknown;
   try {
-    stored = JSON.parse(row.content_json);
+    stored = JSON.parse(content_json);
   } catch {
     return null;
   }
   if (!stored || typeof stored !== "object" || isArchived(stored) || isLegacySnapshot(stored)) return null;
   const snapshot = stored as Snapshot;
-  if (!snapshot.card) return null;
+  return snapshot.card ? snapshot : null;
+}
+export interface ArchivableRevisions {
+  count: number;
+  /** Stored `content_json` bytes of those revisions. */
+  payload_bytes: number;
+  oldest_ts: string | null;
+}
+/** What {@link archiveCandidate} would accept over `ceiling` bytes, without changing anything. */
+export function archivableRevisions(db: DatabaseSync, ceiling: number): ArchivableRevisions {
+  const report: ArchivableRevisions = { count: 0, payload_bytes: 0, oldest_ts: null };
+  const rows = db
+    .prepare(`SELECT content_json, ts FROM node_revisions WHERE ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .iterate(ceiling) as Iterable<{ content_json: string; ts: string }>;
+  for (const { content_json, ts } of rows) {
+    if (!archivableSnapshot(content_json)) continue;
+    report.count++;
+    report.payload_bytes += Buffer.byteLength(content_json);
+    if (report.oldest_ts === null || ts < report.oldest_ts) report.oldest_ts = ts;
+  }
+  return report;
+}
+export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number, ceiling: number): ArchiveCandidate | null {
+  const row = db
+    .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .get(card_id, revision, ceiling) as { content_json: string } | undefined;
+  if (!row) return null;
+  const snapshot = archivableSnapshot(row.content_json);
+  if (!snapshot) return null;
   const { payload, content_json } = archiveForm(snapshot);
   return {
     card_id,

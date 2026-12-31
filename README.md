@@ -1535,6 +1535,13 @@ read-only storage breakdown (`squad.db` and `-wal` size, top table byte shares
 via SQLite `dbstat` with a payload-length fallback when `dbstat` is unavailable,
 and payload sizes for legacy snapshots and prunable messages). For pre-`0.19.50`
 `node_revisions`, `squad node compact` rewrites only snapshots it can reconstruct.
+When offload is active (opted in, with a safehouse target), it also counts the
+revisions over the inline ceiling that `squad node compact` can archive, with
+their stored bytes and oldest timestamp, and recommends running it (`info` below
+10 MiB, `warning` from 10 MiB). The count is read locally, so it works while the
+safehouse socket is unavailable; with unusable offload settings the section is
+omitted (`storage.archivable_revisions` is `null`) and the rest of the report is
+unchanged. `squad doctor --room --json` prints the report as JSON.
 The prune estimate covers message and route payload eligible for removal under
 `SQUAD_RETENTION_DAYS`. The `squad prune` report measures disk space reclaimed
 and explains any deferral.

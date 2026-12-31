@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.84
+
+- In a room with active offload, `squad doctor --room` and `squad_room_doctor` report the count and stored bytes of
+  oversized revisions `squad node compact` can archive, and recommend running it (`warning` from 10 MiB). The
+  inspection is local and read-only: it makes no Safehouse request (#526).
+- `squad doctor --room --json` prints the room doctor report as JSON.
+- `squad help` says that `squad node compact` also archives eligible revisions when offload is active.
+
 ## 0.19.83
 
 - `squad blob put` / `get` now carry any file up to 10 MiB, not only images. Files other than PNG, JPEG, WebP and

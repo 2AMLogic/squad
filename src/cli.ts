@@ -484,7 +484,7 @@ const COMMAND_USAGE: Record<string, string> = {
     "usage: squad clear (wipe messages, goals, claims, cursors, members, presence " +
     "sessions, divergence rounds/submissions, and review requests)",
   diverge: "usage: squad diverge [open|submit|status|close] ...",
-  doctor: "usage: squad doctor [--room]",
+  doctor: "usage: squad doctor [--room [--json]]",
   downgrade: "usage: squad downgrade --to 13 (disable offload first, requires v13-compatible room data)",
   export: "usage: squad export <path>",
   heal: HEAL_USAGE,
@@ -654,7 +654,10 @@ Human CLI usage:
                                transitions it had then
   squad node compact           Rewrite the full snapshots older builds stored for
                                each revision into the compact form and return the
-                               freed disk space; safe to interrupt and rerun
+                               freed disk space; safe to interrupt and rerun.
+                               When offload is active, also archive eligible
+                               revisions over the inline ceiling to the
+                               encrypted room
   squad card create [--title <text>] [--claim-kind empirical|formal] <question...>
                                Open a Science Card in the QUESTION phase
   squad card list [--all]     Show cards (active only; --all also shows
@@ -769,11 +772,13 @@ Human CLI usage:
   squad doctor --room         Read-only room drift report: known unbanked work,
                                integration/outline divergence, overdue/missing
                                reviews, storage footprint (db + WAL size, top
-                               tables, uncompacted snapshots, prunable payload),
+                               tables, uncompacted snapshots, prunable payload,
+                               and revisions to archive when offload is active),
                                and chat "banked" claims that disagree with the
                                verified integration ledger. Every finding cites
                                its evidence, age and a concrete next command;
                                never writes to the room.
+  squad doctor --room --json  The same report as JSON
   squad heal [--root <dir>]   Keep dormant rooms out of git: for <root>/.squad
                                and each immediate subdirectory's .squad (no
                                recursion, symlinks not followed), add the room
@@ -1850,14 +1855,16 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
   if (cmd === "doctor") {
-    if (rest.length !== 1 || rest[0] !== "--room")
+    const asJson = rest.length === 2 && rest[1] === "--json";
+    if (rest[0] !== "--room" || (rest.length !== 1 && !asJson))
       throw new Error(COMMAND_USAGE.doctor);
     const db = openDbReadOnly();
     try {
       // This observer does not join or reserve an identity, even when a
       // runtime exports a session ID. Reports are independent of persona.
       const observer = new Squad(db, "room-doctor-observer");
-      process.stdout.write(formatRoomDoctorReport(observer.roomDoctor()));
+      const report = observer.roomDoctor();
+      process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatRoomDoctorReport(report));
     } finally {
       db.close();
     }
