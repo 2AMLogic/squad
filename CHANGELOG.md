@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a room with active offload, `squad doctor --room` and `squad_room_doctor` report the count and stored bytes of
   oversized revisions `squad node compact` can archive, and recommend running it (`warning` from 10 MiB). The
   inspection is local and read-only: it makes no Safehouse request (#526).
+- `squad node compact` skips a revision whose upload would exceed the 10 MiB file limit, and archives the rest,
+  instead of failing at it. Doctor does not count such a revision.
 - `squad doctor --room --json` prints the room doctor report as JSON.
 - `squad help` says that `squad node compact` also archives eligible revisions when offload is active.
 

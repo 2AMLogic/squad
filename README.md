@@ -1338,7 +1338,7 @@ A Matrix event cannot exceed 65,536 bytes, so a room with a safehouse target kee
 - **Where offload is off,** `--file` and `--attach` accept UTF-8 text up to the ceiling and refuse anything else.
 - **Reading back:** `squad blob get <sha256>` for a file; `squad node revision` / `squad_node_revision` fetches an archived snapshot and returns the same content and cutoffs. Card, node, revision-list and handoff summaries download nothing.
 - **Writes are all or nothing.** A write binds its uploads to one Matrix room ID. The daemon must acknowledge each upload, and all required references must still exist when the evidence, handoff or revision is committed. If the target changes or someone clears or imports the local room during an upload, check the room state and retry. A retry reuses any references already recorded. An upload can remain in Matrix without a local reference if its acknowledgement is lost or the local commit fails.
-- **Snapshots already stored.** `squad node compact` also moves compact revisions over the ceiling to the room (`archived_revisions` in its report). Revisions adopted when an old room is opened, and legacy ones compaction retains, stay local.
+- **Snapshots already stored.** `squad node compact` also moves compact revisions over the ceiling to the room (`archived_revisions` in its report). Revisions adopted when an old room is opened, and legacy ones compaction retains, stay local. So does a revision whose upload would exceed the 10 MiB file limit: compact skips it and archives the rest.
 - **Current card fields** stay in `squad.db`. When offload is active, the opening announcement keeps the card ID and shortens the title to fit the inline byte ceiling. The live title and question keep their full text.
 
 ## Science Cards: an end-to-end example
@@ -1538,7 +1538,8 @@ and payload sizes for legacy snapshots and prunable messages). For pre-`0.19.50`
 When offload is active (opted in, with a safehouse target), it also counts the
 revisions over the inline ceiling that `squad node compact` can archive, with
 their stored bytes and oldest timestamp, and recommends running it (`info` below
-10 MiB, `warning` from 10 MiB). The count is read locally, so it works while the
+10 MiB, `warning` from 10 MiB). A revision whose upload would exceed the 10 MiB
+file limit is not counted. The count is read locally, so it works while the
 safehouse socket is unavailable; with unusable offload settings the section is
 omitted (`storage.archivable_revisions` is `null`) and the rest of the report is
 unchanged. `squad doctor --room --json` prints the report as JSON.

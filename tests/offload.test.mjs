@@ -130,7 +130,7 @@ const SAVED = [
 ];
 
 /** A room on disk, opted in and targeted through its own config files when asked. */
-function room(t, { daemon, offload = true, inline = CEILING } = {}) {
+function room(t, { daemon, offload = true, inline = CEILING, encoding } = {}) {
   const dir = join(scratch(t), ".squad");
   const saved = SAVED.map((name) => [name, process.env[name]]);
   for (const name of SAVED) delete process.env[name];
@@ -142,6 +142,12 @@ function room(t, { daemon, offload = true, inline = CEILING } = {}) {
     }
   });
   mkdirSync(dir);
+  if (encoding) {
+    // The encoding is fixed by the first table, so it has to be set before the room is created.
+    const seed = new DatabaseSync(join(dir, "squad.db"));
+    seed.exec(`PRAGMA encoding = '${encoding}'; CREATE TABLE seed (x)`);
+    seed.close();
+  }
   if (daemon)
     writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
   if (offload) writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: inline }));
@@ -1071,6 +1077,48 @@ test("room doctor warns from 10 MiB and clears once node compact has archived th
   assert.equal(compact.status, 0, compact.stderr);
   assert.equal(JSON.parse(compact.stdout).archived_revisions, 1);
   assert.deepEqual(await doctor(), { archivable: { count: 0, payload_bytes: 0, oldest_ts: null }, findings: [] });
+});
+
+function squadReport(result) {
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test("room doctor and node compact leave out a revision too large to upload", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, offload: false });
+  // The oversized one comes first, so compact has to get past it.
+  for (const size of [11 * MIB, 5 * MIB, 5 * MIB]) squad.cardCreate({ title: "big", question: "q".repeat(size) });
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const rows = () => db.prepare("SELECT content_json FROM node_revisions ORDER BY card_id").all();
+  const before = rows();
+  const bytes = before.slice(1).reduce((sum, row) => sum + Buffer.byteLength(row.content_json), 0);
+  const report = squadReport(await cli(["doctor", "--room", "--json"], env));
+  assert.equal(report.storage.archivable_revisions.count, 2);
+  assert.equal(report.storage.archivable_revisions.payload_bytes, bytes);
+  assert.equal(report.findings.find((f) => /offloaded/.test(f.summary)).severity, "warning");
+
+  const compact = await cli(["node", "compact"], env);
+  assert.equal(compact.status, 0, compact.stderr);
+  assert.equal(JSON.parse(compact.stdout).archived_revisions, 2);
+  assert.equal(rows()[0].content_json, before[0].content_json);
+  const after = squadReport(await cli(["doctor", "--room", "--json"], env));
+  assert.equal(after.storage.archivable_revisions.count, 0);
+  assert.equal(after.findings.find((f) => /offloaded/.test(f.summary)), undefined);
+});
+
+test("room doctor measures archivable revisions in SQLite's stored bytes", async (t) => {
+  const { db, dir, squad } = room(t, { offload: false, encoding: "UTF-16le" });
+  assert.equal(db.prepare("PRAGMA encoding").get().encoding, "UTF-16le");
+  squad.cardCreate({ title: "big", question: "q".repeat(5 * MIB + 1024) });
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: join(dir, "absent.sock"), SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const report = squadReport(await cli(["doctor", "--room", "--json"], env));
+  const { bytes } = db.prepare("SELECT LENGTH(CAST(content_json AS BLOB)) AS bytes FROM node_revisions").get();
+  assert.ok(bytes >= 10 * MIB);
+  assert.equal(report.storage.archivable_revisions.payload_bytes, bytes);
+  assert.equal(report.findings.find((f) => /offloaded/.test(f.summary)).severity, "warning");
 });
 
 test("positional node create keeps the full question but bounds its announcement in UTF-8 bytes", async (t) => {

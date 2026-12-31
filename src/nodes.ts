@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { MAX_BLOB_BYTES } from "./blobs.js";
 import {
   cardCreate,
   rowToCard,
@@ -230,8 +231,12 @@ export function revisionsOver(db: DatabaseSync, ceiling: number): { card_id: num
     .all(ceiling)
     .map((row) => ({ card_id: Number(row.card_id), revision: Number(row.revision) }));
 }
-/** The snapshot in a stored row, or null when it is not one the archive pass can move. */
-function archivableSnapshot(content_json: string): Snapshot | null {
+/**
+ * A stored row and the upload that would archive it, or null when the archive
+ * pass cannot move it: not a full compact snapshot, or an upload over the file
+ * transfer cap.
+ */
+function archivableForm(content_json: string): ReturnType<typeof archiveForm> | null {
   let stored: unknown;
   try {
     stored = JSON.parse(content_json);
@@ -240,7 +245,9 @@ function archivableSnapshot(content_json: string): Snapshot | null {
   }
   if (!stored || typeof stored !== "object" || isArchived(stored) || isLegacySnapshot(stored)) return null;
   const snapshot = stored as Snapshot;
-  return snapshot.card ? snapshot : null;
+  if (!snapshot.card) return null;
+  const form = archiveForm(snapshot);
+  return form.payload.length > MAX_BLOB_BYTES ? null : form;
 }
 export interface ArchivableRevisions {
   count: number;
@@ -252,12 +259,12 @@ export interface ArchivableRevisions {
 export function archivableRevisions(db: DatabaseSync, ceiling: number): ArchivableRevisions {
   const report: ArchivableRevisions = { count: 0, payload_bytes: 0, oldest_ts: null };
   const rows = db
-    .prepare(`SELECT content_json, ts FROM node_revisions WHERE ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
-    .iterate(ceiling) as Iterable<{ content_json: string; ts: string }>;
-  for (const { content_json, ts } of rows) {
-    if (!archivableSnapshot(content_json)) continue;
+    .prepare(`SELECT content_json, LENGTH(CAST(content_json AS BLOB)) AS bytes, ts FROM node_revisions WHERE ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .iterate(ceiling) as Iterable<{ content_json: string; bytes: number; ts: string }>;
+  for (const { content_json, bytes, ts } of rows) {
+    if (!archivableForm(content_json)) continue;
     report.count++;
-    report.payload_bytes += Buffer.byteLength(content_json);
+    report.payload_bytes += Number(bytes);
     if (report.oldest_ts === null || ts < report.oldest_ts) report.oldest_ts = ts;
   }
   return report;
@@ -267,16 +274,15 @@ export function archiveCandidate(db: DatabaseSync, card_id: number, revision: nu
     .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
     .get(card_id, revision, ceiling) as { content_json: string } | undefined;
   if (!row) return null;
-  const snapshot = archivableSnapshot(row.content_json);
-  if (!snapshot) return null;
-  const { payload, content_json } = archiveForm(snapshot);
+  const form = archivableForm(row.content_json);
+  if (!form) return null;
   return {
     card_id,
     revision,
     filename: snapshotName(card_id),
-    payload,
+    payload: form.payload,
     original: row.content_json,
-    replacement: content_json,
+    replacement: form.content_json,
   };
 }
 /** Swap an uploaded revision for its stub, unless it changed meanwhile. */
