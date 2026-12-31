@@ -9,8 +9,25 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #521**: Use one stop gate for re-entry decisions
+- **PR #523**: refactor(board): share the goal lookup in goalDone and goalReopen
+- **PR #520**: refactor(install): share launcher receipt checks for Claude and Antigravity
+- **PR #518**: Share one private Squad context factory for cards, board, diverge and reviews
+- **PR #519**: Share runtime executable lookup between the supervisor and waker
+- **PR #510**: feat: offload generic evidence, handoff attachments and node snapshots
+- **Issue #513** (closed): Use one stop-rule implementation for re-entry
+- **Issue #512** (closed): Share the goal lookup and missing-id guard in goalDone and goalReopen
+- **Issue #511** (closed): Share copy-install launcher receipt checks for Claude and Antigravity
+- **Issue #515** (closed): Share one private Squad context factory for cards, board, diverge and reviews
+- **Issue #517** (closed): Share runtime executable lookup between the supervisor and waker
+- **Issue #455** (closed): Extend artifact offload to generic evidence, handoffs and archived snapshots
+
 ### 2026-12-30
 
+- **PR #516**: Require one completed-run hook for supervisor adapters
+- **Issue #495** (closed): Use one completed-turn hook for all supervisor adapters
 - **PR #509**: fix(waker): keep watermarks across quiet-gap resets and retire finished wake pids
 - **Issue #508** (closed): Preserve wokenThrough and wokenReview watermarks across quiet-gap TTL resets and fix EPERM in-flight check in squad waker
 
