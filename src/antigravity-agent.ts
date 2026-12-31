@@ -84,8 +84,6 @@ export function buildAntigravityArgs(opts: {
 export function parseAntigravityArgs(rest: string[]): AgentOptions {
   return parseAgentArgs(rest, {
     runtime: "antigravity",
-    defaultBin: "agy",
-    binEnv: "SQUAD_ANTIGRAVITY_BIN",
     binFlag: "--agy",
     usage: ANTIGRAVITY_AGENT_USAGE,
   });

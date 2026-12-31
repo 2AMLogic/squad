@@ -42,7 +42,6 @@ export function buildOpencodeArgs(opts: {
 export function parseOpencodeAgentArgs(rest: string[]): AgentOptions {
   return parseAgentArgs(rest, {
     runtime: "opencode",
-    binEnv: "SQUAD_OPENCODE_BIN",
     binFlag: "--opencode",
     usage: OPENCODE_AGENT_USAGE,
   });

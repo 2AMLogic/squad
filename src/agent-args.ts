@@ -4,8 +4,8 @@
  * stdout-capturing form and the result-record JSON decoder (#461), the
  * `--help` resume-flag probe and the best-effort wake-handle recorder (#443).
  *
- * An adapter supplies only what differs — default persona, the bin env var,
- * the bin flag name and its usage string — via `AgentArgSpec`. Lives apart
+ * An adapter supplies only what differs — its runtime, the bin flag name and
+ * its usage string — via `AgentArgSpec`. Lives apart
  * from `agent.ts` so adapters can import it without a circular import
  * (`agent.ts` imports every adapter).
  */
@@ -13,15 +13,11 @@ import { spawn } from "node:child_process";
 import { envNumber, openDb } from "./db.js";
 import type { AgentOptions } from "./agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "./reentry.js";
-import { upsertWakeHandle, type WakeRuntime } from "./wake-handles.js";
+import { resolveRuntimeBin, upsertWakeHandle, type WakeRuntime } from "./wake-handles.js";
 
 export interface AgentArgSpec {
-  /** Default persona (and bin name unless `defaultBin` is set) when nothing overrides it, e.g. `codex`. */
-  runtime: string;
-  /** Default binary name when it differs from `runtime`, e.g. `agy` for `antigravity`. */
-  defaultBin?: string;
-  /** Env var naming the runtime binary, e.g. `SQUAD_CODEX_BIN`. */
-  binEnv: string;
+  /** Default persona, and the key `resolveRuntimeBin` picks the binary by, e.g. `codex`. */
+  runtime: WakeRuntime;
   /** Flag that overrides the binary, e.g. `--codex`. */
   binFlag: string;
   usage: string;
@@ -30,7 +26,7 @@ export interface AgentArgSpec {
 export function parseAgentArgs(rest: string[], spec: AgentArgSpec): AgentOptions {
   const opts: AgentOptions = {
     persona: process.env.SQUAD_PERSONA || spec.runtime,
-    bin: process.env[spec.binEnv] || spec.defaultBin || spec.runtime,
+    bin: resolveRuntimeBin(spec.runtime),
     ttlMinutes: envNumber("SQUAD_REENTRY_TTL_MINUTES", DEFAULT_REENTRY_TTL_MINUTES),
     maxAttempts: envNumber("SQUAD_REENTRY_MAX_ATTEMPTS", DEFAULT_REENTRY_MAX_ATTEMPTS),
     allowResume: true,
