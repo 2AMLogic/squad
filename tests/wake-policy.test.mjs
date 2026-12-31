@@ -67,6 +67,21 @@ test("both stop gates prioritize operator, stored reason, TTL, then the legacy a
   }
 });
 
+test("both stop gates honor an operator stop supplied by a class getter", () => {
+  class StoppedInput {
+    constructor() { const { operatorStopped, ...rest } = base(); Object.assign(this, rest, { hasDirectedWork: true }); }
+    get operatorStopped() { return true; }
+  }
+  const input = new StoppedInput();
+  input.maxAttempts = 3;
+  assert.equal(preLaunchStop(input), "operator stop requested");
+  const result = decide(input);
+  assert.equal(result.reason, "operator stop requested");
+  assert.equal(result.block, false);
+  assert.equal(result.sleepMs, 0);
+  assert.strictEqual(result.nextState, input.state);
+});
+
 test("a recorded zero lifetime count takes precedence over the failure count", () => {
   const input = { ...base(), state: { ...base().state, attempt: 3, totalFired: 0 },
     hasDirectedWork: true, maxAttempts: 3 };

@@ -188,7 +188,14 @@ export interface DecideResult {
  */
 export function decide(input: DecideInput): DecideResult {
   const { state, nowMs, hasDirectedWork, ttlMinutes } = input;
-  const reason = preLaunchStop({ ...input, maxAttempts: input.maxAttempts ?? 0 });
+  // Read each field explicitly: a spread would drop inherited getters such as a class's operatorStopped.
+  const reason = preLaunchStop({
+    state,
+    nowMs,
+    ttlMinutes,
+    maxAttempts: input.maxAttempts ?? 0,
+    operatorStopped: input.operatorStopped,
+  });
   if (reason !== null) {
     return { block: false, sleepMs: 0, reason, nextState: state };
   }
