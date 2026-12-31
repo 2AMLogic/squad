@@ -1022,50 +1022,19 @@ async function copyLifecycle(opts, { linkedMeta, removal, applyRemoval } = {}) {
     !previousLauncher?.["mcpServers/squad/command"] &&
     !previousLauncher?.["mcpServers/squad/args"]
   );
-  const launcherKeys = ["mcpServers/squad/command", "mcpServers/squad/args"];
-  // SQUAD_RUNTIME only means anything to the managed launcher, so it follows
-  // command/args: never injected into an unmanaged one, retained with them.
-  const launcherFields = [...launcherKeys, "mcpServers/squad/env/SQUAD_RUNTIME"];
-  const changedLauncher =
-    opts.action === "uninstall" &&
-    launcherKeys.some(
-      (key) =>
-        previousLauncher?.[key] &&
-        !equal(
-          beforeMcp.mcpServers?.squad?.[key.split("/").at(-1)],
-          previousLauncher[key].installed,
-        ),
-    );
-  const existingServer = beforeMcp.mcpServers?.squad;
-  const equivalentPaths = [];
-  if (
-    existingServer?.command === "node" &&
-    Array.isArray(existingServer.args) &&
-    existingServer.args.length === 1 &&
-    typeof existingServer.args[0] === "string" &&
-    // The managed launcher, or a pre-launcher install naming the runtime
-    // directly: both reach this source, so neither is a customization to fight.
-    [launcherPath, runtimePath].includes(
-      resolve(opts.target, existingServer.args[0]),
-    )
-  )
-    equivalentPaths.push("mcpServers/squad/args");
-  if (
-    typeof existingServer?.env?.SQUAD_RUNTIME === "string" &&
-    resolve(opts.target, existingServer.env.SQUAD_RUNTIME) === runtimePath
-  )
-    equivalentPaths.push("mcpServers/squad/env/SQUAD_RUNTIME");
-  if (
-    typeof existingServer?.env?.SQUAD_DIR === "string" &&
-    resolve(opts.target, existingServer.env.SQUAD_DIR) === join(opts.target, ".squad")
-  )
-    equivalentPaths.push("mcpServers/squad/env/SQUAD_DIR");
   const cfg = scope.jsonFields(
     ".mcp.json",
     fields,
-    externalLauncher ? launcherFields : [],
-    changedLauncher ? launcherFields : [],
-    equivalentPaths,
+    ...launcherReceiptChecks({
+      opts,
+      server: beforeMcp.mcpServers?.squad,
+      receipt: previousLauncher,
+      external: externalLauncher,
+      // The managed launcher, or a pre-launcher install naming the runtime
+      // directly: both reach this source, so neither is a customization to fight.
+      launchers: [launcherPath, runtimePath],
+      runtimePath,
+    }),
     legacyLauncher ? Object.keys(fields) : [],
   );
   if (opts.check && externalLauncher)
@@ -3704,6 +3673,47 @@ function opencodeConfig(scope, plan, opts, on, launcherRel, portableRuntime) {
       : [],
   );
 }
+// The preserve, retain and equivalent inputs to `Scope.jsonFields` for a project
+// MCP entry that starts Squad through the copy-install launcher.
+function launcherReceiptChecks({
+  opts,
+  server,
+  receipt,
+  external,
+  launchers,
+  runtimePath,
+}) {
+  const launcherKeys = ["mcpServers/squad/command", "mcpServers/squad/args"];
+  // SQUAD_RUNTIME only means anything to the managed launcher, so it follows
+  // command/args: never injected into an unmanaged one, retained with them.
+  const launcherFields = [...launcherKeys, "mcpServers/squad/env/SQUAD_RUNTIME"];
+  const changedLauncher =
+    opts.action === "uninstall" &&
+    launcherKeys.some(
+      (key) =>
+        receipt?.[key] &&
+        !equal(server?.[key.split("/").at(-1)], receipt[key].installed),
+    );
+  const names = (value, paths) =>
+    typeof value === "string" && paths.includes(resolve(opts.target, value));
+  const equivalentPaths = [];
+  if (
+    server?.command === "node" &&
+    Array.isArray(server.args) &&
+    server.args.length === 1 &&
+    names(server.args[0], launchers)
+  )
+    equivalentPaths.push("mcpServers/squad/args");
+  if (names(server?.env?.SQUAD_RUNTIME, [runtimePath]))
+    equivalentPaths.push("mcpServers/squad/env/SQUAD_RUNTIME");
+  if (names(server?.env?.SQUAD_DIR, [join(opts.target, ".squad")]))
+    equivalentPaths.push("mcpServers/squad/env/SQUAD_DIR");
+  return [
+    external ? launcherFields : [],
+    changedLauncher ? launcherFields : [],
+    equivalentPaths,
+  ];
+}
 function antigravityConfig(
   scope,
   plan,
@@ -3760,43 +3770,17 @@ function antigravityConfig(
     process.env.SQUAD_ANTIGRAVITY_PERSONA ||
     prior?.values?.[pinKey]?.installed;
   if (pin) fields[pinKey] = pin;
-  const launcherKeys = ["mcpServers/squad/command", "mcpServers/squad/args"];
-  const launcherFields = [...launcherKeys, "mcpServers/squad/env/SQUAD_RUNTIME"];
-  const changedLauncher =
-    opts.action === "uninstall" &&
-    launcherKeys.some(
-      (key) =>
-        prior?.values?.[key] &&
-        !equal(
-          existingServer?.[key.split("/").at(-1)],
-          prior.values[key].installed,
-        ),
-    );
-  const equivalentPaths = [];
-  if (
-    existingServer?.command === "node" &&
-    Array.isArray(existingServer.args) &&
-    existingServer.args.length === 1 &&
-    typeof existingServer.args[0] === "string" &&
-    resolve(opts.target, existingServer.args[0]) === join(opts.target, launcherRel)
-  )
-    equivalentPaths.push("mcpServers/squad/args");
-  if (
-    typeof existingServer?.env?.SQUAD_RUNTIME === "string" &&
-    resolve(opts.target, existingServer.env.SQUAD_RUNTIME) === runtimePath
-  )
-    equivalentPaths.push("mcpServers/squad/env/SQUAD_RUNTIME");
-  if (
-    typeof existingServer?.env?.SQUAD_DIR === "string" &&
-    resolve(opts.target, existingServer.env.SQUAD_DIR) === join(opts.target, ".squad")
-  )
-    equivalentPaths.push("mcpServers/squad/env/SQUAD_DIR");
   scope.jsonFields(
     rel,
     fields,
-    external ? launcherFields : [],
-    changedLauncher ? launcherFields : [],
-    equivalentPaths,
+    ...launcherReceiptChecks({
+      opts,
+      server: existingServer,
+      receipt: prior?.values,
+      external,
+      launchers: [join(opts.target, launcherRel)],
+      runtimePath,
+    }),
   );
 }
 function gitignore(scope) {
