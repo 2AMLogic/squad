@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { decide, initialState, wakeIntervalMs } from "../dist/reentry.js";
+import { decide, initialState, preLaunchStop, wakeIntervalMs } from "../dist/reentry.js";
 import { loadState, saveState } from "../dist/reentry-state.js";
 import { observeWakeWork } from "../dist/reentry-room.js";
 import { Squad } from "../dist/core.js";
@@ -43,6 +43,52 @@ test("failed launch delay cannot be shortened by mentions, reviews, or claims", 
   for (const overrides of [{ operatorStopped: true }, { ttlMinutes: 0 }, { maxAttempts: 1 }]) {
     assert.equal(decide({ ...opts, state: fired.nextState, ...overrides }).block, false);
   }
+});
+
+test("both stop gates prioritize operator, stored reason, TTL, then the legacy attempt cap", () => {
+  const firstArmedAt = new Date(now).toISOString();
+  const legacy = { attempt: 3, firstArmedAt, nextFireAt: null, lastFiredAt: null };
+  const stopped = { ...legacy, stoppedReason: "paused for review" };
+  const expired = { ...base(), state: legacy, ttlMinutes: 1, nowMs: now + 60_000, maxAttempts: 3,
+    hasDirectedWork: true, failureBackoff: true };
+
+  for (const [input, reason] of [
+    [{ ...expired, state: stopped, operatorStopped: true }, "operator stop requested"],
+    [{ ...expired, state: stopped }, "paused for review"],
+    [expired, `TTL of 1m exceeded since ${firstArmedAt}`],
+    [{ ...expired, nowMs: now }, `attempt cap of 3 reached (3 re-entries since ${firstArmedAt})`],
+  ]) {
+    assert.equal(preLaunchStop(input), reason);
+    const result = decide(input);
+    assert.equal(result.reason, reason);
+    assert.equal(result.block, false);
+    assert.equal(result.sleepMs, 0);
+    assert.strictEqual(result.nextState, input.state);
+  }
+});
+
+test("both stop gates honor an operator stop supplied by a class getter", () => {
+  class StoppedInput {
+    constructor() { const { operatorStopped, ...rest } = base(); Object.assign(this, rest, { hasDirectedWork: true }); }
+    get operatorStopped() { return true; }
+  }
+  const input = new StoppedInput();
+  input.maxAttempts = 3;
+  assert.equal(preLaunchStop(input), "operator stop requested");
+  const result = decide(input);
+  assert.equal(result.reason, "operator stop requested");
+  assert.equal(result.block, false);
+  assert.equal(result.sleepMs, 0);
+  assert.strictEqual(result.nextState, input.state);
+});
+
+test("a recorded zero lifetime count takes precedence over the failure count", () => {
+  const input = { ...base(), state: { ...base().state, attempt: 3, totalFired: 0 },
+    hasDirectedWork: true, maxAttempts: 3 };
+  assert.equal(preLaunchStop(input), null);
+  const result = decide(input);
+  assert.equal(result.block, true);
+  assert.equal(result.nextState.totalFired, 1);
 });
 
 test("persistent directed work spends lifetime cap even though failure counter resets", () => {

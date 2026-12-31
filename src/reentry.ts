@@ -110,11 +110,9 @@ export function initialState(nowIso: string): ReentryState {
 }
 
 /**
- * The pre-launch gate, checked before the *first* run of an adapter that
- * launches processes (Codex) and mirrored by `decide()` before every later one.
- * Returns a human-readable reason to refuse to launch, or `null` to proceed.
- * Same precedence as `decide()`: operator-stop, stored stop reason, TTL, then
- * the attempt cap.
+ * Shared stop gate for the supervisor before launch and for every `decide()`.
+ * Returns the first applicable reason (operator stop, stored reason, TTL, attempt
+ * cap), or `null` to proceed.
  */
 export function preLaunchStop(opts: {
   state: ReentryState;
@@ -128,8 +126,9 @@ export function preLaunchStop(opts: {
   if (ttlExceeded(opts.state.firstArmedAt, opts.ttlMinutes, opts.nowMs)) {
     return `TTL of ${opts.ttlMinutes}m exceeded since ${opts.state.firstArmedAt}`;
   }
-  if (opts.maxAttempts > 0 && (opts.state.totalFired ?? opts.state.attempt) >= opts.maxAttempts) {
-    return `attempt cap of ${opts.maxAttempts} reached (${opts.state.totalFired ?? opts.state.attempt} re-entries since ${opts.state.firstArmedAt})`;
+  const totalFired = opts.state.totalFired ?? opts.state.attempt;
+  if (opts.maxAttempts > 0 && totalFired >= opts.maxAttempts) {
+    return `attempt cap of ${opts.maxAttempts} reached (${totalFired} re-entries since ${opts.state.firstArmedAt})`;
   }
   return null;
 }
@@ -185,46 +184,27 @@ export interface DecideResult {
  * the caller has already handled Claude Code's own `stop_hook_active`
  * same-turn loop guard — see `reentry-hook.ts`).
  *
- * Precedence, each checked before the next: operator-stop, then TTL, then
- * the attempt cap, then failure delay, then directed work, then claims/idle.
- * Operator-stop, TTL, and the attempt cap all unconditionally allow the
- * stop — neither directed work nor an in-progress backoff window can
- * override them.
+ * Check the shared stop gate before failure delay, directed work and claim/idle wakes.
  */
 export function decide(input: DecideInput): DecideResult {
-  const { state, nowMs, hasDirectedWork, operatorStopped, ttlMinutes } = input;
+  const { state, nowMs, hasDirectedWork, ttlMinutes } = input;
+  // Read each field explicitly: a spread would drop inherited getters such as a class's operatorStopped.
+  const reason = preLaunchStop({
+    state,
+    nowMs,
+    ttlMinutes,
+    maxAttempts: input.maxAttempts ?? 0,
+    operatorStopped: input.operatorStopped,
+  });
+  if (reason !== null) {
+    return { block: false, sleepMs: 0, reason, nextState: state };
+  }
+
   const totalFired = state.totalFired ?? state.attempt;
   const backoff = input.backoff ?? DEFAULT_BACKOFF;
   const rand = input.rand ?? Math.random;
   const sleepCapMs = Math.max(0, Math.min(input.sleepCapMs ?? DEFAULT_SLEEP_CAP_MS,
     Date.parse(state.firstArmedAt) + ttlMinutes * 60_000 - nowMs));
-
-  if (operatorStopped) {
-    return { block: false, sleepMs: 0, reason: "operator stop requested", nextState: state };
-  }
-
-  if (state.stoppedReason) {
-    return { block: false, sleepMs: 0, reason: state.stoppedReason, nextState: state };
-  }
-
-  if (ttlExceeded(state.firstArmedAt, ttlMinutes, nowMs)) {
-    return {
-      block: false,
-      sleepMs: 0,
-      reason: `TTL of ${ttlMinutes}m exceeded since ${state.firstArmedAt}`,
-      nextState: state,
-    };
-  }
-
-  const maxAttempts = input.maxAttempts ?? 0;
-  if (maxAttempts > 0 && totalFired >= maxAttempts) {
-    return {
-      block: false,
-      sleepMs: 0,
-      reason: `attempt cap of ${maxAttempts} reached (${totalFired} re-entries since ${state.firstArmedAt})`,
-      nextState: state,
-    };
-  }
 
   if (hasDirectedWork && !input.failureBackoff) {
     const nextState: ReentryState = {
