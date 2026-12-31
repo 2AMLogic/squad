@@ -3,12 +3,12 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T08:56:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T14:17:53Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#510**: feat: offload generic evidence, handoff attachments and node snapshots *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
@@ -21,7 +21,6 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#265**: Live-verify claude and opencode adapters for squad agent *(held)*
-- **#455**: Extend artifact offload to generic evidence, handoffs and archived snapshots
 
 ## Ready
 
@@ -39,7 +38,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#455**: Extend artifact offload to generic evidence, handoffs and archived snapshots
+_None._
 
 ## PRs Awaiting Review
 
@@ -51,22 +50,19 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#510**: feat: offload generic evidence, handoff attachments and node snapshots *(held: champion merge-risk hold)*
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#78**: Research integration: Validate a second research room for one week *(curated)* *(held)*
-- **#455**: Extend artifact offload to generic evidence, handoffs and archived snapshots *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#453**: [Epic #416] Phase 4: Content-addressed encrypted blob offload for large artifacts and snapshots *(architect)* *(held)*
-- **#495**: Use one completed-turn hook for all supervisor adapters *(hermit)* *(held)*
-- **#511**: Share copy-install launcher receipt checks for Claude and Antigravity *(hermit)*
-- **#512**: Share the goal lookup and missing-id guard in goalDone and goalReopen *(hermit)*
-- **#513**: Use one stop-rule implementation for re-entry *(hermit)*
+- **#453**: [Epic #416] Phase 4: Content-addressed encrypted blob offload for large artifacts and snapshots *(architect)*
+- **#522**: Share SIGINT and SIGTERM handling across CLI commands *(hermit)*
+- **#524**: Iterate registered adapter entries directly in squad doctor *(hermit)*
 
 ## Epics
 
@@ -76,15 +72,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 2 |
+| Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 2 |
-| Architect / Hermit proposals | 5 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 1 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 1 |
 <!-- guide:plan-body:end -->
