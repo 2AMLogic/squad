@@ -130,7 +130,7 @@ const SAVED = [
 ];
 
 /** A room on disk, opted in and targeted through its own config files when asked. */
-function room(t, { daemon, offload = true, inline = CEILING } = {}) {
+function room(t, { daemon, offload = true, inline = CEILING, encoding } = {}) {
   const dir = join(scratch(t), ".squad");
   const saved = SAVED.map((name) => [name, process.env[name]]);
   for (const name of SAVED) delete process.env[name];
@@ -142,6 +142,12 @@ function room(t, { daemon, offload = true, inline = CEILING } = {}) {
     }
   });
   mkdirSync(dir);
+  if (encoding) {
+    // The encoding is fixed by the first table, so it has to be set before the room is created.
+    const seed = new DatabaseSync(join(dir, "squad.db"));
+    seed.exec(`PRAGMA encoding = '${encoding}'; CREATE TABLE seed (x)`);
+    seed.close();
+  }
   if (daemon)
     writeFileSync(join(dir, "safehouse.json"), JSON.stringify({ socket: daemon.socketPath, room: ROOM }));
   if (offload) writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: inline }));
@@ -933,6 +939,207 @@ test("node compact rechecks revision origin before each upload and before replac
   const after = rows();
   assert.deepEqual(after.slice(0, 2), before.slice(0, 2));
   assert.ok(JSON.parse(after[2].content_json).archived.sha256);
+});
+
+test("room doctor counts exactly the revisions node compact can archive, without the socket or a write", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { offload: false });
+  const big = "é".repeat(CEILING);
+  const cardIds = Array.from({ length: 10 }, (_, i) => squad.cardCreate({ title: `c${i}`, question: big }).id);
+  const small = squad.cardCreate({ title: "small", question: "small" }).id;
+  const [created, edited, adopted, legacy, archived, malformed, cardless, atCeiling, textCard, listCard] = cardIds;
+  const read = (id) => db.prepare("SELECT content_json FROM node_revisions WHERE card_id = ?").get(id).content_json;
+  const write = (id, content_json) =>
+    db.prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ?").run(content_json, id);
+  db.prepare("UPDATE node_revisions SET origin = 'edited', ts = '2020-01-02T00:00:00.000Z' WHERE card_id = ?").run(edited);
+  db.prepare("UPDATE node_revisions SET origin = 'adopted', ts = '2019-01-01T00:00:00.000Z' WHERE card_id = ?").run(adopted);
+  write(legacy, JSON.stringify({ ...JSON.parse(read(legacy)), evidence: [], transitions: [] }));
+  write(archived, JSON.stringify({ archived: { sha256: "0".repeat(64), size: 1 }, id: archived, pad: big }));
+  write(malformed, `{${big}`);
+  write(cardless, JSON.stringify({ card: null, pad: big }));
+  write(textCard, JSON.stringify({ ...JSON.parse(read(textCard)), card: big }));
+  write(listCard, JSON.stringify({ ...JSON.parse(read(listCard)), card: [big] }));
+  // Exactly at the ceiling in bytes: eligibility is strictly above it.
+  const padded = (length) => JSON.stringify({ card: { question: "a".repeat(length) } });
+  write(atCeiling, padded(CEILING - Buffer.byteLength(padded(0))));
+  assert.equal(Buffer.byteLength(read(atCeiling)), CEILING);
+  assert.ok(Buffer.byteLength(read(small)) <= CEILING);
+  const eligible = [created, edited];
+  const bytes = eligible.reduce((sum, id) => sum + Buffer.byteLength(read(id)), 0);
+  assert.ok(bytes > eligible.reduce((sum, id) => sum + read(id).length, 0), "the fixture is multibyte");
+
+  const offloadFindings = (report) =>
+    report.findings.filter((f) => f.category === "storage_bloat" && /offloaded/.test(f.summary));
+  const off = squad.roomDoctor();
+  assert.equal(off.storage.archivable_revisions, null);
+  assert.deepEqual(offloadFindings(off), []);
+
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const noTarget = envFor(dir);
+  const withoutTarget = await cli(["doctor", "--room", "--json"], noTarget);
+  assert.equal(withoutTarget.status, 0, withoutTarget.stderr);
+  assert.equal(JSON.parse(withoutTarget.stdout).storage.archivable_revisions, null);
+  assert.deepEqual(offloadFindings(JSON.parse(withoutTarget.stdout)), []);
+
+  const unreachable = envFor(dir, {
+    SQUAD_RELAY_SAFEHOUSE_SOCKET: join(dir, "absent.sock"),
+    SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM,
+  });
+  const state = () => ({
+    version: db.prepare("PRAGMA user_version").get().user_version,
+    schema: db.prepare("SELECT sql FROM sqlite_schema ORDER BY name").all(),
+    revisions: db.prepare("SELECT * FROM node_revisions ORDER BY card_id").all(),
+    sessions: db.prepare("SELECT * FROM sessions").all(),
+    changes: db.prepare("PRAGMA data_version").get().data_version,
+  });
+  const before = state();
+  assert.equal(before.version, 13);
+  const json = await cli(["doctor", "--room", "--json"], unreachable);
+  assert.equal(json.status, 0, json.stderr);
+  const report = JSON.parse(json.stdout);
+  assert.deepEqual(report.storage.archivable_revisions, {
+    count: 2,
+    payload_bytes: bytes,
+    oldest_ts: "2020-01-02T00:00:00.000Z",
+  });
+  const [finding] = offloadFindings(report);
+  assert.equal(finding.severity, "info");
+  assert.match(finding.next_step, /squad node compact/);
+  assert.match(finding.next_step, new RegExp(`^First repair revision 1 of science card ${malformed}:`));
+  assert.deepEqual(report.storage.unreadable_revisions, [{ card_id: malformed, revision: 1 }]);
+  const text = await cli(["doctor", "--room"], unreachable);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, new RegExp(`archivable node_revisions \\(offload active\\): 2 \\(.*, ${bytes} bytes\\)`));
+  assert.match(text.stdout, /can be offloaded/);
+  const reachable = await cli(["doctor", "--room", "--json"], {
+    ...unreachable,
+    SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath,
+  });
+  assert.equal(reachable.status, 0, reachable.stderr);
+  assert.equal(JSON.parse(reachable.stdout).storage.archivable_revisions.count, 2);
+  assert.equal(daemon.requests.length, 0);
+  assert.deepEqual(state(), before);
+
+  const client = new Client({ name: "offload-test", version: "0.0.0" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env: unreachable }));
+  t.after(() => client.close());
+  const mcp = await client.callTool({ name: "squad_room_doctor", arguments: {} });
+  assert.ok(!mcp.isError, JSON.stringify(mcp));
+  assert.deepEqual(
+    JSON.parse(mcp.content[0].text).storage.archivable_revisions,
+    report.storage.archivable_revisions,
+  );
+
+  // The recommended command fails on the damaged row until it is repaired, as the finding says.
+  const online = { ...unreachable, SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath };
+  const blocked = await cli(["node", "compact"], online);
+  assert.equal(blocked.status, 1);
+  assert.equal(daemon.requests.length, 0);
+  const damaged = read(malformed);
+  const kept = [textCard, listCard].map(read);
+  write(malformed, JSON.stringify({ card: null }));
+  const repaired = squadReport(await cli(["doctor", "--room", "--json"], online));
+  assert.deepEqual(repaired.storage.unreadable_revisions, []);
+  assert.doesNotMatch(offloadFindings(repaired)[0].next_step, /repair/);
+  const compact = await cli(["node", "compact"], online);
+  assert.equal(compact.status, 0, compact.stderr);
+  for (const id of eligible) assert.ok(JSON.parse(read(id)).archived);
+  assert.deepEqual([textCard, listCard].map(read), kept);
+  write(malformed, damaged);
+
+  // Unusable settings cost only the offload section.
+  const broken = [
+    { ...unreachable, SQUAD_OFFLOAD: "yes" },
+    { ...unreachable, SQUAD_OFFLOAD_INLINE_BYTES: "none" },
+    noTarget, // with a half-configured target, below
+    unreachable, // with a malformed offload.json, below
+  ];
+  broken[2] = { ...noTarget, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM };
+  for (const [i, env] of broken.entries()) {
+    if (i === 3) writeFileSync(join(dir, "offload.json"), "{not json");
+    const result = await cli(["doctor", "--room"], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /== Storage ==/);
+    assert.match(result.stdout, /uncompacted snapshot|uncompacted pre-0\.19\.50/);
+    assert.doesNotMatch(result.stdout, /can be offloaded|archivable node_revisions/);
+  }
+});
+
+test("room doctor warns from 10 MiB and clears once node compact has archived the revisions", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, offload: false });
+  squad.cardCreate({ title: "big", question: "q".repeat(CEILING) });
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const doctor = async () => {
+    const result = await cli(["doctor", "--room", "--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    return {
+      archivable: report.storage.archivable_revisions,
+      findings: report.findings.filter((f) => f.category === "storage_bloat" && /offloaded/.test(f.summary)),
+    };
+  };
+  const stored = () => db.prepare("SELECT content_json FROM node_revisions").get().content_json;
+  const resize = (size) => {
+    const snapshot = JSON.parse(stored());
+    snapshot.card.question = "";
+    snapshot.card.question = "q".repeat(size - Buffer.byteLength(JSON.stringify(snapshot)));
+    db.prepare("UPDATE node_revisions SET content_json = ?").run(JSON.stringify(snapshot));
+    assert.equal(Buffer.byteLength(stored()), size);
+  };
+  resize(10 * MIB - 1);
+  assert.equal((await doctor()).findings[0].severity, "info");
+  resize(10 * MIB);
+  assert.equal((await doctor()).findings[0].severity, "warning");
+
+  resize(4 * CEILING);
+  const compact = await cli(["node", "compact"], env);
+  assert.equal(compact.status, 0, compact.stderr);
+  assert.equal(JSON.parse(compact.stdout).archived_revisions, 1);
+  assert.deepEqual(await doctor(), { archivable: { count: 0, payload_bytes: 0, oldest_ts: null }, findings: [] });
+});
+
+function squadReport(result) {
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test("room doctor and node compact leave out a revision too large to upload", async (t) => {
+  const daemon = await mockSafehoused(t);
+  const { db, dir, squad } = room(t, { daemon, offload: false });
+  // The oversized one comes first, so compact has to get past it.
+  for (const size of [11 * MIB, 5 * MIB, 5 * MIB]) squad.cardCreate({ title: "big", question: "q".repeat(size) });
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath, SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const rows = () => db.prepare("SELECT content_json FROM node_revisions ORDER BY card_id").all();
+  const before = rows();
+  const bytes = before.slice(1).reduce((sum, row) => sum + Buffer.byteLength(row.content_json), 0);
+  const report = squadReport(await cli(["doctor", "--room", "--json"], env));
+  assert.equal(report.storage.archivable_revisions.count, 2);
+  assert.equal(report.storage.archivable_revisions.payload_bytes, bytes);
+  assert.equal(report.findings.find((f) => /offloaded/.test(f.summary)).severity, "warning");
+
+  const compact = await cli(["node", "compact"], env);
+  assert.equal(compact.status, 0, compact.stderr);
+  assert.equal(JSON.parse(compact.stdout).archived_revisions, 2);
+  assert.equal(rows()[0].content_json, before[0].content_json);
+  const after = squadReport(await cli(["doctor", "--room", "--json"], env));
+  assert.equal(after.storage.archivable_revisions.count, 0);
+  assert.equal(after.findings.find((f) => /offloaded/.test(f.summary)), undefined);
+});
+
+test("room doctor measures archivable revisions in SQLite's stored bytes", async (t) => {
+  const { db, dir, squad } = room(t, { offload: false, encoding: "UTF-16le" });
+  assert.equal(db.prepare("PRAGMA encoding").get().encoding, "UTF-16le");
+  squad.cardCreate({ title: "big", question: "q".repeat(5 * MIB + 1024) });
+  writeFileSync(join(dir, "offload.json"), JSON.stringify({ enabled: true, inline_bytes: CEILING }));
+  const env = envFor(dir, { SQUAD_RELAY_SAFEHOUSE_SOCKET: join(dir, "absent.sock"), SQUAD_RELAY_SAFEHOUSE_ROOM: ROOM });
+  const report = squadReport(await cli(["doctor", "--room", "--json"], env));
+  const { bytes } = db.prepare("SELECT LENGTH(CAST(content_json AS BLOB)) AS bytes FROM node_revisions").get();
+  assert.ok(bytes >= 10 * MIB);
+  assert.equal(report.storage.archivable_revisions.payload_bytes, bytes);
+  assert.equal(report.findings.find((f) => /offloaded/.test(f.summary)).severity, "warning");
 });
 
 test("positional node create keeps the full question but bounds its announcement in UTF-8 bytes", async (t) => {

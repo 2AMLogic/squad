@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { MAX_BLOB_BYTES } from "./blobs.js";
 import {
   cardCreate,
   rowToCard,
@@ -230,28 +231,60 @@ export function revisionsOver(db: DatabaseSync, ceiling: number): { card_id: num
     .all(ceiling)
     .map((row) => ({ card_id: Number(row.card_id), revision: Number(row.revision) }));
 }
-export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number, ceiling: number): ArchiveCandidate | null {
-  const row = db
-    .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
-    .get(card_id, revision, ceiling) as { content_json: string } | undefined;
-  if (!row) return null;
+/**
+ * A stored row and the upload that would archive it, or null when the archive
+ * pass cannot move it: not a full compact snapshot, or an upload over the file
+ * transfer cap.
+ */
+function archivableForm(content_json: string): ReturnType<typeof archiveForm> | null {
   let stored: unknown;
   try {
-    stored = JSON.parse(row.content_json);
+    stored = JSON.parse(content_json);
   } catch {
     return null;
   }
   if (!stored || typeof stored !== "object" || isArchived(stored) || isLegacySnapshot(stored)) return null;
   const snapshot = stored as Snapshot;
-  if (!snapshot.card) return null;
-  const { payload, content_json } = archiveForm(snapshot);
+  // The upload spreads the card, which would turn a string or array into another value.
+  const { card } = snapshot;
+  if (!card || typeof card !== "object" || Array.isArray(card)) return null;
+  const form = archiveForm(snapshot);
+  return form.payload.length > MAX_BLOB_BYTES ? null : form;
+}
+export interface ArchivableRevisions {
+  count: number;
+  /** Stored `content_json` bytes of those revisions. */
+  payload_bytes: number;
+  oldest_ts: string | null;
+}
+/** What {@link archiveCandidate} would accept over `ceiling` bytes, without changing anything. */
+export function archivableRevisions(db: DatabaseSync, ceiling: number): ArchivableRevisions {
+  const report: ArchivableRevisions = { count: 0, payload_bytes: 0, oldest_ts: null };
+  const rows = db
+    .prepare(`SELECT content_json, LENGTH(CAST(content_json AS BLOB)) AS bytes, ts FROM node_revisions WHERE ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .iterate(ceiling) as Iterable<{ content_json: string; bytes: number; ts: string }>;
+  for (const { content_json, bytes, ts } of rows) {
+    if (!archivableForm(content_json)) continue;
+    report.count++;
+    report.payload_bytes += Number(bytes);
+    if (report.oldest_ts === null || ts < report.oldest_ts) report.oldest_ts = ts;
+  }
+  return report;
+}
+export function archiveCandidate(db: DatabaseSync, card_id: number, revision: number, ceiling: number): ArchiveCandidate | null {
+  const row = db
+    .prepare(`SELECT content_json FROM node_revisions WHERE card_id = ? AND revision = ? AND ${ARCHIVABLE_ORIGIN} AND ${OVER_CEILING}`)
+    .get(card_id, revision, ceiling) as { content_json: string } | undefined;
+  if (!row) return null;
+  const form = archivableForm(row.content_json);
+  if (!form) return null;
   return {
     card_id,
     revision,
     filename: snapshotName(card_id),
-    payload,
+    payload: form.payload,
     original: row.content_json,
-    replacement: content_json,
+    replacement: form.content_json,
   };
 }
 /** Swap an uploaded revision for its stub, unless it changed meanwhile. */
@@ -414,6 +447,36 @@ export function revisionStorage(db: DatabaseSync) {
       (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count,
   };
 }
+/** Text that SQLite's JSON functions read in full, the same way JavaScript does. */
+const SQLITE_READABLE_JSON = `typeof(content_json) = 'text'
+                  AND instr(content_json, char(0)) = 0
+                  AND json_valid(content_json)`;
+export interface RevisionKey {
+  card_id: number;
+  revision: number;
+}
+/**
+ * Revisions {@link compactNodeRevisions} cannot parse. It stops at the first
+ * one, so `squad node compact` neither compacts past it nor archives anything.
+ */
+export function unreadableRevisions(db: DatabaseSync): RevisionKey[] {
+  const rows = db
+    .prepare(
+      `SELECT card_id, revision, content_json FROM node_revisions
+        WHERE CASE WHEN ${SQLITE_READABLE_JSON} THEN 0 ELSE 1 END
+        ORDER BY card_id, revision`,
+    )
+    .iterate() as Iterable<{ card_id: number; revision: number; content_json: string }>;
+  const unreadable: RevisionKey[] = [];
+  for (const { card_id, revision, content_json } of rows) {
+    try {
+      JSON.parse(content_json);
+    } catch {
+      unreadable.push({ card_id: Number(card_id), revision: Number(revision) });
+    }
+  }
+  return unreadable;
+}
 /**
  * Recovery for rooms written by schema 11 and earlier (#378): rewrites each
  * revision that embeds its evidence and transition lists into the compact
@@ -443,9 +506,7 @@ export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
   const candidates = db.prepare(
     `SELECT card_id, revision FROM node_revisions
       WHERE (card_id, revision) > (?, ?)
-        AND CASE WHEN typeof(content_json) = 'text'
-                  AND instr(content_json, char(0)) = 0
-                  AND json_valid(content_json)
+        AND CASE WHEN ${SQLITE_READABLE_JSON}
               THEN EXISTS (SELECT 1 FROM json_each(content_json)
                            WHERE json_each.key = 'evidence' AND json_each.type = 'array')
               ELSE 1 END

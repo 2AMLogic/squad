@@ -3,6 +3,13 @@ import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import type { CrossRoomRequestView, Message, PendingDeliveryView, Squad } from "./core.js";
 import { liveNodeReviewRequests } from "./steward.js";
+import {
+  archivableRevisions,
+  unreadableRevisions,
+  type ArchivableRevisions,
+  type RevisionKey,
+} from "./nodes.js";
+import { offloadPolicy } from "./offload.js";
 import type { IntegrationEvidence } from "./integration-ledger.js";
 import {
   formatDuration,
@@ -168,6 +175,10 @@ export interface RoomStorageReport {
   table_bytes_source: TableBytesSource;
   tables: TableStorageEntry[];
   uncompacted_revisions: UncompactedRevisionsReport;
+  /** Revisions `squad node compact` can archive; null unless offload is active with usable settings. */
+  archivable_revisions: ArchivableRevisions | null;
+  /** Revisions that are not readable JSON; `squad node compact` fails until they are repaired. */
+  unreadable_revisions: RevisionKey[];
   prunable_messages: PrunableMessagesReport;
 }
 
@@ -376,6 +387,7 @@ const DEFAULT_TOP_TABLES = 8;
 const MB = 1024 * 1024;
 const COMPACT_WARNING_BYTES = 10 * MB;
 const PRUNE_WARNING_BYTES = 10 * MB;
+const ARCHIVE_WARNING_BYTES = 10 * MB;
 
 function fileSizeOrZero(path: string): number {
   try {
@@ -432,6 +444,26 @@ function inspectUncompactedRevisions(db: DatabaseSync): UncompactedRevisionsRepo
     payload_bytes: Number(row.payload_bytes),
     oldest_ts: row.oldest_ts ?? null,
   };
+}
+
+/** Resolves the offload settings locally: no safehouse request is made. */
+function inspectArchivableRevisions(db: DatabaseSync): ArchivableRevisions | null {
+  let policy;
+  try {
+    policy = offloadPolicy(db);
+  } catch {
+    // Unusable settings cost this section only, not the rest of the diagnostics.
+    return null;
+  }
+  return policy.active ? archivableRevisions(db, policy.inlineBytes) : null;
+}
+
+/** What has to happen before `squad node compact` can run to the end; empty when nothing does. */
+function compactPrerequisite(unreadable: RevisionKey[]): string {
+  const first = unreadable[0];
+  if (!first) return "";
+  const others = unreadable.length > 1 ? ` (and ${unreadable.length - 1} more)` : "";
+  return `First repair revision ${first.revision} of science card ${first.card_id}${others}: its content_json is not readable JSON, and 'squad node compact' fails on it without archiving anything. `;
 }
 
 function inspectPrunableMessages(db: DatabaseSync, nowMs: number): PrunableMessagesReport {
@@ -620,6 +652,8 @@ export function inspectRoomStorage(
   }
 
   const uncompacted_revisions = inspectUncompactedRevisions(db);
+  const archivable_revisions = inspectArchivableRevisions(db);
+  const unreadable_revisions = unreadableRevisions(db);
   const prunable_messages = inspectPrunableMessages(db, nowMs);
 
   return {
@@ -632,6 +666,8 @@ export function inspectRoomStorage(
     table_bytes_source,
     tables,
     uncompacted_revisions,
+    archivable_revisions,
+    unreadable_revisions,
     prunable_messages,
   };
 }
@@ -855,7 +891,18 @@ export function buildRoomDoctorReport(input: RoomDoctorInput): RoomDoctorReport 
         summary: `${legacy.count} uncompacted pre-0.19.50 node_revisions snapshot(s) hold ${formatBytes(legacy.payload_bytes)} (${legacy.payload_bytes} bytes).`,
         evidence: `node_revisions has ${legacy.count} of ${legacy.total_revisions} revision(s) embedding full evidence/transition lists (${legacy.payload_bytes} payload bytes, ${formatBytes(legacy.payload_bytes)}; room total ${formatBytes(storage.total_bytes)} = ${formatBytes(storage.db_bytes)} db + ${formatBytes(storage.wal_bytes)} WAL).`,
         age_ms: legacy.oldest_ts ? now - Date.parse(legacy.oldest_ts) : null,
-        next_step: `Run 'squad node compact' to check ~${formatBytes(legacy.payload_bytes)} of candidate snapshots against the stored evidence and transitions. It rewrites matching snapshots and preserves snapshots it cannot reconstruct.`,
+        next_step: `${compactPrerequisite(storage.unreadable_revisions)}Run 'squad node compact' to check ~${formatBytes(legacy.payload_bytes)} of candidate snapshots against the stored evidence and transitions. It rewrites matching snapshots and preserves snapshots it cannot reconstruct.`,
+      });
+    }
+    const archivable = storage.archivable_revisions;
+    if (archivable && archivable.count > 0) {
+      findings.push({
+        category: "storage_bloat",
+        severity: archivable.payload_bytes >= ARCHIVE_WARNING_BYTES ? "warning" : "info",
+        summary: `${archivable.count} oversized node_revisions row(s) holding ${formatBytes(archivable.payload_bytes)} (${archivable.payload_bytes} bytes) can be offloaded to the encrypted room.`,
+        evidence: `${archivable.count} created/edited revision(s) over the inline ceiling, ${archivable.payload_bytes} stored content_json bytes; room total ${formatBytes(storage.total_bytes)}.`,
+        age_ms: archivable.oldest_ts ? now - Date.parse(archivable.oldest_ts) : null,
+        next_step: `${compactPrerequisite(storage.unreadable_revisions)}Run 'squad node compact' to archive them; it uploads each one, so the safehouse target must be reachable.`,
       });
     }
     const prunable = storage.prunable_messages;
@@ -978,6 +1025,11 @@ export function formatRoomDoctorReport(report: RoomDoctorReport): string {
     lines.push(
       `  uncompacted node_revisions: ${legacy.count}/${legacy.total_revisions} (${formatBytes(legacy.payload_bytes)}, ${legacy.payload_bytes} bytes)`,
     );
+    const archivable = s.archivable_revisions;
+    if (archivable)
+      lines.push(
+        `  archivable node_revisions (offload active): ${archivable.count} (${formatBytes(archivable.payload_bytes)}, ${archivable.payload_bytes} bytes)`,
+      );
     const prunable = s.prunable_messages;
     if (prunable.older_than === null) {
       lines.push("  prunable messages: retention window disabled (SQUAD_RETENTION_DAYS=0)");
