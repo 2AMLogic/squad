@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inspection is local and read-only: it makes no Safehouse request (#526).
 - `squad node compact` skips a revision whose upload would exceed the 10 MiB file limit, and archives the rest,
   instead of failing at it. Doctor does not count such a revision.
+- A revision whose `card` is not an object is neither counted nor archived.
+- When a revision is not readable JSON, doctor names it as needing repair before `squad node compact` can run.
 - `squad doctor --room --json` prints the room doctor report as JSON.
 - `squad help` says that `squad node compact` also archives eligible revisions when offload is active.
 

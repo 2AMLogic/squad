@@ -245,7 +245,9 @@ function archivableForm(content_json: string): ReturnType<typeof archiveForm> | 
   }
   if (!stored || typeof stored !== "object" || isArchived(stored) || isLegacySnapshot(stored)) return null;
   const snapshot = stored as Snapshot;
-  if (!snapshot.card) return null;
+  // The upload spreads the card, which would turn a string or array into another value.
+  const { card } = snapshot;
+  if (!card || typeof card !== "object" || Array.isArray(card)) return null;
   const form = archiveForm(snapshot);
   return form.payload.length > MAX_BLOB_BYTES ? null : form;
 }
@@ -445,6 +447,36 @@ export function revisionStorage(db: DatabaseSync) {
       (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count,
   };
 }
+/** Text that SQLite's JSON functions read in full, the same way JavaScript does. */
+const SQLITE_READABLE_JSON = `typeof(content_json) = 'text'
+                  AND instr(content_json, char(0)) = 0
+                  AND json_valid(content_json)`;
+export interface RevisionKey {
+  card_id: number;
+  revision: number;
+}
+/**
+ * Revisions {@link compactNodeRevisions} cannot parse. It stops at the first
+ * one, so `squad node compact` neither compacts past it nor archives anything.
+ */
+export function unreadableRevisions(db: DatabaseSync): RevisionKey[] {
+  const rows = db
+    .prepare(
+      `SELECT card_id, revision, content_json FROM node_revisions
+        WHERE CASE WHEN ${SQLITE_READABLE_JSON} THEN 0 ELSE 1 END
+        ORDER BY card_id, revision`,
+    )
+    .iterate() as Iterable<{ card_id: number; revision: number; content_json: string }>;
+  const unreadable: RevisionKey[] = [];
+  for (const { card_id, revision, content_json } of rows) {
+    try {
+      JSON.parse(content_json);
+    } catch {
+      unreadable.push({ card_id: Number(card_id), revision: Number(revision) });
+    }
+  }
+  return unreadable;
+}
 /**
  * Recovery for rooms written by schema 11 and earlier (#378): rewrites each
  * revision that embeds its evidence and transition lists into the compact
@@ -474,9 +506,7 @@ export function compactNodeRevisions(db: DatabaseSync): NodeRevisionCompaction {
   const candidates = db.prepare(
     `SELECT card_id, revision FROM node_revisions
       WHERE (card_id, revision) > (?, ?)
-        AND CASE WHEN typeof(content_json) = 'text'
-                  AND instr(content_json, char(0)) = 0
-                  AND json_valid(content_json)
+        AND CASE WHEN ${SQLITE_READABLE_JSON}
               THEN EXISTS (SELECT 1 FROM json_each(content_json)
                            WHERE json_each.key = 'evidence' AND json_each.type = 'array')
               ELSE 1 END

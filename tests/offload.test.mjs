@@ -945,9 +945,9 @@ test("room doctor counts exactly the revisions node compact can archive, without
   const daemon = await mockSafehoused(t);
   const { db, dir, squad } = room(t, { offload: false });
   const big = "é".repeat(CEILING);
-  const cardIds = Array.from({ length: 8 }, (_, i) => squad.cardCreate({ title: `c${i}`, question: big }).id);
+  const cardIds = Array.from({ length: 10 }, (_, i) => squad.cardCreate({ title: `c${i}`, question: big }).id);
   const small = squad.cardCreate({ title: "small", question: "small" }).id;
-  const [created, edited, adopted, legacy, archived, malformed, cardless, atCeiling] = cardIds;
+  const [created, edited, adopted, legacy, archived, malformed, cardless, atCeiling, textCard, listCard] = cardIds;
   const read = (id) => db.prepare("SELECT content_json FROM node_revisions WHERE card_id = ?").get(id).content_json;
   const write = (id, content_json) =>
     db.prepare("UPDATE node_revisions SET content_json = ? WHERE card_id = ?").run(content_json, id);
@@ -957,6 +957,8 @@ test("room doctor counts exactly the revisions node compact can archive, without
   write(archived, JSON.stringify({ archived: { sha256: "0".repeat(64), size: 1 }, id: archived, pad: big }));
   write(malformed, `{${big}`);
   write(cardless, JSON.stringify({ card: null, pad: big }));
+  write(textCard, JSON.stringify({ ...JSON.parse(read(textCard)), card: big }));
+  write(listCard, JSON.stringify({ ...JSON.parse(read(listCard)), card: [big] }));
   // Exactly at the ceiling in bytes: eligibility is strictly above it.
   const padded = (length) => JSON.stringify({ card: { question: "a".repeat(length) } });
   write(atCeiling, padded(CEILING - Buffer.byteLength(padded(0))));
@@ -1003,6 +1005,8 @@ test("room doctor counts exactly the revisions node compact can archive, without
   const [finding] = offloadFindings(report);
   assert.equal(finding.severity, "info");
   assert.match(finding.next_step, /squad node compact/);
+  assert.match(finding.next_step, new RegExp(`^First repair revision 1 of science card ${malformed}:`));
+  assert.deepEqual(report.storage.unreadable_revisions, [{ card_id: malformed, revision: 1 }]);
   const text = await cli(["doctor", "--room"], unreachable);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, new RegExp(`archivable node_revisions \\(offload active\\): 2 \\(.*, ${bytes} bytes\\)`));
@@ -1025,6 +1029,23 @@ test("room doctor counts exactly the revisions node compact can archive, without
     JSON.parse(mcp.content[0].text).storage.archivable_revisions,
     report.storage.archivable_revisions,
   );
+
+  // The recommended command fails on the damaged row until it is repaired, as the finding says.
+  const online = { ...unreachable, SQUAD_RELAY_SAFEHOUSE_SOCKET: daemon.socketPath };
+  const blocked = await cli(["node", "compact"], online);
+  assert.equal(blocked.status, 1);
+  assert.equal(daemon.requests.length, 0);
+  const damaged = read(malformed);
+  const kept = [textCard, listCard].map(read);
+  write(malformed, JSON.stringify({ card: null }));
+  const repaired = squadReport(await cli(["doctor", "--room", "--json"], online));
+  assert.deepEqual(repaired.storage.unreadable_revisions, []);
+  assert.doesNotMatch(offloadFindings(repaired)[0].next_step, /repair/);
+  const compact = await cli(["node", "compact"], online);
+  assert.equal(compact.status, 0, compact.stderr);
+  for (const id of eligible) assert.ok(JSON.parse(read(id)).archived);
+  assert.deepEqual([textCard, listCard].map(read), kept);
+  write(malformed, damaged);
 
   // Unusable settings cost only the offload section.
   const broken = [

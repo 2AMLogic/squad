@@ -1539,7 +1539,10 @@ When offload is active (opted in, with a safehouse target), it also counts the
 revisions over the inline ceiling that `squad node compact` can archive, with
 their stored bytes and oldest timestamp, and recommends running it (`info` below
 10 MiB, `warning` from 10 MiB). A revision whose upload would exceed the 10 MiB
-file limit is not counted. The count is read locally, so it works while the
+file limit is not counted, nor is one whose `card` is not an object. If a
+revision is not readable JSON, `squad node compact` fails without archiving, so
+the recommendation names it as needing repair first
+(`storage.unreadable_revisions`). The count is read locally, so it works while the
 safehouse socket is unavailable; with unusable offload settings the section is
 omitted (`storage.archivable_revisions` is `null`) and the rest of the report is
 unchanged. `squad doctor --room --json` prints the report as JSON.
