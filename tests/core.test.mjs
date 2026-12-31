@@ -408,6 +408,16 @@ test("goals announce in chat and complete", () => {
   assert.match(claude.check().at(-1).body, /marked goal #\d+ done/);
 });
 
+test("goalDone on a done goal is a silent no-op", () => {
+  claude.clear();
+  const goal = claude.goalAdd("finish once");
+  const done = claude.goalDone(goal.id);
+  codex.check();
+  const same = codex.goalDone(goal.id);
+  assert.deepEqual({ ...same }, done, "the original completion is returned");
+  assert.equal(claude.check().length, 0, "no announcement for a no-op");
+});
+
 test("goalDone on missing id throws", () => {
   assert.throws(() => claude.goalDone(9999), /no goal/);
 });

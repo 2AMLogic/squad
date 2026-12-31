@@ -79,33 +79,36 @@ export function goalAdd(ctx: BoardContext, body: string): Goal {
   };
 }
 
-/** Marks a goal done and announces it in chat as a system message. */
-export function goalDone(ctx: BoardContext, id: number): Goal {
-  const goal = ctx.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-    | unknown
+/** Looks up a goal by id, throwing when there is none. */
+function requireGoal(ctx: BoardContext, id: number): Goal {
+  const goal = ctx.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as unknown as
+    | Goal
     | undefined;
   if (!goal) throw new Error(`no goal with id ${id}`);
-  if ((goal as Goal).status === "done") return goal as Goal;
+  return goal;
+}
+
+/** Marks a goal done and announces it in chat as a system message. */
+export function goalDone(ctx: BoardContext, id: number): Goal {
+  const goal = requireGoal(ctx, id);
+  if (goal.status === "done") return goal;
   const ts = now();
   ctx.db
     .prepare("UPDATE goals SET status = 'done', done_by = ?, done_ts = ? WHERE id = ?")
     .run(ctx.persona, ts, id);
-  ctx.send(`${ctx.persona} marked goal #${id} done: ${(goal as Goal).body}`, "system");
-  return { ...(goal as Goal), status: "done", done_by: ctx.persona, done_ts: ts };
+  ctx.send(`${ctx.persona} marked goal #${id} done: ${goal.body}`, "system");
+  return { ...goal, status: "done", done_by: ctx.persona, done_ts: ts };
 }
 
 /** Reopens a done goal (undoes goalDone) and announces it in chat as a system message. */
 export function goalReopen(ctx: BoardContext, id: number): Goal {
-  const goal = ctx.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as
-    | unknown
-    | undefined;
-  if (!goal) throw new Error(`no goal with id ${id}`);
-  if ((goal as Goal).status === "open") return goal as Goal;
+  const goal = requireGoal(ctx, id);
+  if (goal.status === "open") return goal;
   ctx.db
     .prepare("UPDATE goals SET status = 'open', done_by = NULL, done_ts = NULL WHERE id = ?")
     .run(id);
-  ctx.send(`${ctx.persona} reopened goal #${id}: ${(goal as Goal).body}`, "system");
-  return { ...(goal as Goal), status: "open", done_by: null, done_ts: null };
+  ctx.send(`${ctx.persona} reopened goal #${id}: ${goal.body}`, "system");
+  return { ...goal, status: "open", done_by: null, done_ts: null };
 }
 
 /**
