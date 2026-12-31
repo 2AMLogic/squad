@@ -174,7 +174,6 @@ export type CodexReentryOptions = AgentOptions;
 export function parseCodexReentryArgs(rest: string[]): CodexReentryOptions {
   return parseAgentArgs(rest, {
     runtime: "codex",
-    binEnv: "SQUAD_CODEX_BIN",
     binFlag: "--codex",
     usage: CODEX_REENTRY_USAGE,
   });

@@ -77,7 +77,6 @@ export function buildClaudeArgs(opts: {
 export function parseClaudeArgs(rest: string[]): AgentOptions {
   return parseAgentArgs(rest, {
     runtime: "claude",
-    binEnv: "SQUAD_CLAUDE_BIN",
     binFlag: "--claude",
     usage: CLAUDE_REENTRY_USAGE,
   });

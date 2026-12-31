@@ -117,12 +117,8 @@ export function setNoWake(db: DatabaseSync, persona: string, noWake: boolean): b
   return Number(res.changes) > 0;
 }
 
-/**
- * Per runtime, the env var overriding its binary and the default name. Mirrors
- * each adapter's `AgentArgSpec`, so the waker and `squad agent <runtime>`
- * launch the same program.
- */
-const WAKE_BINS: Record<WakeRuntime, { env: string; bin: string }> = {
+/** Per runtime, the env var overriding its binary and the default name. */
+const RUNTIME_BINS: Record<WakeRuntime, { env: string; bin: string }> = {
   codex: { env: "SQUAD_CODEX_BIN", bin: "codex" },
   claude: { env: "SQUAD_CLAUDE_BIN", bin: "claude" },
   opencode: { env: "SQUAD_OPENCODE_BIN", bin: "opencode" },
@@ -130,11 +126,20 @@ const WAKE_BINS: Record<WakeRuntime, { env: string; bin: string }> = {
 };
 
 /**
+ * The runtime's binary: `SQUAD_<RUNTIME>_BIN` from `env` when non-empty, else
+ * the default name. Both `parseAgentArgs` and `resolveWakeCommand` use it, so
+ * the waker and `squad agent <runtime>` select the same program.
+ */
+export function resolveRuntimeBin(runtime: WakeRuntime, env: NodeJS.ProcessEnv = process.env): string {
+  const spec = RUNTIME_BINS[runtime];
+  return env[spec.env] || spec.bin;
+}
+
+/**
  * The argv (program first) that resumes the handle's session with `prompt`.
  * Always an array -- never a shell string -- so neither a persona name nor a
  * prompt can reach a shell. Null for an unknown runtime or missing session
- * ref. The program is `SQUAD_<RUNTIME>_BIN` from `env` when non-empty, as in
- * `parseAgentArgs`.
+ * ref. The program is `resolveRuntimeBin` over `env`.
  */
 export function resolveWakeCommand(
   handle: Pick<WakeHandle, "runtime" | "session_ref">,
@@ -143,8 +148,7 @@ export function resolveWakeCommand(
 ): string[] | null {
   const ref = typeof handle.session_ref === "string" ? handle.session_ref.trim() : "";
   if (!ref || !isWakeRuntime(handle.runtime)) return null;
-  const spec = WAKE_BINS[handle.runtime];
-  const bin = env[spec.env] || spec.bin;
+  const bin = resolveRuntimeBin(handle.runtime, env);
   switch (handle.runtime) {
     case "codex":
       return [bin, "exec", "resume", ref, ...(prompt ? [prompt] : [])];

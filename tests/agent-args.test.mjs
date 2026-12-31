@@ -18,6 +18,7 @@ import { getWakeHandle } from "../dist/wake-handles.js";
 import { parseOpencodeAgentArgs } from "../dist/opencode-agent.js";
 import { parseClaudeArgs } from "../dist/claude-reentry-driver.js";
 import { parseCodexReentryArgs } from "../dist/codex-reentry-driver.js";
+import { parseAntigravityArgs } from "../dist/antigravity-agent.js";
 import { DEFAULT_REENTRY_MAX_ATTEMPTS, DEFAULT_REENTRY_TTL_MINUTES } from "../dist/reentry.js";
 
 const driverUrl = pathToFileURL(
@@ -28,7 +29,7 @@ const ENV_KEYS = [
   "SQUAD_PERSONA",
   "SQUAD_REENTRY_TTL_MINUTES",
   "SQUAD_REENTRY_MAX_ATTEMPTS",
-  "SQUAD_TEST_BIN",
+  "SQUAD_ANTIGRAVITY_BIN",
   "SQUAD_TEST_COUNT",
   "SQUAD_OPENCODE_BIN",
   "SQUAD_CLAUDE_BIN",
@@ -53,23 +54,24 @@ after(() => {
   for (const k of ENV_KEYS) assert.equal(process.env[k], INITIAL[k], `${k} was not restored`);
 });
 
+// antigravity: the one runtime whose default binary differs from its name.
 const SPEC = {
-  runtime: "fake",
-  binEnv: "SQUAD_TEST_BIN",
+  runtime: "antigravity",
   binFlag: "--fake",
   usage: "usage: squad agent fake",
 };
 
 const ADAPTERS = [
-  { name: "opencode", parse: parseOpencodeAgentArgs, runtime: "opencode", binEnv: "SQUAD_OPENCODE_BIN", binFlag: "--opencode" },
-  { name: "claude", parse: parseClaudeArgs, runtime: "claude", binEnv: "SQUAD_CLAUDE_BIN", binFlag: "--claude" },
-  { name: "codex", parse: parseCodexReentryArgs, runtime: "codex", binEnv: "SQUAD_CODEX_BIN", binFlag: "--codex" },
+  { name: "opencode", parse: parseOpencodeAgentArgs, runtime: "opencode", bin: "opencode", binEnv: "SQUAD_OPENCODE_BIN", binFlag: "--opencode" },
+  { name: "claude", parse: parseClaudeArgs, runtime: "claude", bin: "claude", binEnv: "SQUAD_CLAUDE_BIN", binFlag: "--claude" },
+  { name: "codex", parse: parseCodexReentryArgs, runtime: "codex", bin: "codex", binEnv: "SQUAD_CODEX_BIN", binFlag: "--codex" },
+  { name: "antigravity", parse: parseAntigravityArgs, runtime: "antigravity", bin: "agy", binEnv: "SQUAD_ANTIGRAVITY_BIN", binFlag: "--agy" },
 ];
 
 test("defaults come from the spec and reentry constants", () => {
   assert.deepEqual(parseAgentArgs([], SPEC), {
-    persona: "fake",
-    bin: "fake",
+    persona: "antigravity",
+    bin: "agy",
     ttlMinutes: DEFAULT_REENTRY_TTL_MINUTES,
     maxAttempts: DEFAULT_REENTRY_MAX_ATTEMPTS,
     allowResume: true,
@@ -79,7 +81,7 @@ test("defaults come from the spec and reentry constants", () => {
 
 test("env supplies persona, bin, ttl and attempts", () => {
   process.env.SQUAD_PERSONA = "envp";
-  process.env.SQUAD_TEST_BIN = "/env/bin";
+  process.env.SQUAD_ANTIGRAVITY_BIN = "/env/bin";
   process.env.SQUAD_REENTRY_TTL_MINUTES = "7";
   process.env.SQUAD_REENTRY_MAX_ATTEMPTS = "3";
   const o = parseAgentArgs([], SPEC);
@@ -91,12 +93,12 @@ test("env supplies persona, bin, ttl and attempts", () => {
 
 test("empty-string env falls back to defaults", () => {
   process.env.SQUAD_PERSONA = "";
-  process.env.SQUAD_TEST_BIN = "";
+  process.env.SQUAD_ANTIGRAVITY_BIN = "";
   process.env.SQUAD_REENTRY_TTL_MINUTES = "";
   process.env.SQUAD_REENTRY_MAX_ATTEMPTS = "";
   const o = parseAgentArgs([], SPEC);
-  assert.equal(o.persona, "fake");
-  assert.equal(o.bin, "fake");
+  assert.equal(o.persona, "antigravity");
+  assert.equal(o.bin, "agy");
   assert.equal(o.ttlMinutes, DEFAULT_REENTRY_TTL_MINUTES);
   assert.equal(o.maxAttempts, DEFAULT_REENTRY_MAX_ATTEMPTS);
 });
@@ -125,7 +127,7 @@ test("envNumber: unset, valid, zero and invalid", () => {
 
 test("flags override env and set each option", () => {
   process.env.SQUAD_PERSONA = "envp";
-  process.env.SQUAD_TEST_BIN = "/env/bin";
+  process.env.SQUAD_ANTIGRAVITY_BIN = "/env/bin";
   const o = parseAgentArgs(
     ["--persona", "p", "--fake", "/flag/bin", "--prompt", "hi", "--ttl-minutes", "5", "--max-attempts", "2", "--no-resume"],
     SPEC,
@@ -147,7 +149,7 @@ test("zero is honoured for --ttl-minutes and --max-attempts", () => {
 test("-- passes everything after it through, flag-like or not", () => {
   const o = parseAgentArgs(["--no-resume", "--", "--persona", "x", "--bogus", "--"], SPEC);
   assert.equal(o.allowResume, false);
-  assert.equal(o.persona, "fake");
+  assert.equal(o.persona, "antigravity");
   assert.deepEqual(o.extraArgs, ["--persona", "x", "--bogus", "--"]);
 });
 
@@ -195,10 +197,10 @@ test("another adapter's bin flag is unrecognized", () => {
 });
 
 for (const a of ADAPTERS) {
-  test(`${a.name} wrapper: default persona and bin are the runtime`, () => {
+  test(`${a.name} wrapper: default persona is the runtime, default bin is ${a.bin}`, () => {
     const o = a.parse([]);
     assert.equal(o.persona, a.runtime);
-    assert.equal(o.bin, a.runtime);
+    assert.equal(o.bin, a.bin);
     assert.equal(o.allowResume, true);
     assert.deepEqual(o.extraArgs, []);
   });
@@ -207,6 +209,8 @@ for (const a of ADAPTERS) {
     process.env[a.binEnv] = "/env/bin";
     assert.equal(a.parse([]).bin, "/env/bin");
     assert.equal(a.parse([a.binFlag, "/flag/bin"]).bin, "/flag/bin");
+    process.env[a.binEnv] = "";
+    assert.equal(a.parse([]).bin, a.bin);
   });
 
   test(`${a.name} wrapper: SQUAD_PERSONA sets the persona, --persona wins`, () => {
