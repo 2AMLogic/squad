@@ -447,8 +447,8 @@ export class Squad {
       touch: () => this.touch(),
       send: (body, kind) => this.send(body, kind),
       claim: (path) => this.claim(path),
-      cardContext: () => this.cardContext(),
-      reviewContext: () => this.reviewContext(),
+      cardContext: () => this.systemMessageContext(),
+      reviewContext: () => this.systemMessageContext(),
       reviewOpen: (target, body, opts) => this.reviewOpen(target, body, opts),
       reviewResolve: (id, resolution) => this.reviewResolve(id, resolution),
       integrationGet: () => this.integrationGet(),
@@ -981,43 +981,43 @@ export class Squad {
 
   goals(includeDone = false): Goal[] {
     this.touch();
-    return board.goals(this.boardContext(), includeDone);
+    return board.goals(this.systemMessageContext(), includeDone);
   }
 
   /** Adds a goal and announces it in chat as a system message; see `board.goalAdd`. */
   goalAdd(body: string): Goal {
     this.touch();
-    return board.goalAdd(this.boardContext(), body);
+    return board.goalAdd(this.systemMessageContext(), body);
   }
 
   /** Marks a goal done and announces it in chat as a system message; see `board.goalDone`. */
   goalDone(id: number): Goal {
     this.touch();
-    return board.goalDone(this.boardContext(), id);
+    return board.goalDone(this.systemMessageContext(), id);
   }
 
   /** Reopens a done goal and announces it in chat as a system message; see `board.goalReopen`. */
   goalReopen(id: number): Goal {
     this.touch();
-    return board.goalReopen(this.boardContext(), id);
+    return board.goalReopen(this.systemMessageContext(), id);
   }
 
   /** Current advisory claims, each annotated with its holder's presence; see `board.claims`. */
   claims(): ClaimView[] {
     this.touch();
-    return board.claims(this.boardContext());
+    return board.claims(this.systemMessageContext());
   }
 
   /** Stakes an advisory claim on a path and announces it in chat; see `board.claim`. */
   claim(path: string): Claim {
     this.touch();
-    return board.claim(this.boardContext(), path);
+    return board.claim(this.systemMessageContext(), path);
   }
 
   /** Drops claims on a path and announces it in chat as a system message; see `board.release`. */
   release(path: string): Claim[] {
     this.touch();
-    return board.release(this.boardContext(), path);
+    return board.release(this.systemMessageContext(), path);
   }
 
   /** Roll up non-departed sessions by persona, including expired leases. */
@@ -1209,7 +1209,7 @@ export class Squad {
   cardCreate(fields: CardCreateFields): Card {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardCreate(this.cardContext(), fields);
+      const result = cards.cardCreate(this.systemMessageContext(), fields);
       recordNodeRevision(this.db, result.id, this.persona, this.sessionId, "created");
       return result;
     });
@@ -1222,7 +1222,7 @@ export class Squad {
   cardUpdate(id: number, fields: CardUpdateFields): Card {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardUpdate(this.cardContext(), id, fields);
+      const result = cards.cardUpdate(this.systemMessageContext(), id, fields);
       recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
       return result;
     });
@@ -1234,13 +1234,13 @@ export class Squad {
    */
   cardList(opts: { phase?: CardPhase; phases?: CardPhase[] } = {}): Card[] {
     this.touch();
-    return cards.cardList(this.cardContext(), opts);
+    return cards.cardList(this.systemMessageContext(), opts);
   }
 
   /** Full card detail: the card plus its complete evidence and transition history. */
   cardGet(id: number): CardDetail {
     this.touch();
-    return cards.cardGet(this.cardContext(), id);
+    return cards.cardGet(this.systemMessageContext(), id);
   }
 
   /**
@@ -1250,7 +1250,7 @@ export class Squad {
   cardTransition(id: number, toPhase: CardPhase, note?: string): Card {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardTransition(this.cardContext(), id, toPhase, note);
+      const result = cards.cardTransition(this.systemMessageContext(), id, toPhase, note);
       recordNodeRevision(this.db, id, this.persona, this.sessionId, "edited");
       return result;
     });
@@ -1266,18 +1266,19 @@ export class Squad {
   ): CardEvidence {
     return this.nodeTransaction(() => {
       this.touch();
-      const result = cards.cardEvidenceAdd(this.cardContext(), cardId, type, provenance, body, file);
+      const result = cards.cardEvidenceAdd(this.systemMessageContext(), cardId, type, provenance, body, file);
       recordNodeRevision(this.db, cardId, this.persona, this.sessionId, "edited");
       return result;
     });
   }
 
-  private cardContext(): cards.CardContext {
-    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
-  }
-
-  private boardContext(): board.BoardContext {
-    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
+  /** The dependencies shared by the cards, board, diverge and reviews modules. */
+  private systemMessageContext() {
+    return {
+      db: this.db,
+      persona: this.persona,
+      send: (body: string, kind: "system") => this.send(body, kind),
+    };
   }
 
   /**
@@ -1489,35 +1490,31 @@ export class Squad {
     opts: { cardId?: number; expectedParticipants?: string[] } = {},
   ): DivergenceRound {
     this.touch();
-    return diverge.divergeOpen(this.divergeContext(), topic, opts);
+    return diverge.divergeOpen(this.systemMessageContext(), topic, opts);
   }
 
   /** Record this persona's independent submission; see `diverge.divergeSubmit`. */
   divergeSubmit(roundId: number, body: string): DivergenceSubmission {
     this.touch();
-    return diverge.divergeSubmit(this.divergeContext(), roundId, body);
+    return diverge.divergeSubmit(this.systemMessageContext(), roundId, body);
   }
 
   /** The caller's view of a round; see `diverge.divergeStatus`. */
   divergeStatus(roundId: number): DivergenceStatus {
     this.touch();
-    return diverge.divergeStatus(this.divergeContext(), roundId);
+    return diverge.divergeStatus(this.systemMessageContext(), roundId);
   }
 
   /** Explicitly close a round; see `diverge.divergeClose`. */
   divergeClose(roundId: number): DivergenceRound {
     this.touch();
-    return diverge.divergeClose(this.divergeContext(), roundId);
-  }
-
-  private divergeContext(): diverge.DivergeContext {
-    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
+    return diverge.divergeClose(this.systemMessageContext(), roundId);
   }
 
   /** One review request with its derived expiry. */
   reviewGet(id: number): ReviewRequestView {
     this.touch();
-    return reviews.reviewGet(this.reviewContext(), id);
+    return reviews.reviewGet(this.systemMessageContext(), id);
   }
 
   /** Open a directed review request; see `reviews.reviewOpen`. */
@@ -1532,31 +1529,31 @@ export class Squad {
     } = {},
   ): ReviewRequestView {
     this.touch();
-    return reviews.reviewOpen(this.reviewContext(), target, body, opts);
+    return reviews.reviewOpen(this.systemMessageContext(), target, body, opts);
   }
 
   /** Claim (ack) a request directed at you; see `reviews.reviewClaim`. */
   reviewClaim(id: number): ReviewRequestView {
     this.touch();
-    return reviews.reviewClaim(this.reviewContext(), id);
+    return reviews.reviewClaim(this.systemMessageContext(), id);
   }
 
   /** Resolve a request you claimed; see `reviews.reviewResolve`. */
   reviewResolve(id: number, resolution?: string | null): ReviewRequestView {
     this.touch();
-    return reviews.reviewResolve(this.reviewContext(), id, resolution);
+    return reviews.reviewResolve(this.systemMessageContext(), id, resolution);
   }
 
   /** Cancel a request (requester or target only); see `reviews.reviewCancel`. */
   reviewCancel(id: number, reason?: string | null): ReviewRequestView {
     this.touch();
-    return reviews.reviewCancel(this.reviewContext(), id, reason);
+    return reviews.reviewCancel(this.systemMessageContext(), id, reason);
   }
 
   /** Directed review requests still gating a persona; see `reviews.pendingReviews`. */
   pendingReviews(persona: string = this.persona): ReviewRequestView[] {
     this.touch();
-    return reviews.pendingReviews(this.reviewContext(), persona);
+    return reviews.pendingReviews(this.systemMessageContext(), persona);
   }
 
   /** List review requests across the room; see `reviews.reviewList`. */
@@ -1570,10 +1567,6 @@ export class Squad {
     } = {},
   ): ReviewRequestView[] {
     this.touch();
-    return reviews.reviewList(this.reviewContext(), opts);
-  }
-
-  private reviewContext(): reviews.ReviewContext {
-    return { db: this.db, persona: this.persona, send: (body, kind) => this.send(body, kind) };
+    return reviews.reviewList(this.systemMessageContext(), opts);
   }
 }
