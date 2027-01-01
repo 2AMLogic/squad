@@ -11,12 +11,14 @@ Merged PRs and closed issues from the last 30 days when this log was initialized
 
 ### 2026-12-31
 
+- **PR #527**: feat(doctor): report oversized revisions squad node compact can archive
 - **PR #521**: Use one stop gate for re-entry decisions
 - **PR #523**: refactor(board): share the goal lookup in goalDone and goalReopen
 - **PR #520**: refactor(install): share launcher receipt checks for Claude and Antigravity
 - **PR #518**: Share one private Squad context factory for cards, board, diverge and reviews
 - **PR #519**: Share runtime executable lookup between the supervisor and waker
 - **PR #510**: feat: offload generic evidence, handoff attachments and node snapshots
+- **Issue #526** (closed): Report archivable oversized compact node revisions in squad doctor --room when offload is active
 - **Issue #513** (closed): Use one stop-rule implementation for re-entry
 - **Issue #512** (closed): Share the goal lookup and missing-id guard in goalDone and goalReopen
 - **Issue #511** (closed): Share copy-install launcher receipt checks for Claude and Antigravity

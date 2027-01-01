@@ -3,7 +3,7 @@
 This snapshot follows GitHub lifecycle labels. Operator-only issues require their recorded action before autonomous dispatch. Dependency PRs outside the Loom review lane are omitted.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-31T14:17:53Z (snapshot; compare against live labels)_
+_Generated: 2027-01-01T03:48:13Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -63,6 +63,8 @@ Issues carrying `loom:curated`.
 - **#453**: [Epic #416] Phase 4: Content-addressed encrypted blob offload for large artifacts and snapshots *(architect)*
 - **#522**: Share SIGINT and SIGTERM handling across CLI commands *(hermit)*
 - **#524**: Iterate registered adapter entries directly in squad doctor *(hermit)*
+- **#528**: Use Node promise timers for five single-argument delays *(hermit)*
+- **#529**: Remove test-only Claude and Antigravity adapter resets *(hermit)*
 
 ## Epics
 
@@ -81,6 +83,6 @@ Issues carrying `loom:curated`.
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 1 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 5 |
 | Active epics | 1 |
 <!-- guide:plan-body:end -->
