@@ -64,6 +64,31 @@ test("each withInterruptSignal call gets its own signal", async () => {
   });
 });
 
+function useRoom(t, env = process.env) {
+  const dir = mkdtempSync(join(tmpdir(), "squad-signals-test-"));
+  const saved = process.env;
+  process.env = { ...env, SQUAD_DIR: dir };
+  t.after(() => {
+    process.env = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+}
+
+test("relay --follow installs both interrupt handlers before announcing startup", async (t) => {
+  useRoom(t, { SQUAD_RELAY_ENDPOINT: "http://127.0.0.1:4318/v1/logs" });
+  const before = counts();
+  const log = t.mock.method(console, "log", () => {});
+  log.mock.mockImplementationOnce((line) => {
+    assert.match(line, /^relay: following /);
+    assert.deepEqual(counts(), before.map((n) => n + 1));
+    process.kill(process.pid, "SIGTERM");
+  });
+
+  await runCli(["relay", "--follow"]);
+  assert.equal(log.mock.calls.at(-1).arguments[0], "relay: stopped (cursor at #0)");
+  assert.deepEqual(counts(), before);
+});
+
 const COMMANDS = [
   {
     method: "outlinePublish",
@@ -87,14 +112,7 @@ const COMMANDS = [
 
 for (const { method, argv, expected, result } of COMMANDS) {
   test(`squad ${argv[0]} passes its arguments and an interruptible signal to ${method}`, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "squad-signals-test-"));
-    const saved = process.env.SQUAD_DIR;
-    process.env.SQUAD_DIR = dir;
-    t.after(() => {
-      if (saved === undefined) delete process.env.SQUAD_DIR;
-      else process.env.SQUAD_DIR = saved;
-      rmSync(dir, { recursive: true, force: true });
-    });
+    useRoom(t);
     const log = t.mock.method(console, "log", () => {});
     const before = counts();
     let outcome = "resolve";

@@ -1220,11 +1220,11 @@ async function runRelay(command: RelayCommand): Promise<void> {
     // past batches the target acknowledged, so stopping mid-backfill is safe
     // to resume with another `squad relay`. One target at a time, each with
     // its own cursor, lease and error history.
-    const seconds = command.intervalMs / 1000;
-    for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
-    const lastErrors = new Map<string, string | undefined>();
     const cursors = new Map<string, number>();
     await withInterruptSignal(async (signal) => {
+      const lastErrors = new Map<string, string | undefined>();
+      const seconds = command.intervalMs / 1000;
+      for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
       while (!signal.aborted) {
         for (const config of configs) {
           const result = await relayOnce(db, config, { signal });
