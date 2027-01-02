@@ -17,6 +17,7 @@ import {
   type ReentryState,
 } from "./reentry.js";
 import { loadState, operatorStopped, saveState, withPersonaLock } from "./reentry-state.js";
+import { withInterruptSignal } from "./signals.js";
 import { writeWakerHeartbeat } from "./waker-unit.js";
 import { getWakeHandle, resolveWakeCommand, usableHere, type WakeHandle } from "./wake-handles.js";
 
@@ -574,21 +575,14 @@ export async function runWakerCommand(command: WakerCommand, overrides: Partial<
       if (r.outcomes.some((o) => o.result === "failed")) process.exitCode = 1;
       return;
     }
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-    console.log(`waker: following every ${command.intervalMs / 1000}s (Ctrl-C to stop)`);
-    try {
-      while (!controller.signal.aborted) {
+    await withInterruptSignal(async (signal) => {
+      console.log(`waker: following every ${command.intervalMs / 1000}s (Ctrl-C to stop)`);
+      while (!signal.aborted) {
         report(await wakeOnce(db, deps));
         writeWakerHeartbeat(deps.squadDir, deps.now(), command.intervalMs);
-        await sleep(command.intervalMs, undefined, { signal: controller.signal }).catch(() => {});
+        await sleep(command.intervalMs, undefined, { signal }).catch(() => {});
       }
-    } finally {
-      process.removeListener("SIGINT", stop);
-      process.removeListener("SIGTERM", stop);
-    }
+    });
     console.log("waker: stopped");
   } finally {
     db.close();

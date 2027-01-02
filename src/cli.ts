@@ -62,6 +62,7 @@ import {
   queryRoomAt,
   validateReadOnlySelect,
 } from "./query.js";
+import { withInterruptSignal } from "./signals.js";
 import { WAIT_USAGE, formatWait, runWait } from "./wait.js";
 import { PROMPT_USAGE, buildRoomPrompt, parsePromptArgs, shellPath } from "./prompt.js";
 import {
@@ -1219,20 +1220,16 @@ async function runRelay(command: RelayCommand): Promise<void> {
     // past batches the target acknowledged, so stopping mid-backfill is safe
     // to resume with another `squad relay`. One target at a time, each with
     // its own cursor, lease and error history.
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-    const seconds = command.intervalMs / 1000;
-    for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
-    const lastErrors = new Map<string, string | undefined>();
     const cursors = new Map<string, number>();
-    try {
-      while (!controller.signal.aborted) {
+    await withInterruptSignal(async (signal) => {
+      const lastErrors = new Map<string, string | undefined>();
+      const seconds = command.intervalMs / 1000;
+      for (const config of configs) console.log(`relay: following ${config.target} every ${seconds}s (Ctrl-C to stop)`);
+      while (!signal.aborted) {
         for (const config of configs) {
-          const result = await relayOnce(db, config, { signal: controller.signal });
+          const result = await relayOnce(db, config, { signal });
           cursors.set(result.target, result.cursor);
-          if (controller.signal.aborted) break;
+          if (signal.aborted) break;
           const lastError = lastErrors.get(result.target);
           if (result.status === "failed") {
             if (result.error !== lastError) console.log(formatRelayResult(result));
@@ -1242,13 +1239,10 @@ async function runRelay(command: RelayCommand): Promise<void> {
           }
           lastErrors.set(result.target, result.status === "failed" ? result.error : undefined);
         }
-        if (controller.signal.aborted) break;
-        await sleep(command.intervalMs, undefined, { signal: controller.signal }).catch(() => {});
+        if (signal.aborted) break;
+        await sleep(command.intervalMs, undefined, { signal }).catch(() => {});
       }
-    } finally {
-      process.removeListener("SIGINT", stop);
-      process.removeListener("SIGTERM", stop);
-    }
+    });
     const [only] = configs;
     console.log(
       configs.length === 1
@@ -2072,24 +2066,17 @@ export async function runCli(argv: string[]): Promise<void> {
           throw new Error(
             "usage: squad outline publish <request-key> [path] [--build-timeout-ms N]",
           );
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        process.once("SIGINT", abort);
-        process.once("SIGTERM", abort);
-        try {
-          const result = await squad.outlinePublish({
+        const result = await withInterruptSignal((signal) =>
+          squad.outlinePublish({
             request_key,
             path,
             build_timeout_ms:
               args[1] === undefined ? undefined : Number(args[1]),
-            signal: controller.signal,
-          });
-          console.log(JSON.stringify(result, null, 2));
-          if (result.attempt.status !== "verified") process.exitCode = 1;
-        } finally {
-          process.removeListener("SIGINT", abort);
-          process.removeListener("SIGTERM", abort);
-        }
+            signal,
+          }),
+        );
+        console.log(JSON.stringify(result, null, 2));
+        if (result.attempt.status !== "verified") process.exitCode = 1;
       } else
         throw new Error(COMMAND_USAGE.outline);
       break;
@@ -2126,24 +2113,17 @@ export async function runCli(argv: string[]): Promise<void> {
             args[2] === "--build-timeout-ms" &&
             /^[1-9][0-9]*$/.test(args[3]!)))
       ) {
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        process.once("SIGINT", abort);
-        process.once("SIGTERM", abort);
-        try {
-          result = await squad.nodeReview(
+        result = await withInterruptSignal((signal) =>
+          squad.nodeReview(
             integer(args[0]),
             JSON.parse(args[1]!),
             {
               build_timeout_ms:
                 args[3] === undefined ? undefined : Number(args[3]),
-              signal: controller.signal,
+              signal,
             },
-          );
-        } finally {
-          process.removeListener("SIGINT", abort);
-          process.removeListener("SIGTERM", abort);
-        }
+          ),
+        );
       } else if (action === "submit" && args.length === 4) {
         if (!/^(0|[1-9][0-9]*)$/.test(args[3]!))
           throw new Error("node: invalid configuration revision");
@@ -2169,14 +2149,11 @@ export async function runCli(argv: string[]): Promise<void> {
     case "bank": {
       if (!rest[0] || rest[0].startsWith("--") || (rest.length !== 1 && (rest.length !== 3 || rest[1] !== "--build-timeout-ms" || !/^[1-9][0-9]*$/.test(rest[2]!))))
         throw new Error(COMMAND_USAGE.bank);
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      process.once("SIGINT", abort); process.once("SIGTERM", abort);
-      try {
-        const result = await squad.bank(rest[0], { build_timeout_ms: rest[2] === undefined ? undefined : Number(rest[2]), signal: controller.signal });
-        console.log(JSON.stringify(result, null, 2));
-        if (result.status !== "verified") process.exitCode = 1;
-      } finally { process.removeListener("SIGINT", abort); process.removeListener("SIGTERM", abort); }
+      const result = await withInterruptSignal((signal) =>
+        squad.bank(rest[0]!, { build_timeout_ms: rest[2] === undefined ? undefined : Number(rest[2]), signal }),
+      );
+      console.log(JSON.stringify(result, null, 2));
+      if (result.status !== "verified") process.exitCode = 1;
       break;
     }
     case "integration": {
