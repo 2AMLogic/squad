@@ -74,6 +74,10 @@ export function registeredRuntimes(): string[] {
   return [...ADAPTERS.keys()];
 }
 
+export function registeredAdapterEntries(): MapIterator<[string, AgentAdapter]> {
+  return ADAPTERS.entries();
+}
+
 export function getAdapter(runtime: string): AgentAdapter | undefined {
   return ADAPTERS.get(runtime.toLowerCase());
 }
