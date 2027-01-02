@@ -6,7 +6,7 @@
  */
 import { accessSync, constants, existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { getAdapter, registeredRuntimes } from "./agent.js";
+import { registeredAdapterEntries } from "./agent.js";
 import { stateFile } from "./reentry-state.js";
 
 export interface AgentAdapterHealth {
@@ -35,9 +35,7 @@ export function binResolves(bin: string, pathEnv: string = process.env.PATH ?? "
 
 export function inspectAgentAdapters(squadDir: string, pathEnv?: string): AgentAdapterHealth[] {
   const out: AgentAdapterHealth[] = [];
-  for (const runtime of registeredRuntimes()) {
-    const adapter = getAdapter(runtime);
-    if (!adapter) continue;
+  for (const [runtime, adapter] of registeredAdapterEntries()) {
     // Default bin/persona exactly as `squad agent <runtime>` would resolve them.
     const opts = adapter.parseArgs([]);
     const file = stateFile(squadDir, opts.persona, "reentry");
