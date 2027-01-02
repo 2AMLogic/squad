@@ -11,6 +11,7 @@
  * Entry point: `squad agent <runtime>`; `squad codex-reentry` is an alias for
  * `squad agent codex`.
  */
+import { setTimeout as sleep } from "node:timers/promises";
 import { openDb, squadDir } from "./db.js";
 import { Squad } from "./core.js";
 import {
@@ -158,7 +159,7 @@ export async function runAgent(runtime: string, rest: string[]): Promise<Supervi
       return resumeCache;
     },
     now: () => Date.now(),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep,
     loadState: () => loadState(dir, persona, new Date().toISOString()),
     saveState: (state) => {
       try {

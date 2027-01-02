@@ -15,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import { envNumber } from "./db.js";
 import { messageProse } from "./handoff.js";
 import { opportunisticSafehouseSync, type SafehouseRelayConfig } from "./relay.js";
@@ -339,7 +340,7 @@ export interface WaitClock {
 
 export const realClock: WaitClock = {
   now: () => Date.now(),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  sleep,
 };
 
 export interface WaitOptions {
