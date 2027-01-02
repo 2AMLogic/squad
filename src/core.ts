@@ -24,6 +24,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   BLOB_REF_COLUMNS,
   canonicalRoomDir,
@@ -974,7 +975,7 @@ export class Squad {
       await opts.beforeCheck?.(Math.max(0, deadline - Date.now()));
       const messages = room.check(opts);
       if (messages.length > 0 || Date.now() >= deadline) return messages;
-      await new Promise((r) => setTimeout(r, Math.min(700, deadline - Date.now())));
+      await sleep(Math.min(700, deadline - Date.now()));
       room = opts.onPoll?.() ?? room;
     }
   }

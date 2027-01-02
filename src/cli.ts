@@ -1744,7 +1744,7 @@ export async function tailMessages(opts: {
     readHistory,
     readAfter,
     emit,
-    wait = (ms) => new Promise((r) => setTimeout(r, ms)),
+    wait = sleep,
     signal,
     historyLimit = 15,
     pollIntervalMs = 1000,

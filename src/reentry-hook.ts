@@ -29,6 +29,7 @@
  * missing or non-string `session_id` falls back to the old behavior (a row
  * per process) rather than failing the stop, same fail-open rule as above.
  */
+import { setTimeout as sleep } from "node:timers/promises";
 import { envNumber } from "./db.js";
 import { DEFAULT_REENTRY_TTL_MINUTES, DEFAULT_REENTRY_MAX_ATTEMPTS, WAIT_RESUME_INSTRUCTION, ttlExceeded, decide } from "./reentry.js";
 import { observeWakeWork } from "./reentry-room.js";
@@ -150,7 +151,7 @@ async function main(): Promise<void> {
   }
 
   if (result.sleepMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, result.sleepMs));
+    await sleep(result.sleepMs);
     // A bound may have arrived while the hook slept. Never emit a stale block.
     if (operatorStopped(dir, persona) || ttlExceeded(state.firstArmedAt, ttlMinutes, Date.now())) {
       result = decide({ state: result.nextState, nowMs: Date.now(), hasDirectedWork: false,
